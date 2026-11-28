@@ -1,0 +1,30 @@
+[package]
+name = "quake-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Quake Anthology executable (Rust port)"
+
+[[bin]]
+name = "quake-anthology"
+path = "src/main.rs"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-content = { path = "../quake-content" }
+quake-app = { path = "../quake-app" }
+quake-guest = { path = "../quake-guest" }
+quake-persistence = { path = "../quake-persistence" }
+quake-render = { path = "../quake-render" }
+quake-formats = { path = "../quake-formats" }
+quake-audio = { path = "../quake-audio" }
+quake-bots = { path = "../quake-bots" }
+quake-network = { path = "../quake-network" }
+quake-platform = { path = "../quake-platform" }
+quake-world = { path = "../quake-world" }
+quake-movement = { path = "../quake-movement" }
+quake-engine = { path = "../quake-engine" }
+serde_json = "1"
+libc = "0.2"

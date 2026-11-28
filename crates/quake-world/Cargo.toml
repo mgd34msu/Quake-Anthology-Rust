@@ -1,0 +1,13 @@
+[package]
+name = "quake-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "World authority: actor registry, bodies, scheduler, spatial queries"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-persistence = { path = "../quake-persistence" }
+serde_json = { version = "1.0", features = ["preserve_order"] }

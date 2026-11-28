@@ -1,0 +1,12 @@
+[package]
+name = "quake-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host platform: paths, native libraries, input, codecs"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

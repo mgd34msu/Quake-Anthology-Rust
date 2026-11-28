@@ -1,0 +1,12 @@
+[package]
+name = "quake-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Renderer devices: OpenGL and software WebGL-equivalent paths"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-formats = { path = "../quake-formats" }

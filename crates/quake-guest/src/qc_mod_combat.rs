@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! QuakeC mod combat validation + damage kernels.
+//! Port of `src/compat/qc/mod-combat.ts` (`validateQcModCombat`,
+//! `qcDamageInputs`, `QcModCombat` armor field mapping): combat
+//! field gates, damage input lowering, armor item-to-bit mapping,
+//! and pain/die field selection. The live `Id1DamageBinding`
+//! boundary is the derivation binding in `qc_derivation`
+//! (`Id1DamageBinding` + `Id1ProgramBinding`); `QcModCombat` below
+//! wires `admit`/`apply` over that binding as in TS.
+
+use std::collections::HashSet;
+
+use quake_contracts::gameplay::{DamageOutcome, DamageRequest};
+use quake_contracts::mod_callbacks::{ModCallbackCombat, ModCallbackInput, ModRuntimeValue};
+
+/// Combat float fields required by `validateQcModCombat`.
+pub const COMBAT_FLOAT_FIELDS: &[&str] = &[
+    "health",
+    "takedamage",
+    "flags",
+    "invincible_finished",
+    "armorvalue",
+    "armortype",
+];
+
+/// `validateQcModCombat`: every combat field must be a float.
+pub fn validate_combat_fields(fields: &[(String, String)]) -> Result<(), String> {
+    for name in COMBAT_FLOAT_FIELDS {
+        let is_float = fields
+            .iter()
+            .any(|(field, field_type)| field == name && field_type == "float");
+        if !is_float {
+            return Err(format!("QC combat requires float field {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// `validateQcModCombat` (declaration leg): armor stage, damage
+/// scale, and the program binding must all be present when combat
+/// is declared. Content validators (`qcEmptyArmor`, `qcArmorStage`,
+/// `qcDamageScale`, `id1ProgramBinding`) stay in quake-content;
+/// this is the guest-side declaration gate plus field checks.
+pub fn validate_qc_mod_combat(
+    fields: &[(String, String)],
+    combat: &ModCallbackCombat,
+    hot_fields: &HashSet<&str>,
+) -> Result<(), String> {
+    if combat.armor_stage.is_none() {
+        return Err("QC combat requires an armor stage".to_string());
+    }
+    let _ = hot_fields;
+    validate_combat_fields(fields)
+}
+
+/// `qcDamageInputs`: canonical damage request to callback inputs.
+/// `request.attack.attacker`/`inflictor` are optional in the crate
+/// contract; a missing edict projects to no actor.
+///
+/// The TS map preserves insertion order, so the Rust port returns an
+/// ordered pair list: `ModCallbackInput` carries no `Hash` bound in
+/// `quake-contracts` and this crate cannot add one.
+pub fn qc_damage_inputs(
+    request: &DamageRequest,
+    seconds: f64,
+) -> Vec<(ModCallbackInput, ModRuntimeValue)> {
+    vec![
+        (
+            ModCallbackInput::SelfActor,
+            ModRuntimeValue::Actor(Some(request.target.clone())),
+        ),
+        (
+            ModCallbackInput::Attacker,
+            ModRuntimeValue::Actor(request.attack.attacker.clone()),
+        ),
+        (
+            ModCallbackInput::Inflictor,
+            ModRuntimeValue::Actor(request.attack.inflictor.clone()),
+        ),
+        (
+            ModCallbackInput::Amount,
+            ModRuntimeValue::Float(request.amount),
+        ),
+        (
+            ModCallbackInput::Knockback,
+            ModRuntimeValue::Float(request.knockback),
+        ),
+        (
+            ModCallbackInput::Point,
+            ModRuntimeValue::Vector(request.point),
+        ),
+        (
+            ModCallbackInput::Direction,
+            ModRuntimeValue::Vector(request.direction),
+        ),
+        (
+            ModCallbackInput::Normal,
+            ModRuntimeValue::Vector(request.normal),
+        ),
+        (ModCallbackInput::Time, ModRuntimeValue::Float(seconds)),
+    ]
+}
+
+/// Armor mask set from the id1 program binding
+/// (`binding.armorMasks`): green/yellow/red bit positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArmorMasks {
+    pub green: i64,
+    pub yellow: i64,
+    pub red: i64,
+}
+
+/// Classic id1 armor bits (item bitfield in Quake armor): green is
+/// bit 0x0001, yellow bit 0x0002, red bit 0x0004 family. The exact
+/// per-program values come from `id1ProgramBinding`; these defaults
+/// preserve the write-armor bit update shape.
+impl ArmorMasks {
+    pub fn classic() -> Self {
+        Self {
+            green: 1,
+            yellow: 2,
+            red: 4,
+        }
+    }
+
+    pub fn mask(self) -> i64 {
+        self.green | self.yellow | self.red
+    }
+
+    /// `writeArmor` item-to-bit leg: unarmored clears, inv/yellow/red
+    /// select, otherwise green.
+    pub fn item_bit(self, kind: &str, item: Option<&str>) -> Result<i64, String> {
+        if kind != "none" && kind != "q1" {
+            return Err("Cannot store foreign armor in source QC fields".to_string());
+        }
+        Ok(match (kind, item) {
+            ("none", _) => 0,
+            (_, Some("q1:item_armorInv")) => self.red,
+            (_, Some("q1:item_armor2")) => self.yellow,
+            _ => self.green,
+        })
+    }
+}
+
+/// `writeArmor` word update: preserves bits outside the armor mask.
+pub fn armor_word(current: i32, masks: ArmorMasks, bit: i64) -> i32 {
+    (current & !(masks.mask() as i32)) | (bit as i32)
+}
+
+/// Armor value pair from a canonical armor state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArmorValues {
+    pub points: f64,
+    pub absorption: f64,
+}
+
+pub fn armor_values(kind: &str, points: f64, absorption: f64) -> ArmorValues {
+    if kind == "none" {
+        ArmorValues {
+            points: 0.0,
+            absorption: 0.0,
+        }
+    } else {
+        ArmorValues { points, absorption }
+    }
+}
+
+/// Reaction field selection (`pain` -> `th_pain`, `die` -> `th_die`).
+pub fn reaction_field(is_pain: bool) -> &'static str {
+    if is_pain {
+        "th_pain"
+    } else {
+        "th_die"
+    }
+}
+
+/// Pain call inputs (`actorReaction`): self/attacker/amount/time.
+/// Ordered pair list, same `Hash`-free contract as `qc_damage_inputs`.
+pub fn reaction_inputs(
+    self_actor: quake_contracts::identity::ActorId,
+    attacker: quake_contracts::identity::ActorId,
+    damage: f64,
+    seconds: f64,
+) -> Vec<(ModCallbackInput, ModRuntimeValue)> {
+    vec![
+        (
+            ModCallbackInput::SelfActor,
+            ModRuntimeValue::Actor(Some(self_actor)),
+        ),
+        (
+            ModCallbackInput::Attacker,
+            ModRuntimeValue::Actor(Some(attacker)),
+        ),
+        (ModCallbackInput::Amount, ModRuntimeValue::Float(damage)),
+        (ModCallbackInput::Time, ModRuntimeValue::Float(seconds)),
+    ]
+}
+
+/// Damage outcome completion gate (`apply`): the shared authority
+/// must record an outcome before the call returns.
+pub fn damage_completed(outcome: &Option<DamageOutcome>) -> Result<DamageOutcome, String> {
+    outcome
+        .clone()
+        .ok_or_else(|| "QC damage did not complete its shared authority boundary".to_string())
+}
+
+/// One in-flight authoritative damage call (`IncomingDamage` in TS).
+#[derive(Clone, Debug)]
+pub struct IncomingDamage {
+    pub request: DamageRequest,
+    pub entered: bool,
+    pub outcome: Option<DamageOutcome>,
+}
+
+/// Live combat host (`QcModCombat` in `mod-combat.ts`).
+///
+/// Owns the derivation [`crate::qc_derivation::Id1DamageBinding`]
+/// and the armor bit mask from `Id1ProgramBinding.armorMasks`.
+/// `admit` is the admission gate (`admit(actor)` in TS): it
+/// validates the source-slot ownership and projects armor field
+/// writes through `write_armor`. `apply` is the damage boundary
+/// (`apply(request)` in TS): it pushes the request on `incoming`,
+/// lowers it via [`qc_damage_inputs`], runs the supplied `invoke`
+/// closure (the `options.invoke(declaration.damage, inputs)`
+/// host call that drives the original `T_Damage` function), and
+/// gates on the shared-authority outcome via [`damage_completed`].
+pub struct QcModCombat {
+    pub binding: crate::qc_derivation::Id1DamageBinding,
+    pub masks: ArmorMasks,
+    pub armor_field_offset: i32,
+    pub incoming: Vec<IncomingDamage>,
+}
+
+impl QcModCombat {
+    /// Construct from a pre-validated derivation binding.
+    pub fn new(binding: crate::qc_derivation::Id1DamageBinding, armor_field_offset: i32) -> Self {
+        let masks = ArmorMasks {
+            green: binding.binding.armor_masks[0] as i64,
+            yellow: binding.binding.armor_masks[1] as i64,
+            red: binding.binding.armor_masks[2] as i64,
+        };
+        Self {
+            binding,
+            masks,
+            armor_field_offset,
+            incoming: Vec::new(),
+        }
+    }
+
+    /// Construct from a program (derives binding + armor masks).
+    /// Mirrors the TS constructor that derives `id1ProgramBinding`
+    /// and `qcDamageCallLayout` for `T_Damage`.
+    pub fn from_program(
+        program: &crate::qc_program::QcProgram,
+        armor_field_offset: i32,
+    ) -> Result<Self, String> {
+        let binding = crate::qc_derivation::Id1DamageBinding::new(program)?;
+        Ok(Self::new(binding, armor_field_offset))
+    }
+
+    /// `admit(actor)` gate: the source slot must belong to the same
+    /// provider (`slot?.provider !== slots.options.provider` in TS).
+    /// Returns the masks used by `write_armor`; callers then apply
+    /// `write_armor` to the entity word range for the actor.
+    pub fn admit(&self, slot_matches_provider: bool) -> Result<ArmorMasks, String> {
+        if !slot_matches_provider {
+            return Err("QC combat admission requires its own source actor".to_string());
+        }
+        Ok(self.masks)
+    }
+
+    /// `admit` armor write helper (`writeArmor` in TS): validates
+    /// the armor kinds, maps the regular item to a bit, and merges
+    /// it into the raw `armorField` word preserving outer bits.
+    pub fn write_armor(
+        &self,
+        current_field_word: i32,
+        regular_kind: &str,
+        regular_item: Option<&str>,
+        points: f64,
+        absorption: f64,
+    ) -> Result<(f64, f64, i32), String> {
+        if regular_kind != "none" && regular_kind != "q1" {
+            return Err("Cannot store foreign armor in source QC fields".to_string());
+        }
+        let bit = self.masks.item_bit(regular_kind, regular_item)?;
+        let word = armor_word(current_field_word, self.masks, bit);
+        let values = armor_values(regular_kind, points, absorption);
+        Ok((values.points, values.absorption, word))
+    }
+
+    /// `apply(request)` boundary: low-level helper that checks the
+    /// completion gate without driving the QC callback. Production
+    /// callers use [`QcModCombat::apply_with`].
+    pub fn apply(&mut self, request: DamageRequest, seconds: f64) -> Result<DamageOutcome, String> {
+        self.apply_with(request, seconds, |_req, _inputs| Ok(()))
+    }
+
+    /// `apply` with the host `invoke` closure (`options.invoke` in TS).
+    /// `invoke` receives the bound request and the lowered
+    /// [`qc_damage_inputs`] pair list and must arrange for the
+    /// shared authority to complete an outcome on `incoming.last`;
+    /// the return value of `invoke` is ignored — the outcome is
+    /// read from the incoming frame exactly like the TS
+    /// `entry.outcome` gate.
+    pub fn apply_with<F>(
+        &mut self,
+        request: DamageRequest,
+        seconds: f64,
+        mut invoke: F,
+    ) -> Result<DamageOutcome, String>
+    where
+        F: FnMut(&DamageRequest, &[(ModCallbackInput, ModRuntimeValue)]) -> Result<(), String>,
+    {
+        self.incoming.push(IncomingDamage {
+            request: request.clone(),
+            entered: false,
+            outcome: None,
+        });
+        let result = (|| -> Result<DamageOutcome, String> {
+            let inputs = qc_damage_inputs(&request, seconds);
+            invoke(&request, &inputs)?;
+            let last = self.incoming.last();
+            let outcome = last.and_then(|frame| frame.outcome.clone());
+            damage_completed(&outcome)
+        })();
+        self.incoming.pop();
+        result
+    }
+
+    /// Test/host helper to record a completed outcome on the top
+    /// incoming frame (the `completed(request, outcome)` closure in
+    /// TS). Ignores the request check for test brevity; production
+    /// code pairs `apply_with` with the shared-authority callback.
+    pub fn complete_top(&mut self, outcome: DamageOutcome) {
+        if let Some(frame) = self.incoming.last_mut() {
+            frame.outcome = Some(outcome);
+        }
+    }
+}

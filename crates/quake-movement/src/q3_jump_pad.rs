@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Q3 jump-pad touch.
+//! Port of `src/movement/q3/jump-pad.ts` (`touchQ3JumpPad`,
+//! `finishQ3JumpPadPrediction`): `BG_TouchJumpPad` from
+//! `bg_misc.c` (id Software, GPL-2.0-or-later).
+
+use quake_contracts::identity::{same_actor, ActorId, ProviderId};
+use quake_contracts::math::Vec3;
+use quake_contracts::movement::{PredictableMovementEvent, Q3MovementState};
+use quake_core::math::{angle_normalize_180, vector_to_angles};
+
+use crate::constants::MoveType;
+
+/// `EntityEvent.EV_JUMP_PAD` from `src/movement/q3/constants.ts`.
+pub const EV_JUMP_PAD: i32 = 13;
+
+/// `EntityEvent.EV_JUMP` from `src/movement/q3/constants.ts`.
+pub const EV_JUMP: i32 = 14;
+
+/// Result of a jump-pad touch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3JumpPadResult {
+    pub state: Q3MovementState,
+    pub event: Option<PredictableMovementEvent>,
+}
+
+/// Port of `touchQ3JumpPad`.
+pub fn touch_q3_jump_pad(
+    state: &Q3MovementState,
+    pad: &ActorId,
+    velocity: Vec3,
+    flight: bool,
+    provider: &ProviderId,
+) -> Q3JumpPadResult {
+    if state.movement_type != MoveType::PMNormal as i32 || flight {
+        return Q3JumpPadResult {
+            state: state.clone(),
+            event: None,
+        };
+    }
+    let changed = match &state.jump_pad {
+        None => true,
+        Some(current) => !same_actor(current, pad),
+    };
+    let pitch = angle_normalize_180(vector_to_angles(velocity).x).abs();
+    let mut next = state.clone();
+    next.jump_pad = Some(pad.clone());
+    next.jump_pad_frame = next.movement_frame;
+    next.velocity = velocity;
+    if changed {
+        next.predictable_event_sequence =
+            next.predictable_event_sequence.wrapping_add(1) as i32 as u32;
+    }
+    let event = if changed {
+        Some(PredictableMovementEvent {
+            provider: provider.clone(),
+            sequence: state.predictable_event_sequence,
+            event: EV_JUMP_PAD,
+            parameter: if pitch < 45.0 { 0 } else { 1 },
+        })
+    } else {
+        None
+    };
+    Q3JumpPadResult { state: next, event }
+}
+
+/// Port of `finishQ3JumpPadPrediction`: end of trigger prediction,
+/// after all eligible source triggers have run.
+/// Game family selector for movement events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameFamily {
+    Q1,
+    Q2,
+    Q3,
+}
+
+/// Native Q3 cgame owns jump voice only for a Q3 character; foreign
+/// characters use their shared source cue.
+pub fn publish_q3_character_movement_event(character: GameFamily, event: i32) -> bool {
+    event != EV_JUMP || character == GameFamily::Q3
+}
+
+pub fn finish_q3_jump_pad_prediction(state: &Q3MovementState) -> Q3MovementState {
+    if state.jump_pad_frame == state.movement_frame {
+        state.clone()
+    } else {
+        let mut next = state.clone();
+        next.jump_pad = None;
+        next.jump_pad_frame = 0;
+        next
+    }
+}

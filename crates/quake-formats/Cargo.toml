@@ -1,0 +1,13 @@
+[package]
+name = "quake-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "File format parsers: BSP, models, PAK/WAD, images"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-core = { path = "../quake-core" }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+quake-contracts = { path = "../quake-contracts" }

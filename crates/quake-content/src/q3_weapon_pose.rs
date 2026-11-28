@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Q3 weapon view pose + barrel + projectile role kernels. Pure core of
+//! `src/content/q3/foundation/weapon-pose.ts` and `weapon-behavior.ts`.
+
+use quake_core::qvm_float_to_int;
+
+/// Torso animation indices for weapon frames.
+pub const TORSO_DROP: i32 = 9;
+pub const TORSO_ATTACK: i32 = 7;
+pub const TORSO_ATTACK2: i32 = 8;
+/// Drop frame window.
+pub const DROP_FRAMES: i32 = 9;
+/// Attack frame window.
+pub const ATTACK_FRAMES: i32 = 6;
+/// Weapon hand grip origin (tag_weapon coordinates).
+pub const HAND_GRIP_ORIGIN: [f64; 3] =
+    [-2.9841071642362156, -0.7671715473899474, -2.208833547738882];
+
+pub fn f(x: f64) -> f64 {
+    (x as f32) as f64 as f32 as f64
+}
+
+/// Weapon bob roll/yaw/pitch for a bob cycle.
+pub fn weapon_bob(
+    horizontal_speed: f64,
+    bob_cycle: i32,
+    bob_fraction_sine: f64,
+) -> (f64, f64, f64) {
+    let scale = if bob_cycle & 1 == 1 {
+        -horizontal_speed
+    } else {
+        horizontal_speed
+    };
+    let roll = f(f(scale * bob_fraction_sine) * f(0.005));
+    let yaw = f(f(scale * bob_fraction_sine) * f(0.01));
+    let pitch = f(f(horizontal_speed * bob_fraction_sine) * f(0.005));
+    (pitch, yaw, roll)
+}
+
+/// Land offset z for a time delta after landing.
+pub fn land_offset(time_ms: i32, land_time: i32, land_change: f64) -> f64 {
+    let delta = time_ms - land_time;
+    if delta < 150 {
+        f(f(f(land_change * f(0.25)) * f(delta as f64)) / 150.0)
+    } else if delta < 450 {
+        f(f(f(land_change * f(0.25)) * f((450 - delta) as f64)) / 300.0)
+    } else {
+        0.0
+    }
+}
+
+/// Idle drift added to all view angles.
+pub fn view_drift(horizontal_speed: f64, time_ms: i32) -> f64 {
+    f(f(f(horizontal_speed + 40.0) * f(f(f(time_ms as f64) * f(0.001)).sin())) * f(0.01))
+}
+
+/// `add3` over `[f64; 3]`: TS `vec3`/`add3` f-round each summed component.
+fn add_f32(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] + b[0]), f(a[1] + b[1]), f(a[2] + b[2])]
+}
+
+/// Input for [`q3_weapon_view_pose`] (`Q3WeaponViewMotion` in
+/// `src/content/q3/foundation/weapon-pose.ts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Q3WeaponViewMotion {
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub time_milliseconds: i32,
+    pub horizontal_speed: f64,
+    pub bob_cycle: i32,
+    pub bob_fraction_sine: f64,
+    pub land_time: i32,
+    pub land_change: f64,
+}
+
+/// Result of [`q3_weapon_view_pose`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q3WeaponViewPose {
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+}
+
+/// `q3WeaponViewPose` (`CG_CalculateWeaponPosition`): compose bob,
+/// landing offset, and idle drift exactly as the TS does.
+pub fn q3_weapon_view_pose(input: Q3WeaponViewMotion) -> Q3WeaponViewPose {
+    let (pitch, yaw, roll) = weapon_bob(
+        input.horizontal_speed,
+        input.bob_cycle,
+        input.bob_fraction_sine,
+    );
+    let mut origin = input.origin;
+    let mut angles = add_f32(input.angles, [pitch, yaw, roll]);
+    // TS: `origin` is a plain spread copy unless the landing branches run
+    // `add3`, so only f-round it when the land window is active.
+    let delta = input.time_milliseconds - input.land_time;
+    if delta < 450 {
+        let z = land_offset(input.time_milliseconds, input.land_time, input.land_change);
+        origin = add_f32(origin, [0.0, 0.0, z]);
+    }
+    let drift = view_drift(input.horizontal_speed, input.time_milliseconds);
+    angles = add_f32(angles, [drift, drift, drift]);
+    Q3WeaponViewPose { origin, angles }
+}
+
+/// Torso weapon frame: drop window maps to 6.., attack to 1.., else 0.
+pub fn torso_weapon_frame(
+    frame: i32,
+    drop_first: i32,
+    attack_first: i32,
+    attack2_first: i32,
+) -> i32 {
+    if (drop_first..drop_first + DROP_FRAMES).contains(&frame) {
+        return frame - drop_first + 6;
+    }
+    if (attack_first..attack_first + ATTACK_FRAMES).contains(&frame) {
+        return frame - attack_first + 1;
+    }
+    if (attack2_first..attack2_first + ATTACK_FRAMES).contains(&frame) {
+        return frame - attack2_first + 1;
+    }
+    0
+}
+
+/// Machinegun barrel step: spin up/down angle with delta capping.
+pub fn barrel_step(
+    angle: f64,
+    spinning: bool,
+    firing: bool,
+    time_ms: i32,
+    last_time: i32,
+) -> (f64, bool) {
+    let mut delta = time_ms - last_time;
+    let next_angle = if spinning {
+        f(angle + f(f(delta as f64) * f(0.9)))
+    } else {
+        if delta > 1000 {
+            delta = 1000;
+        }
+        let speed = f(f(0.5) * f(f(0.9) + f(f((1000 - delta) as f64) / 1000.0)));
+        f(angle + f(f(delta as f64) * speed))
+    };
+    let stopped = spinning && !firing;
+    (next_angle, stopped)
+}
+
+// ---------------------------------------------------------------------------
+// Live layer: Q3WeaponBarrel stateful struct.
+// Ports `src/content/q3/foundation/weapon-pose.ts` (`Q3WeaponBarrel`):
+// persistent time/angle/spinning + `step(time, firing)` with the
+// `qvmAngleMod` snap when the firing edge changes.
+// ---------------------------------------------------------------------------
+
+/// Stateful barrel: machinegun spin angle with `qvmAngleMod` snap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q3WeaponBarrel {
+    time: i32,
+    angle: f64,
+    spinning: bool,
+}
+
+impl Default for Q3WeaponBarrel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Q3WeaponBarrel {
+    pub fn new() -> Self {
+        Self {
+            time: 0,
+            angle: 0.0,
+            spinning: false,
+        }
+    }
+
+    /// `qvmAngleMod`: `f((qvmFloatToInt(f(f(angle) * f(65536 / 360))) &
+    /// 65535) * f(360 / 65536))` (360/65536 word quantization).
+    pub fn angle_mod(angle: f64) -> f64 {
+        let scaled = f(f(angle) * f(65536.0 / 360.0));
+        f(((qvm_float_to_int(scaled) & 0xffff) as f64) * f(360.0 / 65536.0))
+    }
+
+    /// `step(timeMilliseconds, firing)`: advance the spin and report
+    /// whether the barrel just stopped (`spinning && !firing`).
+    /// Returned angle is f-rounded; stored angle is `angleMod`.
+    pub fn step(&mut self, time_ms: i32, firing: bool) -> (f64, bool) {
+        let mut delta = time_ms - self.time;
+        let angle = if self.spinning {
+            f(self.angle + f(f(delta as f64) * f(0.9)))
+        } else {
+            if delta > 1000 {
+                delta = 1000;
+            }
+            let speed = f(f(0.5) * f(f(0.9) + f(f((1000 - delta) as f64) / 1000.0)));
+            f(self.angle + f(f(delta as f64) * speed))
+        };
+        let stopped = self.spinning && !firing;
+        if self.spinning != firing {
+            self.time = time_ms;
+            self.angle = Self::angle_mod(angle);
+            self.spinning = firing;
+        }
+        (angle, stopped)
+    }
+
+    pub fn angle(&self) -> f64 {
+        self.angle
+    }
+
+    pub fn spinning(&self) -> bool {
+        self.spinning
+    }
+
+    pub fn time(&self) -> i32 {
+        self.time
+    }
+}
+
+/// Projectile role for a weapon number, if it launches one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProjectileRole {
+    Grenade,
+    Rocket,
+    Plasma,
+    Energy,
+    Grapple,
+    Nail,
+}
+
+/// Projectile role table (4/12 grenade, 5 rocket, 8 plasma, 9 energy,
+/// 10 grapple, 11 nail).
+pub fn projectile_role(weapon: i32) -> Option<ProjectileRole> {
+    match weapon {
+        4 | 12 => Some(ProjectileRole::Grenade),
+        5 => Some(ProjectileRole::Rocket),
+        8 => Some(ProjectileRole::Plasma),
+        9 => Some(ProjectileRole::Energy),
+        10 => Some(ProjectileRole::Grapple),
+        11 => Some(ProjectileRole::Nail),
+        _ => None,
+    }
+}
