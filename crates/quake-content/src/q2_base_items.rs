@@ -85,10 +85,11 @@ pub const WEAPON_CLASSNAMES: [&str; 10] = [
     "weapon_bfg",
 ];
 
-/// Key pickup names from `keys` in `items.ts`.
-pub const KEY_NAMES: [(&str, &str); 9] = [
+/// Key pickup names from `keys` in `items.ts` (including N64 `key_explosive_charges`).
+pub const KEY_NAMES: [(&str, &str); 10] = [
     ("key_data_cd", "Data CD"),
     ("key_power_cube", "Power Cube"),
+    ("key_explosive_charges", "Explosive Charges"),
     ("key_pyramid", "Pyramid Key"),
     ("key_data_spinner", "Data Spinner"),
     ("key_pass", "Security Pass"),
@@ -334,6 +335,12 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             "k_powercube",
             "Power Cube",
         ),
+        "key_explosive_charges" => key_row(
+            "key_explosive_charges",
+            "models/items/n64/charge/tris.md2",
+            "n64/i_charges",
+            "Explosive Charges",
+        ),
         "key_pyramid" => key_row(
             "key_pyramid",
             "models/items/keys/pyramid/tris.md2",
@@ -546,6 +553,14 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             "i_fixme",
             "Ancient Head",
             2,
+            false,
+        ),
+        "item_legacy_head" => maximum_health_row(
+            "item_legacy_head",
+            "models/items/legacyhead/tris.md2",
+            "i_fixme",
+            "Legacy Head",
+            5,
             false,
         ),
         "weapon_blaster" => weapon_row("weapon_blaster", "", "w_blaster", "Blaster", None),
@@ -1064,11 +1079,16 @@ pub fn armor_pickup(
     }
     if is_shard {
         if old_kind == 2 && old_points > 0 {
+            let (item, energy) = match old_item {
+                "q2:item_armor_combat" => ("q2:item_armor_combat", 0.3),
+                "q2:item_armor_body" => ("q2:item_armor_body", 0.6),
+                _ => ("q2:item_armor_jacket", 0.0),
+            };
             return Some(ArmorPickup {
-                item: "q2:item_armor_jacket",
+                item,
                 points: old_points + 2,
                 normal: old_normal,
-                energy: 0.0,
+                energy,
             });
         }
         return Some(ArmorPickup {
@@ -1096,10 +1116,10 @@ pub fn armor_pickup(
             energy: item_energy,
         });
     }
-    let (maximum, item) = match old_item {
-        "q2:item_armor_jacket" => (50, "q2:item_armor_jacket"),
-        "q2:item_armor_combat" => (100, "q2:item_armor_combat"),
-        _ => (200, "q2:item_armor_body"),
+    let (maximum, item, energy) = match old_item {
+        "q2:item_armor_jacket" => (50, "q2:item_armor_jacket", 0.0),
+        "q2:item_armor_combat" => (100, "q2:item_armor_combat", 0.3),
+        _ => (200, "q2:item_armor_body", 0.6),
     };
     let pad = (item_points as f64 * item_normal / old_normal) as i32;
     let points = (old_points + pad).min(maximum);
@@ -1110,7 +1130,7 @@ pub fn armor_pickup(
             item,
             points,
             normal: old_normal,
-            energy: 0.0,
+            energy,
         })
     }
 }
@@ -2357,13 +2377,30 @@ impl Q2ItemModule {
         module
     }
 
-    /// `applyRereleaseRows`: body-armor sound, shard icon.
+    /// `applyRereleaseRows`: body-armor sound, shard icon, Rerelease
+    /// `Pickup_LegacyHead` (`+5` max/current HP) on `item_ancient_head` +
+    /// `item_legacy_head`, and N64 `key_explosive_charges`.
     fn apply_rerelease_rows(&mut self) {
         if let Some(body) = self.definition_mut("item_armor_body") {
             body.sound = "misc/ar3_pkup.wav".to_string();
         }
         if let Some(shard) = self.definition_mut("item_armor_shard") {
             shard.icon = "i_armor_shard".to_string();
+        }
+        if let Some(ancient) = self.definition_mut("item_ancient_head") {
+            ancient.kind = ItemKindData::MaximumHealth {
+                increase: 5,
+                fill: false,
+            };
+        }
+        for classname in ["item_legacy_head", "key_explosive_charges"] {
+            if !self.index.contains_key(classname) {
+                if let Some(spawn) = item_spawn(classname) {
+                    let definition = definition_from_spawn(&spawn);
+                    self.index.insert(classname.to_string(), self.catalog.len());
+                    self.catalog.push(definition);
+                }
+            }
         }
     }
 
@@ -4075,7 +4112,11 @@ impl Q2ItemModule {
                 }
             }
             ItemKindData::MaximumHealth { increase, fill } => {
-                let effective = if *fill && options.deathmatch() {
+                let is_legacy_head = definition.classname == "item_legacy_head"
+                    || (definition.classname == "item_ancient_head" && options.rerelease());
+                let effective = if is_legacy_head {
+                    5
+                } else if *fill && options.deathmatch() {
                     0
                 } else {
                     *increase
@@ -4085,7 +4126,11 @@ impl Q2ItemModule {
                         state.max_health_raw = maximum + effective as f64;
                     }
                 }
-                if *fill && current.health < maximum + effective as f64 {
+                if is_legacy_head {
+                    if let Some(state) = self.players.get_mut(&player) {
+                        state.health = current.health + effective as f64;
+                    }
+                } else if *fill && current.health < maximum + effective as f64 {
                     if let Some(state) = self.players.get_mut(&player) {
                         state.health = maximum + effective as f64;
                     }

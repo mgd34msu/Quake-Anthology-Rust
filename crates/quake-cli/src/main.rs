@@ -1424,12 +1424,19 @@ fn finalize_command(
         return Err("--menu requires a local, non-dedicated application".to_string());
     }
     if !options.movement_explicit {
-        if options.app.product.eq_ignore_ascii_case("q1-quakeworld") {
+        let prod_lower = options.app.product.to_ascii_lowercase();
+        if prod_lower == "q1-quakeworld" {
             options.app.movement = GameFamily::Q1;
             options.movement_product = Some("q1-quakeworld".to_string());
-        } else if options.app.product.starts_with("q3") {
+        } else if prod_lower.starts_with("q1-") && prod_lower.ends_with("-ctf") {
+            options.app.movement = GameFamily::Q1;
+            options.movement_product = Some(options.app.product.clone());
+        } else if prod_lower.starts_with("q3") {
             options.app.movement = GameFamily::Q3;
-        } else if options.app.product.starts_with("q2") {
+        } else if prod_lower.starts_with("q2-rerelease") || prod_lower.ends_with("-n64") {
+            options.app.movement = GameFamily::Q2;
+            options.movement_product = Some(options.app.product.clone());
+        } else if prod_lower.starts_with("q2") {
             options.app.movement = GameFamily::Q2;
         } else {
             options.app.movement = GameFamily::Q1;
@@ -1693,62 +1700,86 @@ fn serving_frame_cap(options: &CliOptions) -> u64 {
     }
 }
 
-/// Resolve default content root when `--content-root` is not explicitly passed:
-/// honors `quake_content::roots::resolve_default_content_root` (own dir -> parent -> Steam),
-/// and additionally checks a sibling `qfiles` folder under the workspace parent if no anchor
-/// was found in standard candidates.
-fn root_has_installed_product(root: &str) -> bool {
+/// Count how many catalog products are `Installed` under `root`.
+fn count_installed_products(root: &str) -> usize {
     let Ok(catalog) = quake_content::catalog_index::discover_installed_content_sync(
         root,
         None,
         quake_content::catalog_products::EXPECTED_PRODUCTS,
         0,
     ) else {
-        return false;
+        return 0;
     };
-    catalog.products.iter().any(|p| {
-        matches!(
-            p.availability,
-            quake_content::catalog_index::SyncAvailability::Installed
-        )
-    })
+    catalog
+        .products
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.availability,
+                quake_content::catalog_index::SyncAvailability::Installed
+            )
+        })
+        .count()
 }
 
+/// Resolve default content root when `--content-root` is not explicitly passed:
+/// evaluates all candidate roots (`own_directory`, parent `../`, Steam library, and
+/// `qfiles` / `../qfiles` probes) and prefers the candidate with the highest count of
+/// installed products so a lone sibling folder like `../quake2` never shadows Steam.
 fn resolve_cli_content_root(steam_only: bool) -> String {
     let search = quake_content::ContentRootSearch {
         own_directory: std::env::current_dir().ok(),
         home_directory: quake_content::user_data::home_directory().map(std::path::PathBuf::from),
     };
-    let candidate = quake_content::resolve_default_content_root(&search, steam_only);
-    let candidate_str = candidate.to_string_lossy().into_owned();
-    if steam_only
-        || (quake_content::has_game_anchor(&candidate)
-            && root_has_installed_product(&candidate_str))
-    {
-        return candidate_str;
-    }
-    let mut probe_bases = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        probe_bases.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(dir) = cur {
-            probe_bases.push(dir.to_path_buf());
-            cur = dir.parent();
+    let fallback = quake_content::resolve_default_content_root(&search, steam_only);
+    let fallback_str = fallback.to_string_lossy().into_owned();
+
+    let mut candidates = Vec::<String>::new();
+    for cand in quake_content::content_root_candidates(&search, steam_only) {
+        if cand.is_dir() && quake_content::has_game_anchor(&cand) {
+            let resolved = quake_content::catalog_index::resolve_path(&cand.to_string_lossy());
+            if !candidates.contains(&resolved) {
+                candidates.push(resolved);
+            }
         }
     }
-    for base in probe_bases {
-        for extra in [base.join("qfiles"), base.join("../qfiles")] {
-            if extra.is_dir() && quake_content::has_game_anchor(&extra) {
-                let resolved = quake_content::catalog_index::resolve_path(&extra.to_string_lossy());
-                if root_has_installed_product(&resolved) {
-                    return resolved;
+    if !steam_only {
+        let mut probe_bases = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            probe_bases.push(cwd);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cur = exe.parent();
+            while let Some(dir) = cur {
+                probe_bases.push(dir.to_path_buf());
+                cur = dir.parent();
+            }
+        }
+        for base in probe_bases {
+            for extra in [base.join("qfiles"), base.join("../qfiles")] {
+                if extra.is_dir() && quake_content::has_game_anchor(&extra) {
+                    let resolved =
+                        quake_content::catalog_index::resolve_path(&extra.to_string_lossy());
+                    if !candidates.contains(&resolved) {
+                        candidates.push(resolved);
+                    }
                 }
             }
         }
     }
-    candidate_str
+
+    let mut best: Option<(String, usize)> = None;
+    for cand in candidates {
+        let count = count_installed_products(&cand);
+        if count > 0
+            && best
+                .as_ref()
+                .is_none_or(|(_, best_count)| count > *best_count)
+        {
+            best = Some((cand, count));
+        }
+    }
+    best.map(|(root, _)| root).unwrap_or(fallback_str)
 }
 
 /// Bounded serving loop: tick one frame at a time until the frame cap,

@@ -140,6 +140,7 @@ pub const TRIGGER_CLASSNAMES: &[&str] = &[
     "trigger_hurt",
     "trigger_gravity",
     "trigger_monsterjump",
+    "trigger_health_relay",
     "target_gravity",
     "target_soundfx",
 ];
@@ -161,6 +162,7 @@ pub const TRIGGER_TOUCH: &[&str] = &[
 pub const TRIGGER_USE: &[&str] = &[
     "rr.trigger_gravity_use",
     "rr.hurt_use",
+    "rr.trigger_health_relay_use",
     "rr.use_target_gravity",
     "rr.use_target_soundfx",
     "rr.use_killbox",
@@ -184,6 +186,30 @@ pub fn gravity_spawn(has_gravity: bool) -> bool {
 /// `trigger_push` spawnflag 8 without a targetname becomes a brush mover.
 pub fn push_brush(spawnflags: i32, has_targetname: bool) -> bool {
     !has_targetname && (spawnflags & 8) != 0
+}
+
+/// `SP_trigger_health_relay` spawn validation (`g_monster.cpp:1632-1650`):
+/// requires `targetname` and `0.0 <= speed <= 100.0` (else freed).
+pub fn trigger_health_relay_spawn(has_targetname: bool, speed: f64) -> Result<(), &'static str> {
+    if !has_targetname {
+        return Err("trigger_health_relay missing targetname");
+    }
+    if !(0.0..=100.0).contains(&speed) {
+        return Err("trigger_health_relay speed must be between 0 and 100 inclusive");
+    }
+    Ok(())
+}
+
+/// `trigger_health_relay_use` (`g_monster.cpp:1611-1624`):
+/// `percent_health = clamp(other->health / other->max_health, 0, 1)`; fires and
+/// frees itself when `percent_health <= self->speed`.
+pub fn trigger_health_relay_fires(health: f64, max_health: f64, speed: f64) -> bool {
+    let percent_health = if max_health <= 0.0 {
+        0.0
+    } else {
+        (health as f32 / max_health as f32).clamp(0.0, 1.0) as f64
+    };
+    percent_health <= speed
 }
 
 // ---------------------------------------------------------------------------

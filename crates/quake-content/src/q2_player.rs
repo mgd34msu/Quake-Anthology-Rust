@@ -278,6 +278,7 @@ pub struct PlayerViewInputs {
     pub old_view_angles: [f64; 3],
     pub velocity: [f64; 3],
     pub ducked: bool,
+    pub grounded: bool,
     pub dead: bool,
     pub killer_yaw: f64,
     pub bob_time: f64,
@@ -394,7 +395,11 @@ impl Q2PlayersLive {
                 bob,
                 cycle,
                 speed,
-                if inputs.ducked { 6.0 } else { 1.0 },
+                if inputs.ducked && inputs.grounded {
+                    6.0
+                } else {
+                    1.0
+                },
                 rules,
             )
         };

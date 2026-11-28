@@ -72,7 +72,7 @@ pub fn guardian_pain_ok(chainfist: bool, damage: f64, random: f64) -> bool {
 // muzzleflash projection and gib spawning stay host-bound.
 // ---------------------------------------------------------------------------
 
-use crate::q2_foundation::{Q2MonsterDefinition, NORMAL_BOUNDS_MAX, NORMAL_BOUNDS_MIN};
+use crate::q2_foundation::{Q2MonsterDefinition, NORMAL_BOUNDS_MIN};
 use crate::q2_gibs::GibOptions;
 use crate::q2_live_callbacks::gib_spawn_plan;
 use crate::q2_monster_director::{AttackState, Q2MonsterDirector, Q2MonsterHost};
@@ -649,9 +649,12 @@ pub fn guardian_laser_offset(frame: i32) -> [f64; 3] {
     }
 }
 
+/// Rerelease gunner top bound (`rerelease/m_gunner.cpp`: `{16, 16, 36}`).
+pub const GUNNER_RR_BOUNDS_MAX: [f64; 3] = [16.0, 16.0, 36.0];
+
 /// Rerelease gunner definition row (TS `rereleaseGunnerDefinition`).
-/// Ranged-only (chain/grenade) with blind fire; bounds reuse the base
-/// humanoid bounds and scale is `Math.fround(1.15)` (`GUNNER_SCALE`).
+/// Ranged-only (chain/grenade) with blind fire; `bounds_max.z = 36.0` and
+/// scale is `Math.fround(1.15)` (`GUNNER_SCALE`).
 pub fn gunner_definition() -> Q2MonsterDefinition {
     Q2MonsterDefinition {
         classname: GUNNER_CLASSNAME,
@@ -661,7 +664,7 @@ pub fn gunner_definition() -> Q2MonsterDefinition {
         gib_health: GUNNER_GIB,
         mass: GUNNER_MASS,
         bounds_min: NORMAL_BOUNDS_MIN,
-        bounds_max: NORMAL_BOUNDS_MAX,
+        bounds_max: GUNNER_RR_BOUNDS_MAX,
         scale: GUNNER_SCALE,
         initial_move: GUNNER_INITIAL_MOVE,
         has_melee: false,

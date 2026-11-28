@@ -174,6 +174,116 @@ pub enum MoveMode {
     Noclip,
 }
 
+/// Canonical per-edition movement ruleset selector (replaces overloading `quakeworld: bool`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveVariant {
+    NetQuake,
+    QuakeWorld,
+    Q2Classic,
+    Q2Rerelease,
+    Q2N64,
+    Q3Arena,
+}
+
+impl MoveVariant {
+    pub fn family(self) -> GameFamily {
+        match self {
+            Self::NetQuake | Self::QuakeWorld => GameFamily::Q1,
+            Self::Q2Classic | Self::Q2Rerelease | Self::Q2N64 => GameFamily::Q2,
+            Self::Q3Arena => GameFamily::Q3,
+        }
+    }
+
+    pub fn is_quakeworld(self) -> bool {
+        matches!(self, Self::QuakeWorld)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NetQuake => "q1",
+            Self::QuakeWorld => "qw",
+            Self::Q2Classic => "q2",
+            Self::Q2Rerelease => "q2-rerelease",
+            Self::Q2N64 => "q2-n64",
+            Self::Q3Arena => "q3",
+        }
+    }
+
+    pub fn move_profile(self) -> MoveProfile {
+        match self {
+            Self::NetQuake => MoveProfile::netquake(),
+            Self::QuakeWorld => MoveProfile::quakeworld(),
+            Self::Q2Classic => PlayerController::q2_classic_profile(),
+            Self::Q2Rerelease => PlayerController::q2_rerelease_profile(),
+            Self::Q2N64 => MoveProfile::q2_n64(),
+            Self::Q3Arena => MoveProfile::q3_arena(),
+        }
+    }
+
+    /// Authentic simulation tick dt per variant:
+    /// - `NetQuake` / `QuakeWorld`: `72 Hz` (`1/72 s`)
+    /// - `Q2Classic`: `10 Hz` (`0.1 s`)
+    /// - `Q2Rerelease` / `Q2N64`: `40 Hz` (`0.025 s`)
+    /// - `Q3Arena`: `125 Hz` (`0.008 s`)
+    pub fn tick_dt(self) -> f32 {
+        match self {
+            Self::NetQuake | Self::QuakeWorld => 1.0 / 72.0,
+            Self::Q2Classic => 1.0 / 10.0,
+            Self::Q2Rerelease | Self::Q2N64 => 1.0 / 40.0,
+            Self::Q3Arena => 1.0 / 125.0,
+        }
+    }
+
+    /// Authentic fallback weapon switch duration (`0.15s` Q2 Rerelease quick switch vs `0.60s` Q2 Classic).
+    pub fn weapon_switch_duration(self) -> f32 {
+        match self {
+            Self::NetQuake | Self::QuakeWorld => 0.0,
+            Self::Q2Classic => 0.60,
+            Self::Q2Rerelease | Self::Q2N64 => 0.15,
+            Self::Q3Arena => 0.45,
+        }
+    }
+
+    /// Resolve movement variant from an optional movement spec, fallback product ID, map path, and mode.
+    pub fn from_spec_and_context(
+        spec: Option<&str>,
+        fallback_product: &str,
+        map_path: &str,
+        mode: &str,
+    ) -> Self {
+        let raw = spec
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("native"))
+            .unwrap_or(fallback_product);
+        let s = raw.to_ascii_lowercase();
+        let map_norm = map_path
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        let is_q64_sp_map = (mode != "deathmatch" && !mode.starts_with("ctf"))
+            && (map_norm.starts_with("maps/q64/") || map_norm.starts_with("q64/"));
+
+        if s == "qw" || s.contains("quakeworld") || (s.starts_with("q1-") && s.ends_with("-ctf")) {
+            Self::QuakeWorld
+        } else if s == "q1" || s == "nq" || s == "netquake" || s.starts_with("q1-") {
+            Self::NetQuake
+        } else if s.starts_with("q3") {
+            Self::Q3Arena
+        } else if s == "q2-n64" || s == "n64" || s.ends_with("-n64") || is_q64_sp_map {
+            Self::Q2N64
+        } else if s == "q2-rerelease" || s.starts_with("q2-rerelease") {
+            Self::Q2Rerelease
+        } else if s.starts_with("q2") {
+            // If `spec` was a generic `"q2"` shorthand without explicit override and `fallback_product`
+            // is Q2 Rerelease / N64, honor `fallback_product` only when `spec` was omitted;
+            // when `spec` was explicitly `"q2"`, use `Q2Classic`.
+            Self::Q2Classic
+        } else {
+            Self::NetQuake
+        }
+    }
+}
+
 /// Player bounding box half-extents and eye height summary (kept synchronized with [`MoveProfile`]).
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerHullSpec {
@@ -216,7 +326,15 @@ impl PlayerHullSpec {
         };
         let weapon_switch_duration = match family {
             GameFamily::Q1 => 0.0,
-            GameFamily::Q2 => 0.25,
+            GameFamily::Q2 => {
+                if profile.quantize_position.is_none()
+                    || profile.crouch_gate == CrouchGate::Disabled
+                {
+                    0.15
+                } else {
+                    0.60
+                }
+            }
             GameFamily::Q3 => 0.45,
         };
         Self {
@@ -998,6 +1116,8 @@ pub struct PlayerController {
     prev_mouse_dy: f32,
     pub fov: f32,
     pub spec: PlayerHullSpec,
+    /// Active movement ruleset variant (`NetQuake`, `QuakeWorld`, `Q2Classic`, `Q2Rerelease`, `Q2N64`, `Q3Arena`).
+    pub move_variant: MoveVariant,
     /// Pure-data locomotion profile driving `quake_engine::physics::step_character`.
     pub move_profile: MoveProfile,
     /// Stable entity handle inside `UnifiedWorld` so multiple players step concurrently.
@@ -1136,6 +1256,14 @@ pub struct PlayerController {
     q2_bob_frac_sin: f32,
     q2_bob_pitch: f32,
     q2_bob_roll: f32,
+    /// True when the active session is deathmatch (gates SP-only N64 crouch hint).
+    pub is_deathmatch: bool,
+    /// Q2 64 SP crouch press counter & `10s` cooldown (`rerelease/p_client.cpp:3164-3173`).
+    pub n64_crouch_warn_times: u8,
+    pub n64_crouch_warning_until: f32,
+    prev_crouch_held: bool,
+    /// Queued centerprint localization key/message emitted by controller rules (e.g. `"$g_n64_crouching"`).
+    pub pending_centerprint: Option<String>,
 }
 
 fn flight_params_for_profile(profile: &MoveProfile) -> (f32, f32) {
@@ -1151,20 +1279,30 @@ fn flight_params_for_profile(profile: &MoveProfile) -> (f32, f32) {
     }
 }
 
-fn infer_family_from_profile(profile: &MoveProfile) -> (GameFamily, bool) {
+fn infer_variant_from_profile(profile: &MoveProfile) -> MoveVariant {
     if profile.input_scale_mode == InputScaleMode::CmdScale3D
         || profile.gravity_midpoint_split
         || profile.snap_velocity_int
     {
-        (GameFamily::Q3, false)
+        MoveVariant::Q3Arena
     } else if profile.trace_shape == CharacterTraceShape::PreExpandedHull {
-        (
-            GameFamily::Q1,
-            profile.water_accel_mode == quake_engine::contracts::WaterAccelMode::DotProduct,
-        )
+        if profile.water_accel_mode == quake_engine::contracts::WaterAccelMode::DotProduct {
+            MoveVariant::QuakeWorld
+        } else {
+            MoveVariant::NetQuake
+        }
+    } else if profile.crouch_gate == CrouchGate::Disabled {
+        MoveVariant::Q2N64
+    } else if profile.quantize_position.is_none() {
+        MoveVariant::Q2Rerelease
     } else {
-        (GameFamily::Q2, false)
+        MoveVariant::Q2Classic
     }
+}
+
+fn infer_family_from_profile(profile: &MoveProfile) -> (GameFamily, bool) {
+    let v = infer_variant_from_profile(profile);
+    (v.family(), v.is_quakeworld())
 }
 
 impl PlayerController {
@@ -1187,7 +1325,8 @@ impl PlayerController {
         let profile = default_profile_for_movement(family, false);
         let mut p = Self::with_profile(profile, EntityId(1), origin, yaw);
         p.custom_profile = false;
-        p.spec = PlayerHullSpec::from_move_profile(&profile, family, false);
+        p.spec = PlayerHullSpec::for_movement(family, false);
+        p.weapon_switch_duration = p.spec.weapon_switch_duration;
         p.synced_spec_key = (family, false);
         p
     }
@@ -1199,9 +1338,41 @@ impl PlayerController {
         let profile = default_profile_for_movement(family, true);
         let mut p = Self::with_profile(profile, EntityId(1), origin, yaw);
         p.custom_profile = false;
-        p.spec = PlayerHullSpec::from_move_profile(&profile, family, true);
+        p.spec = PlayerHullSpec::for_movement(family, true);
+        p.weapon_switch_duration = p.spec.weapon_switch_duration;
         p.synced_spec_key = (family, true);
         p
+    }
+
+    /// Construct a player controller from a dedicated [`MoveVariant`].
+    pub fn with_variant(variant: MoveVariant, origin: [f32; 3], yaw: f32) -> Self {
+        let mut p = match variant {
+            MoveVariant::NetQuake => Self::new(GameFamily::Q1, origin, yaw),
+            MoveVariant::QuakeWorld => Self::with_movement(GameFamily::Q1, true, origin, yaw),
+            MoveVariant::Q2Classic => Self::new(GameFamily::Q2, origin, yaw),
+            MoveVariant::Q3Arena => Self::new(GameFamily::Q3, origin, yaw),
+            MoveVariant::Q2Rerelease | MoveVariant::Q2N64 => {
+                Self::with_profile(variant.move_profile(), EntityId(1), origin, yaw)
+            }
+        };
+        p.custom_profile = true;
+        p.move_variant = variant;
+        p.n64_physics = variant == MoveVariant::Q2N64;
+        p.synced_n64_physics = p.n64_physics;
+        p.spec.weapon_switch_duration = variant.weapon_switch_duration();
+        p.weapon_switch_duration = p.spec.weapon_switch_duration;
+        p
+    }
+
+    /// Switch the active [`MoveVariant`] at runtime (updating `spec`, `move_profile`, `n64_physics`,
+    /// `weapon_switch_duration`, and tick cadence atomically).
+    pub fn set_move_variant(&mut self, variant: MoveVariant) {
+        self.set_move_profile(variant.move_profile());
+        self.move_variant = variant;
+        self.n64_physics = variant == MoveVariant::Q2N64;
+        self.synced_n64_physics = self.n64_physics;
+        self.spec.weapon_switch_duration = variant.weapon_switch_duration();
+        self.weapon_switch_duration = self.spec.weapon_switch_duration;
     }
 
     /// Construct a player controller directly from any pure-data [`MoveProfile`] and [`EntityId`],
@@ -1218,10 +1389,15 @@ impl PlayerController {
 
     /// Replace the active [`MoveProfile`] at runtime (synchronizing hull spec & posture bounds).
     pub fn set_move_profile(&mut self, profile: MoveProfile) {
-        let (family, qw) = infer_family_from_profile(&profile);
+        let variant = infer_variant_from_profile(&profile);
+        let (family, qw) = (variant.family(), variant.is_quakeworld());
+        self.move_variant = variant;
         self.move_profile = profile;
         self.custom_profile = true;
+        self.n64_physics = variant == MoveVariant::Q2N64;
+        self.synced_n64_physics = self.n64_physics;
         self.spec = PlayerHullSpec::from_move_profile(&profile, family, qw);
+        self.weapon_switch_duration = self.spec.weapon_switch_duration;
         self.synced_spec_key = (self.spec.family, self.spec.quakeworld);
         let (ff, fa) = flight_params_for_profile(&profile);
         self.flight_friction = ff;
@@ -1249,6 +1425,7 @@ impl PlayerController {
             GameFamily::Q2 => 0,                  // Blaster
             GameFamily::Q1 | GameFamily::Q3 => 1, // Q1 Shotgun / Q3 Machinegun
         };
+        let move_variant = infer_variant_from_profile(&profile);
         let spec = PlayerHullSpec::from_move_profile(&profile, family, quakeworld);
         let mut char_state =
             CharacterState::new(entity_id, vec3(origin[0], origin[1], origin[2]), &profile);
@@ -1280,6 +1457,7 @@ impl PlayerController {
             prev_mouse_dy: 0.0,
             fov: 90.0,
             spec,
+            move_variant,
             move_profile: profile,
             entity_id,
             custom_profile,
@@ -1365,17 +1543,27 @@ impl PlayerController {
             q2_bob_frac_sin: 0.0,
             q2_bob_pitch: 0.0,
             q2_bob_roll: 0.0,
+            is_deathmatch: false,
+            n64_crouch_warn_times: 0,
+            n64_crouch_warning_until: 0.0,
+            prev_crouch_held: false,
+            pending_centerprint: None,
         }
     }
 
-    /// Authentic fixed simulation timestep per movement family:
-    /// Q1 = 72 Hz, Q2 = 60 Hz, Q3 = 125 Hz.
-    pub fn authentic_tick_dt(family: GameFamily) -> f32 {
-        match family {
-            GameFamily::Q1 => 1.0 / 72.0,
-            GameFamily::Q2 => 1.0 / 60.0,
-            GameFamily::Q3 => 1.0 / 125.0,
-        }
+    /// Authentic fixed simulation timestep for this controller's active [`MoveVariant`]:
+    /// Q1/QW = 72 Hz, Q2 Classic = 10 Hz (`0.1s`), Q2 Rerelease / N64 = 40 Hz (`0.025s`), Q3 = 125 Hz.
+    pub fn active_tick_dt(&self) -> f32 {
+        Self::authentic_tick_dt(self.move_variant)
+    }
+
+    /// Authentic fixed simulation timestep per [`MoveVariant`]:
+    /// - `NetQuake` / `QuakeWorld`: `72 Hz` (`1/72 s`)
+    /// - `Q2Classic`: `10 Hz` (`0.1 s`)
+    /// - `Q2Rerelease` / `Q2N64`: `40 Hz` (`0.025 s`)
+    /// - `Q3Arena`: `125 Hz` (`0.008 s`)
+    pub fn authentic_tick_dt(variant: MoveVariant) -> f32 {
+        variant.tick_dt()
     }
 
     /// Begin a weapon switch matching original per-game source rules.
@@ -1943,7 +2131,7 @@ impl PlayerController {
         if dt <= 0.0 || !dt.is_finite() {
             return (false, false, false);
         }
-        let dt = dt.min(0.05);
+        let dt = dt.min(0.125);
         self.sim_time += dt;
         self.prev_origin = self.origin;
         self.apply_mouse_look(input);
@@ -1966,6 +2154,25 @@ impl PlayerController {
                 self.set_move_profile(p);
                 self.custom_profile = false;
                 self.synced_n64_physics = self.n64_physics;
+            }
+        }
+
+        // Q2 64 SP crouch press warning (`rerelease/p_client.cpp:3164-3173`):
+        // every 3rd crouch press up to 12 presses (with a 10s cooldown) emits `"$g_n64_crouching"`.
+        let crouch_just_pressed = input.crouch && !self.prev_crouch_held;
+        self.prev_crouch_held = input.crouch;
+        if crouch_just_pressed
+            && !self.is_deathmatch
+            && (self.move_variant == MoveVariant::Q2N64
+                || (self.spec.family == GameFamily::Q2
+                    && self.move_profile.crouch_gate == CrouchGate::Disabled))
+            && self.n64_crouch_warn_times < 12
+            && self.sim_time >= self.n64_crouch_warning_until
+        {
+            self.n64_crouch_warn_times += 1;
+            if self.n64_crouch_warn_times.is_multiple_of(3) {
+                self.n64_crouch_warning_until = self.sim_time + 10.0;
+                self.pending_centerprint = Some("$g_n64_crouching".to_string());
             }
         }
 
@@ -3357,5 +3564,128 @@ mod tests {
         assert!(q3_pad.ground_no_damage());
         assert!(q3_pad.ground_no_steps());
         assert_eq!(q3_pad.landed_impact_speed, 0.0);
+    }
+
+    #[test]
+    fn move_variants_tick_rates_weapon_switch_and_n64_crouch_warning_parity() {
+        assert_eq!(
+            MoveVariant::from_spec_and_context(
+                None,
+                "q1-classic-id1",
+                "maps/e1m1.bsp",
+                "singleplayer"
+            ),
+            MoveVariant::NetQuake
+        );
+        assert_eq!(
+            MoveVariant::from_spec_and_context(
+                None,
+                "q1-rerelease-mg1",
+                "maps/mg1m1.bsp",
+                "singleplayer"
+            ),
+            MoveVariant::NetQuake
+        );
+        assert_eq!(
+            MoveVariant::from_spec_and_context(
+                None,
+                "q1-classic-ctf",
+                "maps/ctf1.bsp",
+                "deathmatch"
+            ),
+            MoveVariant::QuakeWorld
+        );
+        assert_eq!(
+            MoveVariant::from_spec_and_context(
+                None,
+                "q2-classic-baseq2",
+                "maps/base1.bsp",
+                "singleplayer"
+            ),
+            MoveVariant::Q2Classic
+        );
+        assert_eq!(
+            MoveVariant::from_spec_and_context(
+                None,
+                "q2-rerelease-baseq2",
+                "maps/base1.bsp",
+                "singleplayer"
+            ),
+            MoveVariant::Q2Rerelease
+        );
+        assert_eq!(
+            MoveVariant::from_spec_and_context(
+                None,
+                "q2-rerelease-mg2",
+                "maps/mgu1m1.bsp",
+                "singleplayer"
+            ),
+            MoveVariant::Q2Rerelease
+        );
+        assert_eq!(
+            MoveVariant::from_spec_and_context(
+                None,
+                "q2-rerelease-n64",
+                "maps/q64/outpost.bsp",
+                "singleplayer"
+            ),
+            MoveVariant::Q2N64
+        );
+        assert_eq!(
+            MoveVariant::from_spec_and_context(
+                None,
+                "q2-classic-baseq2",
+                "maps/q64/outpost.bsp",
+                "singleplayer"
+            ),
+            MoveVariant::Q2N64
+        );
+        assert_eq!(
+            MoveVariant::from_spec_and_context(
+                Some("q3"),
+                "q3-missionpack",
+                "maps/q64/outpost.bsp",
+                "singleplayer"
+            ),
+            MoveVariant::Q3Arena
+        );
+
+        let q2_cl = PlayerController::with_variant(MoveVariant::Q2Classic, [0.0, 0.0, 24.0], 0.0);
+        let q2_rr = PlayerController::with_variant(MoveVariant::Q2Rerelease, [0.0, 0.0, 24.0], 0.0);
+        let mut q2_64 = PlayerController::with_variant(MoveVariant::Q2N64, [0.0, 0.0, 24.0], 0.0);
+        assert!((q2_cl.active_tick_dt() - 0.1).abs() < 1e-6);
+        assert!((q2_rr.active_tick_dt() - 0.025).abs() < 1e-6);
+        assert!((q2_64.active_tick_dt() - 0.025).abs() < 1e-6);
+        assert!((q2_cl.spec.weapon_switch_duration - 0.60).abs() < 1e-6);
+        assert!((q2_rr.spec.weapon_switch_duration - 0.15).abs() < 1e-6);
+        assert_eq!(q2_cl.move_profile.quantize_position, Some(0.125));
+        assert_eq!(q2_rr.move_profile.quantize_position, None);
+        assert_eq!(q2_64.move_profile.crouch_gate, CrouchGate::Disabled);
+
+        let collider = floor_world(SurfaceFlags::NONE);
+        for press in 1..=3 {
+            let mut down = PlayerInputState {
+                crouch: true,
+                ..Default::default()
+            };
+            q2_64.step(0.025, &mut down, &collider);
+            let mut up = PlayerInputState::default();
+            q2_64.step(0.025, &mut up, &collider);
+            if press < 3 {
+                assert!(q2_64.pending_centerprint.is_none());
+            } else {
+                assert_eq!(
+                    q2_64.pending_centerprint.take().as_deref(),
+                    Some("$g_n64_crouching")
+                );
+            }
+        }
+        // Cooldown suppresses counter increments during the next 10s window.
+        let mut down = PlayerInputState {
+            crouch: true,
+            ..Default::default()
+        };
+        q2_64.step(0.025, &mut down, &collider);
+        assert_eq!(q2_64.n64_crouch_warn_times, 3);
     }
 }

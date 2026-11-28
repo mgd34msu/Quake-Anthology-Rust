@@ -18,9 +18,17 @@ use quake_bots::{
 };
 use quake_content::q1_charmed::{charmed_band, hipnotic_fov_reject, target_too_far, CharmedBand};
 use quake_core::math::{add3, angle_vectors, dot3, length3, normalize3_or_zero, scale3, sub3};
+pub use quake_network::unified_snapshot_codec::EntityEra;
 
 use crate::contracts::{vec3, ContentMask, DamageFlags, EntityId, TraceProfile, Vec3};
+use crate::inventory::extra_damage_flags;
 use crate::spatial::UnifiedWorld;
+
+/// Exact Q2 Rogue / Rerelease `MOD_CHAINFIST` (`g_local.h:1059`) — bypasses Nightmare pain immunity!
+pub const MOD_CHAINFIST: u32 = 40;
+
+/// Exact Q2 Rogue / Rerelease `MOD_TESLA` (`g_local.h:1064`, `m_shambler.cpp:314`).
+pub const MOD_TESLA: u32 = 45;
 
 // ---------------------------------------------------------------------------
 // Unified Factions & Perception
@@ -115,13 +123,17 @@ impl FactionMatrix {
 /// Per-actor perception parameters (LOS, melee threshold, FOV, sound wake, trails).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PerceptionSpec {
-    /// Melee range threshold (`120.0` for classic Q1 `RANGE_MELEE`, `80.0` for Q2 `MELEE_DISTANCE`).
+    /// Melee range threshold (`120.0` Q1 `RANGE_MELEE`, `80.0` Classic Q2 `MELEE_DISTANCE`, `20.0` Q2 Rerelease `RANGE_MELEE`).
     pub melee_distance: f32,
     pub near_distance: f32,
     pub mid_distance: f32,
     pub sight_range: f32,
-    /// Forward dot threshold for `infront` checks (`0.3` in Q1/Q2).
+    /// Forward dot threshold for `infront` checks (`0.3` in Q1/Classic Q2, `-0.30` in Q2 Rerelease).
     pub fov_cos: f32,
+    /// Narrowed forward dot threshold for unalerted `AMBUSH` monsters (`0.15` in Q2 Rerelease `g_ai.cpp:461`).
+    pub ambush_fov_cos: f32,
+    /// Optional Classic Q2 `client->light_level <= 5` darkness stealth threshold (`Some(5)` Classic Q2, `None` Q2 Rerelease).
+    pub light_stealth_max: Option<u8>,
     /// Eye offset from entity origin (`+25` walk/fly Q1, `+10` swim Q1, species viewheight Q2/bots).
     pub view_ofs_z: f32,
     pub sound_wake_radius: f32,
@@ -142,6 +154,8 @@ impl PerceptionSpec {
             mid_distance: 1000.0,
             sight_range: 2048.0,
             fov_cos: 0.3,
+            ambush_fov_cos: 0.3,
+            light_stealth_max: None,
             view_ofs_z: if swimming { 10.0 } else { 25.0 },
             sound_wake_radius: 1000.0,
             sound_requires_los: false,
@@ -153,7 +167,7 @@ impl PerceptionSpec {
         }
     }
 
-    /// Q2 monster perception (`quake-2/game/g_local.h:80`, `g_ai.c`).
+    /// Classic Q2 monster perception (`quake-2/game/g_local.h:80`, `g_ai.c:553`).
     pub const fn q2_standard(view_ofs_z: f32) -> Self {
         Self {
             melee_distance: 80.0,
@@ -161,7 +175,31 @@ impl PerceptionSpec {
             mid_distance: 1000.0,
             sight_range: 2048.0,
             fov_cos: 0.3,
+            ambush_fov_cos: 0.3,
+            light_stealth_max: Some(5),
             view_ofs_z,
+            sound_wake_radius: 1000.0,
+            sound_requires_los: false,
+            ambush_hears_in_los: true,
+            defer_sight_sound_until_los: true,
+            use_player_trail: true,
+            use_point_combat: true,
+            invis_revealed_by_flag_or_fire: false,
+        }
+    }
+
+    /// Q2 Rerelease monster perception (`quake2-rerelease-dll/rerelease/g_local.h:2296-2298`, `g_ai.cpp:458-464`):
+    /// `20.0 / 440.0 / 940.0` range bands, `fov_cos = -0.30` (`0.15` when unalerted ambush), and NO `light_level <= 5` stealth!
+    pub const fn q2_rerelease() -> Self {
+        Self {
+            melee_distance: 20.0,
+            near_distance: 440.0,
+            mid_distance: 940.0,
+            sight_range: 2048.0,
+            fov_cos: -0.30,
+            ambush_fov_cos: 0.15,
+            light_stealth_max: None,
+            view_ofs_z: 25.0,
             sound_wake_radius: 1000.0,
             sound_requires_los: false,
             ambush_hears_in_los: true,
@@ -180,6 +218,8 @@ impl PerceptionSpec {
             mid_distance: 1024.0,
             sight_range: 4096.0,
             fov_cos: 0.2,
+            ambush_fov_cos: 0.2,
+            light_stealth_max: None,
             view_ofs_z: 26.0,
             sound_wake_radius: 1024.0,
             sound_requires_los: false,
@@ -188,6 +228,32 @@ impl PerceptionSpec {
             use_player_trail: false,
             use_point_combat: false,
             invis_revealed_by_flag_or_fire: true,
+        }
+    }
+
+    #[inline]
+    pub const fn with_view_ofs_z(mut self, view_ofs_z: f32) -> Self {
+        self.view_ofs_z = view_ofs_z;
+        self
+    }
+
+    /// Evaluates `infront` cone (`dot > ambush_fov_cos` when unalerted ambush, else `dot > fov_cos`).
+    #[inline]
+    pub fn in_front(&self, forward: Vec3, to_target_dir: Vec3, unalerted_ambush: bool) -> bool {
+        let threshold = if unalerted_ambush {
+            self.ambush_fov_cos
+        } else {
+            self.fov_cos
+        };
+        dot3(forward, to_target_dir) > threshold
+    }
+
+    /// Returns `true` when `light_level` conceals a quiet player in darkness (`Classic Q2 <= 5`, `false` in Q2 Rerelease).
+    #[inline]
+    pub const fn concealed_by_darkness(&self, light_level: u8) -> bool {
+        match self.light_stealth_max {
+            Some(max_l) => light_level <= max_l,
+            None => false,
         }
     }
 }
@@ -350,6 +416,70 @@ pub enum AttackCheckMode {
     Passive,
 }
 
+/// Reusable range-banded firing probability table (`M_CheckAttack` Classic vs `M_CheckAttack_Base` Rerelease).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RangeChanceTable {
+    pub melee: f32,
+    pub near: f32,
+    pub mid: f32,
+    pub far: f32,
+    pub stand_ground: f32,
+    pub easy_scale: f32,
+    pub hard_scale: f32,
+    pub easy_melee_skip_prob: f32,
+}
+
+impl RangeChanceTable {
+    /// Classic Q2 `M_CheckAttack` (`quake-2/game/g_ai.c:965-1005`).
+    pub const fn q2_classic() -> Self {
+        Self {
+            melee: 0.20,
+            near: 0.10,
+            mid: 0.02,
+            far: 0.0,
+            stand_ground: 0.40,
+            easy_scale: 0.5,
+            hard_scale: 2.0,
+            easy_melee_skip_prob: 0.75,
+        }
+    }
+
+    /// Q2 Rerelease `M_CheckAttack` (`quake2-rerelease-dll/rerelease/g_ai.cpp:1017-1044, 1100`):
+    /// `0.40 / 0.25 / 0.06 / 0.0` (`stand_ground: 0.70`), uniform across all skills (`1.0 / 1.0 / 0.0`).
+    pub const fn q2_rerelease() -> Self {
+        Self {
+            melee: 0.40,
+            near: 0.25,
+            mid: 0.06,
+            far: 0.0,
+            stand_ground: 0.70,
+            easy_scale: 1.0,
+            hard_scale: 1.0,
+            easy_melee_skip_prob: 0.0,
+        }
+    }
+
+    #[inline]
+    pub const fn into_attack_check(
+        self,
+        cooldown_base: f32,
+        cooldown_rand: f32,
+    ) -> AttackCheckMode {
+        AttackCheckMode::RangeChances {
+            melee: self.melee,
+            near: self.near,
+            mid: self.mid,
+            far: self.far,
+            stand_ground: self.stand_ground,
+            easy_scale: self.easy_scale,
+            hard_scale: self.hard_scale,
+            easy_melee_skip_prob: self.easy_melee_skip_prob,
+            cooldown_base,
+            cooldown_rand,
+        }
+    }
+}
+
 /// Sequential multi-shot volley timing (`enforcer`, `wizard`, `hknight`, `shalrath`, `gunner`, `scourge`, etc.).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VolleySpec {
@@ -376,13 +506,35 @@ pub struct PreLockAimSpec {
     pub sound: &'static str,
 }
 
-/// Nightmare `SUB_AttackFinished` and `SUB_CheckRefire` gating.
+/// Nightmare `SUB_AttackFinished`, `SUB_CheckRefire`, and Q2 Nightmare pain-immunity gating.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NightmareRefireSpec {
-    /// When `true` and `skill >= 3`, `SUB_AttackFinished` does not set a post-attack cooldown.
+    /// When `true` and `skill >= 3`, `SUB_AttackFinished` does not set a post-attack cooldown
+    /// (`true` Classic Q1 `progs106/subs.qc:242`, `false` Q1 Rerelease `quakec/subs.qc:315`).
     pub skip_attack_finished: bool,
     /// When `true` and `skill >= 3 && visible(enemy)`, loops immediately (`soldier`, `enforcer`).
     pub check_refire: bool,
+    /// When `true` and `skill >= 3`, sets `pain_finished = now + 5.0` after pain (`combat.qc:201`).
+    pub nightmare_pain_cooldown_5s: bool,
+    /// When `true` and `skill >= 3`, suppresses pain flinch animations unless `means_of_death == MOD_CHAINFIST`
+    /// (`quake-2/game/m_*.c`, `rerelease/g_monster.cpp:232` `M_ShouldReactToPain`).
+    pub suppress_pain_on_skill3: bool,
+}
+
+impl NightmareRefireSpec {
+    pub const Q1_NO_SKIP: Self = Self {
+        skip_attack_finished: false,
+        check_refire: false,
+        nightmare_pain_cooldown_5s: true,
+        suppress_pain_on_skill3: false,
+    };
+
+    pub const Q2: Self = Self {
+        skip_attack_finished: false,
+        check_refire: false,
+        nightmare_pain_cooldown_5s: false,
+        suppress_pain_on_skill3: true,
+    };
 }
 
 /// Power armor capability (`POWER_ARMOR_SCREEN` / `POWER_ARMOR_SHIELD`).
@@ -413,7 +565,8 @@ impl PowerArmorSpec {
         skill3_bonus_cells: 0,
     };
 
-    /// Evaluates exact `g_combat.c:218-252` integer-truncated power armor absorption.
+    /// Evaluates exact `g_combat.cpp:194-252` integer-truncated power armor absorption, including
+    /// `DAMAGE_ENERGY` `0.5x` max-save / `2x` cell drain and `max(damage_per_cell, used)` cell floor.
     /// Returns `(absorbed_damage, cells_spent)`.
     pub fn absorb(
         &self,
@@ -429,27 +582,43 @@ impl PowerArmorSpec {
             || self.kind == PowerArmorKind::None
             || dflags.contains(DamageFlags::NO_ARMOR)
             || dflags.contains(DamageFlags::NO_PROTECTION)
+            || dflags.contains(extra_damage_flags::NO_POWER_ARMOR)
             || (self.disabled_during_attack2 && in_attack2)
         {
             return (0, 0);
         }
-        match self.kind {
-            PowerArmorKind::None => (0, 0),
+        let is_energy = dflags.contains(DamageFlags::ENERGY);
+        let (damage_per_cell, desired_save) = match self.kind {
+            PowerArmorKind::None => return (0, 0),
             PowerArmorKind::Screen => {
                 if dot3(monster_forward, to_hit_dir) <= self.frontal_cone_dot {
                     return (0, 0);
                 }
-                let save = (damage / 3).min(current_cells);
-                (save, save)
+                (1, (damage / 3).max(1))
             }
-            PowerArmorKind::Shield => {
-                let raw_save = (2 * damage) / 3;
-                let max_save = current_cells * 2;
-                let save = raw_save.min(max_save);
-                let cells_used = save / 2;
-                (save, cells_used)
-            }
+            PowerArmorKind::Shield => (2, ((2 * damage) / 3).max(1)),
+        };
+
+        let mut max_save = current_cells.saturating_mul(damage_per_cell);
+        if max_save <= 0 {
+            return (0, 0);
         }
+        if is_energy {
+            max_save = (max_save / 2).max(1);
+        }
+
+        let save = desired_save.min(max_save).min(damage);
+        if save <= 0 {
+            return (0, 0);
+        }
+
+        let raw_used = if is_energy {
+            (save / damage_per_cell) * 2
+        } else {
+            save / damage_per_cell
+        };
+        let cells_used = raw_used.max(1).max(damage_per_cell).min(current_cells);
+        (save, cells_used)
     }
 }
 
@@ -518,6 +687,27 @@ pub enum BossSpecialSpec {
         eye_lasers_enabled: bool,
         tongue_pull_enabled: bool,
     },
+    ShalrathPod {
+        homing_speed: f32,
+        nightmare_homing_speed: f32,
+    },
+    Q2Shambler {
+        lightning_damage_min: i32,
+        lightning_damage_max: i32,
+        lightning_mod: u32,
+        smash_damage: f32,
+        claw_damage: f32,
+    },
+    MutantLeap {
+        enabled: bool,
+        leap_damage: f32,
+    },
+    Supertank {
+        homing_rockets: bool,
+    },
+    Turret {
+        combat_armor: i32,
+    },
     Boss3Stand,
     InsaneMarine,
 }
@@ -580,13 +770,140 @@ impl MonsterSpeciesSpec {
         }
     }
 
+    /// Regular Combat Armor points carried by this species (e.g. `50` on Q2 Rerelease `monster_turret`).
+    #[inline]
+    pub const fn combat_armor(&self) -> i32 {
+        match self.special {
+            BossSpecialSpec::Turret { combat_armor } => combat_armor,
+            _ => 0,
+        }
+    }
+
+    /// Effective homing pod speed for `monster_shalrath` (`250.0` Rerelease vs `350.0` Classic Nightmare).
+    #[inline]
+    pub const fn pod_homing_speed(&self, skill: u8) -> Option<f32> {
+        match self.special {
+            BossSpecialSpec::ShalrathPod {
+                homing_speed,
+                nightmare_homing_speed,
+            } => Some(if skill >= 3 {
+                nightmare_homing_speed
+            } else {
+                homing_speed
+            }),
+            _ => None,
+        }
+    }
+
+    /// Exact Q2 Rerelease / Call of the Machine `monster_shambler` (`rerelease/m_shambler.cpp:287-598`):
+    /// `"models/monsters/shambler/tris.md2"`, `600` HP, `mass: 500`, `half_explosion_damage: false`,
+    /// unlimited hitscan `8..11` `MOD_TESLA` lightning (3 bolts on all skills), `115` smash / `75` claw!
+    pub fn q2_shambler(spawnflags: u32) -> Self {
+        Self {
+            classname: "monster_shambler",
+            model: "models/monsters/shambler/tris.md2",
+            default_skin: 0,
+            model_scale: 1.0,
+            max_health: 600,
+            skill_health_bonus: 0,
+            mass: 500.0,
+            mins: vec3(-32.0, -32.0, -24.0),
+            maxs: vec3(32.0, 32.0, 64.0),
+            walk_speed: 76.67,
+            run_speed: 213.33,
+            yaw_speed: 20.0,
+            locomotion: LocomotionKind::Walk,
+            counts_in_total_monsters: true,
+            immune_to_laser: false,
+            half_explosion_damage: false,
+            perception: PerceptionSpec::q2_rerelease().with_view_ofs_z(48.0),
+            pain: PainRule::ThresholdWithBloodySkin {
+                threshold: 31,
+                cooldown: 2.0,
+                anim_secs: 0.6,
+                damaged_skin: 0,
+            },
+            gib: GibRule {
+                gib_health: -60,
+                inclusive_check: false,
+                always_gib: false,
+                never_meat_gib: false,
+                head_model: Some("models/objects/gibs/head2/tris.md2"),
+                gib_models: [
+                    "models/objects/gibs/sm_meat/tris.md2",
+                    "models/objects/gibs/bone/tris.md2",
+                    "models/objects/gibs/chest/tris.md2",
+                ],
+            },
+            infight: InfightRule {
+                allow_same_class: false,
+                ignore_shots: (spawnflags & 1) != 0, // `SPAWNFLAG_SHAMBLER_PRECISE` sets `AI_IGNORE_SHOTS`
+                require_locomotion_match: true,
+                never_mad_at_player: false,
+            },
+            attack_check: AttackCheckMode::UnconditionalInRange {
+                max_range: 8192.0, // Unlimited 8192u hitscan lightning (`m_shambler.cpp:303`)
+                cooldown_base: 0.8,
+                cooldown_rand: 0.6,
+            },
+            melee_reach: 80.0,
+            melee_damage: 115.0,
+            volley: Some(VolleySpec {
+                shot_count: 3,
+                windup_secs: 0.8,
+                shot_interval_secs: 0.1,
+                reaim_each_shot: true,
+                yaw_step_deg: 0.0,
+                yaw_start_deg: 0.0,
+                projectile_speed: 0.0, // Hitscan!
+                damage_per_shot: 9.5,
+                splash_radius: 0.0,
+                nightmare_extra_shots: 0, // 3 bolts on ALL skills (`m_shambler.cpp:326-328`)!
+            }),
+            pre_lock_rail: None,
+            nightmare: NightmareRefireSpec::Q2,
+            power_armor: PowerArmorSpec::NONE,
+            death: DeathSequenceSpec {
+                death_anim_secs: 1.1,
+                visual_boss_explode_after_anim: false,
+                explosion_damage: 0.0,
+                explosion_radius: 0.0,
+                remove_on_finish: false,
+                builtin_drop_item: None,
+                suppress_drop_when_gibbed: false,
+                transform_into_class: None,
+            },
+            special: BossSpecialSpec::Q2Shambler {
+                lightning_damage_min: 8,
+                lightning_damage_max: 11,
+                lightning_mod: MOD_TESLA,
+                smash_damage: 115.0,
+                claw_damage: 75.0,
+            },
+        }
+    }
+
+    /// Era-aware lookup resolving shared classnames such as `monster_shambler` (`EntityEra::Q2` -> [`Self::q2_shambler`]).
+    pub fn lookup_with_era(
+        classname: &str,
+        era: EntityEra,
+        rerelease: bool,
+        xatrix_or_rogue: bool,
+        spawnflags: u32,
+    ) -> Option<Self> {
+        if classname == "monster_shambler" && era == EntityEra::Q2 {
+            return Some(Self::q2_shambler(spawnflags));
+        }
+        Self::lookup(classname, rerelease, xatrix_or_rogue, spawnflags)
+    }
+
     /// Looks up an exact `qsrc`-verified monster specification.
-    /// `rerelease` and `xatrix` flags parameterize Classic vs Rerelease/Xatrix
+    /// `rerelease` and `xatrix_or_rogue` flags parameterize Classic vs Rerelease/Expansion
     /// behavior purely as data (zero `GameFamily` enum!).
     pub fn lookup(
         classname: &str,
         rerelease: bool,
-        xatrix_rules: bool,
+        xatrix_or_rogue: bool,
         spawnflags: u32,
     ) -> Option<Self> {
         let q1_std_gib = |head: Option<&'static str>, gib_health: i32| GibRule {
@@ -604,8 +921,17 @@ impl MonsterSpeciesSpec {
             never_mad_at_player: false,
         };
         let q1_nightmare = |check_refire: bool| NightmareRefireSpec {
-            skip_attack_finished: true,
+            skip_attack_finished: !rerelease, // `quakec/subs.qc:315`: Rerelease keeps normal cooldown on Nightmare!
             check_refire,
+            nightmare_pain_cooldown_5s: true,
+            suppress_pain_on_skill3: false,
+        };
+        let q2_perception = |view_ofs_z: f32| {
+            if rerelease {
+                PerceptionSpec::q2_rerelease().with_view_ofs_z(view_ofs_z)
+            } else {
+                PerceptionSpec::q2_standard(view_ofs_z)
+            }
         };
         let q2_infight = |ignore_shots: bool| InfightRule {
             allow_same_class: false,
@@ -625,18 +951,12 @@ impl MonsterSpeciesSpec {
                 "models/objects/gibs/chest/tris.md2",
             ],
         };
-        let q2_range_default = AttackCheckMode::RangeChances {
-            melee: 0.2,
-            near: 0.1,
-            mid: 0.02,
-            far: 0.0,
-            stand_ground: 0.4,
-            easy_scale: 0.5,
-            hard_scale: 2.0,
-            easy_melee_skip_prob: 0.75,
-            cooldown_base: 0.8,
-            cooldown_rand: 0.6,
-        };
+        let q2_range_default = (if rerelease {
+            RangeChanceTable::q2_rerelease()
+        } else {
+            RangeChanceTable::q2_classic()
+        })
+        .into_attack_check(0.8, 0.6);
         let no_death_explode = DeathSequenceSpec {
             death_anim_secs: 1.0,
             visual_boss_explode_after_anim: false,
@@ -1140,7 +1460,7 @@ impl MonsterSpeciesSpec {
                     reaim_each_shot: false,
                     yaw_step_deg: 0.0,
                     yaw_start_deg: 0.0,
-                    projectile_speed: 400.0,
+                    projectile_speed: 250.0, // Pod homing speed (`250.0` Rerelease vs `350.0` Classic Nightmare)
                     damage_per_shot: 40.0,
                     splash_radius: 80.0,
                     nightmare_extra_shots: 0,
@@ -1149,7 +1469,10 @@ impl MonsterSpeciesSpec {
                 nightmare: q1_nightmare(false),
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
-                special: BossSpecialSpec::None,
+                special: BossSpecialSpec::ShalrathPod {
+                    homing_speed: 250.0,
+                    nightmare_homing_speed: if rerelease { 250.0 } else { 350.0 },
+                },
             },
             "monster_shambler" | "monster_super_shambler" => {
                 let super_s = classname == "monster_super_shambler";
@@ -1208,7 +1531,8 @@ impl MonsterSpeciesSpec {
                         projectile_speed: 0.0,
                         damage_per_shot: 10.0,
                         splash_radius: 0.0,
-                        nightmare_extra_shots: 1, // 4th bolt on Nightmare (`shambler.qc:259`)
+                        // Classic `progs106/shambler.qc:259` = 4th bolt on Nightmare; Rerelease `quakec/monsters/shambler.qc:310` = 3 bolts!
+                        nightmare_extra_shots: if rerelease { 0 } else { 1 },
                     }),
                     pre_lock_rail: None,
                     nightmare: q1_nightmare(false),
@@ -1359,10 +1683,11 @@ impl MonsterSpeciesSpec {
                     play_sound: false,
                 },
                 gib: GibRule {
-                    gib_health: if rerelease { -35 } else { i32::MIN },
+                    // Only Hipnotic (`rotfish.qc:161`) gibs fish at `-20`; `id1`/`mg1`/`mg3`/`rogue` never gib fish!
+                    gib_health: if xatrix_or_rogue { -20 } else { i32::MIN },
                     inclusive_check: false,
                     always_gib: false,
-                    never_meat_gib: !rerelease,
+                    never_meat_gib: !xatrix_or_rogue,
                     head_model: None, // Never h_player.mdl
                     gib_models: ["progs/gib1.mdl", "progs/gib2.mdl", "progs/gib3.mdl"],
                 },
@@ -1468,10 +1793,7 @@ impl MonsterSpeciesSpec {
                 melee_damage: 0.0,
                 volley: None,
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q1_NO_SKIP,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::ShubNiggurath {
@@ -1645,10 +1967,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q1_NO_SKIP,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::Scourge {
@@ -1694,10 +2013,7 @@ impl MonsterSpeciesSpec {
                 melee_damage: 0.0,
                 volley: None,
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q1_NO_SKIP,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::Decoy {
@@ -1737,10 +2053,7 @@ impl MonsterSpeciesSpec {
                 melee_damage: 110.0,
                 volley: None,
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q1_NO_SKIP,
                 power_armor: PowerArmorSpec::NONE,
                 death: DeathSequenceSpec {
                     death_anim_secs: 0.0,
@@ -1832,10 +2145,7 @@ impl MonsterSpeciesSpec {
                         nightmare_extra_shots: 0,
                     }),
                     pre_lock_rail: None,
-                    nightmare: NightmareRefireSpec {
-                        skip_attack_finished: false,
-                        check_refire: false,
-                    },
+                    nightmare: NightmareRefireSpec::Q1_NO_SKIP,
                     power_armor: PowerArmorSpec::NONE,
                     death: DeathSequenceSpec {
                         death_anim_secs: 1.5,
@@ -2085,10 +2395,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q1_NO_SKIP,
                 power_armor: PowerArmorSpec::NONE,
                 death: DeathSequenceSpec {
                     remove_on_finish: true,
@@ -2318,7 +2625,7 @@ impl MonsterSpeciesSpec {
                         "monster_army"
                     },
                     rerelease,
-                    xatrix_rules,
+                    xatrix_or_rogue,
                     spawnflags,
                 )?;
                 base.classname = if classname == "monster_enforcer_infected" {
@@ -2360,7 +2667,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(25.0),
+                perception: q2_perception(25.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 0,
                     cooldown: 3.0,
@@ -2405,10 +2712,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode, // ZERO fake Q2 ammo drops!
                 special: BossSpecialSpec::None,
@@ -2436,7 +2740,7 @@ impl MonsterSpeciesSpec {
                     counts_in_total_monsters: true,
                     immune_to_laser: false,
                     half_explosion_damage: false,
-                    perception: PerceptionSpec::q2_standard(25.0),
+                    perception: q2_perception(25.0),
                     pain: PainRule::ThresholdWithBloodySkin {
                         threshold: 0,
                         cooldown: 3.0,
@@ -2461,10 +2765,7 @@ impl MonsterSpeciesSpec {
                         nightmare_extra_shots: 0,
                     }),
                     pre_lock_rail: None,
-                    nightmare: NightmareRefireSpec {
-                        skip_attack_finished: false,
-                        check_refire: false,
-                    },
+                    nightmare: NightmareRefireSpec::Q2,
                     power_armor: PowerArmorSpec::NONE,
                     death: no_death_explode,
                     special: BossSpecialSpec::None,
@@ -2487,7 +2788,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(25.0),
+                perception: q2_perception(25.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 50,
                     cooldown: 3.0,
@@ -2497,29 +2798,26 @@ impl MonsterSpeciesSpec {
                 gib: q2_gib(-60),
                 infight: q2_infight(false),
                 // Classic Q2 `m_berserk.c:446` has `attack = NULL` (strictly melee-only)!
-                // Jump-slam ONLY exists when `rerelease == true` && `(spawnflags & 8) == 0`.
+                // Jump-slam (`T_SlamRadiusDamage` `8` dmg, `165` radius) ONLY exists when `rerelease && (spawnflags & 8) == 0`.
                 attack_check: AttackCheckMode::MeleeOnly,
                 melee_reach: 80.0,
                 melee_damage: 17.5,
                 volley: None,
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::BerserkSlam {
                     enabled: rerelease && (spawnflags & 8) == 0,
                     cooldown_secs: 5.0,
                     slam_radius: 165.0,
-                    slam_damage: 30.0,
+                    slam_damage: 8.0,
                 },
             },
             "monster_brain" => {
                 // Classic baseq2 `m_brain.c:661` comments out `brain_attack` (`NULL`).
                 // Lasers & tongue pull enabled ONLY in Xatrix or Rerelease (unless `SPAWNFLAG_BRAIN_NO_LASERS = 8`).
-                let ranged_enabled = (xatrix_rules || rerelease) && (spawnflags & 8) == 0;
+                let ranged_enabled = (xatrix_or_rogue || rerelease) && (spawnflags & 8) == 0;
                 Self {
                     classname: "monster_brain",
                     model: "models/monsters/brain/tris.md2",
@@ -2537,7 +2835,7 @@ impl MonsterSpeciesSpec {
                     counts_in_total_monsters: true,
                     immune_to_laser: false,
                     half_explosion_damage: false,
-                    perception: PerceptionSpec::q2_standard(25.0),
+                    perception: q2_perception(25.0),
                     pain: PainRule::ThresholdWithBloodySkin {
                         threshold: 25,
                         cooldown: 3.0,
@@ -2570,10 +2868,7 @@ impl MonsterSpeciesSpec {
                         None
                     },
                     pre_lock_rail: None,
-                    nightmare: NightmareRefireSpec {
-                        skip_attack_finished: false,
-                        check_refire: false,
-                    },
+                    nightmare: NightmareRefireSpec::Q2,
                     power_armor: PowerArmorSpec {
                         kind: PowerArmorKind::Screen,
                         cells: 100,
@@ -2597,7 +2892,7 @@ impl MonsterSpeciesSpec {
                 skill_health_bonus: 0,
                 mass: 400.0,
                 mins: vec3(-32.0, -32.0, -24.0),
-                maxs: vec3(32.0, 32.0, 64.0),
+                maxs: vec3(32.0, 32.0, if rerelease { 42.0 } else { 64.0 }),
                 walk_speed: 65.0,
                 run_speed: 161.7,
                 yaw_speed: 20.0,
@@ -2605,7 +2900,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(40.0),
+                perception: q2_perception(40.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 25,
                     cooldown: 3.0,
@@ -2625,24 +2920,25 @@ impl MonsterSpeciesSpec {
                     damage: 50.0,
                     sound: "gladiator/railgun.wav",
                 }),
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::None,
             },
             "monster_gladb" => Self {
                 classname: "monster_gladb",
-                model: "models/monsters/gladb/tris.md2",
-                default_skin: 0,
+                model: if rerelease {
+                    "models/monsters/gladiatr/tris.md2"
+                } else {
+                    "models/monsters/gladb/tris.md2"
+                },
+                default_skin: if rerelease { 2 } else { 0 },
                 model_scale: 1.0,
-                max_health: 800,
+                max_health: if rerelease { 250 } else { 800 },
                 skill_health_bonus: 0,
-                mass: 400.0,
+                mass: if rerelease { 350.0 } else { 400.0 },
                 mins: vec3(-32.0, -32.0, -24.0),
-                maxs: vec3(32.0, 32.0, 64.0),
+                maxs: vec3(32.0, 32.0, if rerelease { 42.0 } else { 64.0 }),
                 walk_speed: 65.0,
                 run_speed: 161.7,
                 yaw_speed: 20.0,
@@ -2650,12 +2946,12 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(40.0),
+                perception: q2_perception(40.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 25,
                     cooldown: 3.0,
                     anim_secs: 0.6,
-                    damaged_skin: 1,
+                    damaged_skin: if rerelease { 3 } else { 1 },
                 },
                 gib: q2_gib(-175),
                 infight: q2_infight(false),
@@ -2670,18 +2966,15 @@ impl MonsterSpeciesSpec {
                     yaw_step_deg: 0.0,
                     yaw_start_deg: 0.0,
                     projectile_speed: 725.0,
-                    damage_per_shot: 100.0,
-                    splash_radius: 60.0,
+                    damage_per_shot: if rerelease { 35.0 } else { 100.0 },
+                    splash_radius: if rerelease { 45.0 } else { 60.0 },
                     nightmare_extra_shots: 1,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec {
                     kind: PowerArmorKind::Shield,
-                    cells: 400,
+                    cells: if rerelease { 250 } else { 400 },
                     frontal_cone_dot: 0.3,
                     disabled_during_attack2: false,
                     skill3_bonus_cells: 0,
@@ -2707,7 +3000,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(80.0),
+                perception: q2_perception(80.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 50,
                     cooldown: 3.0,
@@ -2722,9 +3015,9 @@ impl MonsterSpeciesSpec {
                     mid: 0.2,
                     far: 0.0,
                     stand_ground: 0.4,
-                    easy_scale: 0.5,
-                    hard_scale: 2.0,
-                    easy_melee_skip_prob: 0.75,
+                    easy_scale: if rerelease { 1.0 } else { 0.5 },
+                    hard_scale: if rerelease { 1.0 } else { 2.0 },
+                    easy_melee_skip_prob: if rerelease { 0.0 } else { 0.75 },
                     cooldown_base: 0.6,
                     cooldown_rand: 0.4,
                 },
@@ -2743,10 +3036,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 // 0-damage visual `BossExplode` AFTER full 5.0s death animation!
                 death: DeathSequenceSpec {
@@ -2778,7 +3068,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(60.0),
+                perception: q2_perception(60.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 50,
                     cooldown: 3.0,
@@ -2793,9 +3083,9 @@ impl MonsterSpeciesSpec {
                     mid: 0.2,
                     far: 0.0,
                     stand_ground: 0.4,
-                    easy_scale: 0.5,
-                    hard_scale: 2.0,
-                    easy_melee_skip_prob: 0.75,
+                    easy_scale: if rerelease { 1.0 } else { 0.5 },
+                    hard_scale: if rerelease { 1.0 } else { 2.0 },
+                    easy_melee_skip_prob: if rerelease { 0.0 } else { 0.75 },
                     cooldown_base: 0.6,
                     cooldown_rand: 0.4,
                 },
@@ -2820,10 +3110,7 @@ impl MonsterSpeciesSpec {
                     damage: 50.0,
                     sound: "makron/rail_up.wav",
                 }),
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::None,
@@ -2845,7 +3132,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: false, // Non-combat prop (`m_boss3.c`)
                 immune_to_laser: true,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(60.0),
+                perception: q2_perception(60.0),
                 pain: PainRule::None,
                 gib: GibRule {
                     gib_health: i32::MIN,
@@ -2866,10 +3153,7 @@ impl MonsterSpeciesSpec {
                 melee_damage: 0.0,
                 volley: None,
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::Boss3Stand,
@@ -2903,7 +3187,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: false, // `AI_GOOD_GUY` excluded from `total_monsters`
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(25.0),
+                perception: q2_perception(25.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 0,
                     cooldown: 3.0,
@@ -2922,28 +3206,27 @@ impl MonsterSpeciesSpec {
                 melee_damage: 0.0,
                 volley: None,
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::InsaneMarine,
             },
             "monster_boss5" | "monster_supertank" => {
                 let boss5 = classname == "monster_boss5";
+                let has_shield = boss5 || (spawnflags & 8) != 0;
+                let rr_homing = rerelease && has_shield;
                 Self {
                     classname: if boss5 {
                         "monster_boss5"
                     } else {
                         "monster_supertank"
                     },
-                    model: if boss5 {
+                    model: if boss5 && !rerelease {
                         "models/monsters/boss5/tris.md2"
                     } else {
                         "models/monsters/boss1/tris.md2"
                     },
-                    default_skin: 0,
+                    default_skin: if boss5 && rerelease { 2 } else { 0 },
                     model_scale: 1.0,
                     max_health: 1500,
                     skill_health_bonus: 0,
@@ -2957,12 +3240,12 @@ impl MonsterSpeciesSpec {
                     counts_in_total_monsters: true,
                     immune_to_laser: false,
                     half_explosion_damage: false,
-                    perception: PerceptionSpec::q2_standard(72.0),
+                    perception: q2_perception(72.0),
                     pain: PainRule::ThresholdWithBloodySkin {
                         threshold: 25,
                         cooldown: 3.0,
                         anim_secs: 0.5,
-                        damaged_skin: 1,
+                        damaged_skin: if boss5 && rerelease { 3 } else { 1 },
                     },
                     gib: q2_gib(-500),
                     infight: q2_infight(true),
@@ -2976,17 +3259,18 @@ impl MonsterSpeciesSpec {
                         reaim_each_shot: true,
                         yaw_step_deg: 0.0,
                         yaw_start_deg: 0.0,
-                        projectile_speed: 500.0,
-                        damage_per_shot: 50.0,
+                        projectile_speed: if rerelease && !has_shield {
+                            750.0
+                        } else {
+                            500.0
+                        },
+                        damage_per_shot: if rr_homing { 40.0 } else { 50.0 },
                         splash_radius: 70.0,
                         nightmare_extra_shots: 0,
                     }),
                     pre_lock_rail: None,
-                    nightmare: NightmareRefireSpec {
-                        skip_attack_finished: false,
-                        check_refire: false,
-                    },
-                    power_armor: if boss5 {
+                    nightmare: NightmareRefireSpec::Q2,
+                    power_armor: if has_shield {
                         PowerArmorSpec {
                             kind: PowerArmorKind::Shield,
                             cells: 400,
@@ -3007,7 +3291,9 @@ impl MonsterSpeciesSpec {
                         suppress_drop_when_gibbed: false,
                         transform_into_class: None,
                     },
-                    special: BossSpecialSpec::None,
+                    special: BossSpecialSpec::Supertank {
+                        homing_rockets: rr_homing,
+                    },
                 }
             }
             "monster_gekk" => Self {
@@ -3018,8 +3304,16 @@ impl MonsterSpeciesSpec {
                 max_health: 125,
                 skill_health_bonus: 0,
                 mass: 300.0,
-                mins: vec3(-24.0, -24.0, -24.0),
-                maxs: vec3(24.0, 24.0, 24.0),
+                mins: if rerelease {
+                    vec3(-18.0, -18.0, -24.0)
+                } else {
+                    vec3(-24.0, -24.0, -24.0)
+                },
+                maxs: if rerelease {
+                    vec3(18.0, 18.0, 24.0)
+                } else {
+                    vec3(24.0, 24.0, 24.0)
+                },
                 walk_speed: 80.0,
                 run_speed: 232.5,
                 yaw_speed: 20.0,
@@ -3027,7 +3321,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(20.0),
+                perception: q2_perception(20.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 10,
                     cooldown: 3.0,
@@ -3038,7 +3332,7 @@ impl MonsterSpeciesSpec {
                 infight: q2_infight(false),
                 attack_check: q2_range_default,
                 melee_reach: 80.0,
-                melee_damage: 17.0,
+                melee_damage: if rerelease { 7.0 } else { 17.0 },
                 volley: Some(VolleySpec {
                     shot_count: 1,
                     windup_secs: 0.3,
@@ -3052,10 +3346,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::None,
@@ -3077,7 +3368,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(16.0),
+                perception: q2_perception(16.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 10,
                     cooldown: 3.0,
@@ -3102,10 +3393,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: DeathSequenceSpec {
                     death_anim_secs: 0.0,
@@ -3131,12 +3419,12 @@ impl MonsterSpeciesSpec {
                 maxs: vec3(56.0, 56.0, 44.0),
                 walk_speed: 80.0,
                 run_speed: 120.0,
-                yaw_speed: 20.0,
+                yaw_speed: 15.0,
                 locomotion: LocomotionKind::Fly,
                 counts_in_total_monsters: true,
                 immune_to_laser: true,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(24.0),
+                perception: q2_perception(24.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 50,
                     cooldown: 3.0,
@@ -3151,9 +3439,9 @@ impl MonsterSpeciesSpec {
                     mid: 0.8,
                     far: 0.5,
                     stand_ground: 0.8,
-                    easy_scale: 0.5,
-                    hard_scale: 2.0,
-                    easy_melee_skip_prob: 0.75,
+                    easy_scale: if rerelease { 1.0 } else { 0.5 },
+                    hard_scale: if rerelease { 1.0 } else { 2.0 },
+                    easy_melee_skip_prob: if rerelease { 0.0 } else { 0.75 },
                     cooldown_base: 0.8,
                     cooldown_rand: 0.5,
                 },
@@ -3177,10 +3465,7 @@ impl MonsterSpeciesSpec {
                     damage: 50.0,
                     sound: "gladiator/railgun.wav",
                 }),
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: DeathSequenceSpec {
                     death_anim_secs: 1.6,
@@ -3224,12 +3509,12 @@ impl MonsterSpeciesSpec {
                     },
                     walk_speed: 80.0,
                     run_speed: 141.8,
-                    yaw_speed: 20.0,
+                    yaw_speed: if phase2 { 30.0 } else { 20.0 },
                     locomotion: LocomotionKind::Walk,
                     counts_in_total_monsters: true,
                     immune_to_laser: true,
                     half_explosion_damage: false,
-                    perception: PerceptionSpec::q2_standard(80.0),
+                    perception: q2_perception(80.0),
                     pain: PainRule::ThresholdWithBloodySkin {
                         threshold: 75,
                         cooldown: 3.0,
@@ -3244,9 +3529,9 @@ impl MonsterSpeciesSpec {
                         mid: if phase2 { 0.5 } else { 0.6 },
                         far: 0.5,
                         stand_ground: 0.8,
-                        easy_scale: 0.5,
-                        hard_scale: 2.0,
-                        easy_melee_skip_prob: 0.75,
+                        easy_scale: if rerelease { 1.0 } else { 0.5 },
+                        hard_scale: if rerelease { 1.0 } else { 2.0 },
+                        easy_melee_skip_prob: if rerelease { 0.0 } else { 0.75 },
                         cooldown_base: 0.8,
                         cooldown_rand: 0.4,
                     },
@@ -3274,15 +3559,13 @@ impl MonsterSpeciesSpec {
                             sound: "gladiator/railgun.wav",
                         })
                     },
-                    nightmare: NightmareRefireSpec {
-                        skip_attack_finished: false,
-                        check_refire: false,
-                    },
+                    nightmare: NightmareRefireSpec::Q2,
                     power_armor: PowerArmorSpec {
                         kind: PowerArmorKind::Shield,
                         cells: 0,
                         frontal_cone_dot: 0.3,
                         disabled_during_attack2: false,
+                        // Granted strictly on `skill == 3` (`500` Widow, `750` Widow2)!
                         skill3_bonus_cells: if phase2 { 750 } else { 500 },
                     },
                     death: DeathSequenceSpec {
@@ -3309,9 +3592,9 @@ impl MonsterSpeciesSpec {
                     0
                 },
                 model_scale: 1.0,
-                max_health: 240,
+                max_health: if rerelease { 50 } else { 240 },
                 skill_health_bonus: 0,
-                mass: 200.0,
+                mass: if rerelease { 250.0 } else { 200.0 },
                 mins: vec3(-12.0, -12.0, -12.0),
                 maxs: vec3(12.0, 12.0, 12.0),
                 walk_speed: 0.0,
@@ -3321,7 +3604,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(0.0),
+                perception: q2_perception(0.0),
                 pain: PainRule::None,
                 gib: q2_gib(-100),
                 infight: q2_infight(true),
@@ -3335,11 +3618,27 @@ impl MonsterSpeciesSpec {
                     reaim_each_shot: false,
                     yaw_step_deg: 0.0,
                     yaw_start_deg: 0.0,
-                    projectile_speed: if (spawnflags & 32) != 0 { 650.0 } else { 800.0 },
-                    damage_per_shot: if (spawnflags & 32) != 0 {
-                        50.0
+                    projectile_speed: if (spawnflags & 32) != 0 {
+                        650.0
                     } else if (spawnflags & 16) != 0 {
-                        4.0
+                        0.0
+                    } else {
+                        800.0
+                    },
+                    damage_per_shot: if (spawnflags & 32) != 0 {
+                        if rerelease {
+                            40.0
+                        } else {
+                            50.0
+                        }
+                    } else if (spawnflags & 16) != 0 {
+                        if rerelease {
+                            2.0
+                        } else {
+                            4.0
+                        }
+                    } else if rerelease {
+                        8.0
                     } else {
                         20.0
                     },
@@ -3347,10 +3646,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE, // No fabricated Power Screen!
                 death: DeathSequenceSpec {
                     death_anim_secs: 0.0,
@@ -3362,7 +3658,52 @@ impl MonsterSpeciesSpec {
                     suppress_drop_when_gibbed: false,
                     transform_into_class: None,
                 },
-                special: BossSpecialSpec::None,
+                special: BossSpecialSpec::Turret {
+                    combat_armor: if rerelease { 50 } else { 0 },
+                },
+            },
+            "turret_invisible_brain" => Self {
+                classname: "turret_invisible_brain",
+                model: "",
+                default_skin: 0,
+                model_scale: 1.0,
+                max_health: 1,
+                skill_health_bonus: 0,
+                mass: 100.0,
+                mins: vec3(-16.0, -16.0, -16.0),
+                maxs: vec3(16.0, 16.0, 16.0),
+                walk_speed: 0.0,
+                run_speed: 0.0,
+                yaw_speed: 20.0,
+                locomotion: LocomotionKind::Stationary,
+                counts_in_total_monsters: false,
+                immune_to_laser: true,
+                half_explosion_damage: false,
+                perception: q2_perception(0.0),
+                pain: PainRule::None,
+                gib: GibRule {
+                    gib_health: i32::MIN,
+                    inclusive_check: false,
+                    always_gib: false,
+                    never_meat_gib: true,
+                    head_model: None,
+                    gib_models: ["", "", ""],
+                },
+                infight: InfightRule {
+                    allow_same_class: false,
+                    ignore_shots: true,
+                    require_locomotion_match: false,
+                    never_mad_at_player: true,
+                },
+                attack_check: AttackCheckMode::Passive,
+                melee_reach: 0.0,
+                melee_damage: 0.0,
+                volley: None,
+                pre_lock_rail: None,
+                nightmare: NightmareRefireSpec::Q2,
+                power_armor: PowerArmorSpec::NONE,
+                death: no_death_explode,
+                special: BossSpecialSpec::Boss3Stand,
             },
             "monster_kamikaze" => Self {
                 classname: "monster_kamikaze",
@@ -3381,7 +3722,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(8.0),
+                perception: q2_perception(8.0),
                 pain: PainRule::None,
                 gib: q2_gib(-40),
                 infight: q2_infight(false),
@@ -3390,10 +3731,7 @@ impl MonsterSpeciesSpec {
                 melee_damage: 50.0,
                 volley: None,
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: DeathSequenceSpec {
                     death_anim_secs: 0.0,
@@ -3424,7 +3762,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(12.0),
+                perception: q2_perception(12.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 25,
                     cooldown: 3.0,
@@ -3444,15 +3782,12 @@ impl MonsterSpeciesSpec {
                     yaw_step_deg: 0.0,
                     yaw_start_deg: 0.0,
                     projectile_speed: 800.0,
-                    damage_per_shot: 15.0,
+                    damage_per_shot: 5.0,
                     splash_radius: 0.0,
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::None,
@@ -3464,7 +3799,7 @@ impl MonsterSpeciesSpec {
                 model_scale: 1.0,
                 max_health: 2500,
                 skill_health_bonus: 0,
-                mass: 1650.0,
+                mass: 850.0,
                 mins: vec3(-96.0, -96.0, -66.0),
                 maxs: vec3(96.0, 96.0, 62.0),
                 walk_speed: 60.0,
@@ -3474,7 +3809,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(48.0),
+                perception: q2_perception(48.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 75,
                     cooldown: 3.0,
@@ -3499,10 +3834,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: DeathSequenceSpec {
                     death_anim_secs: 2.5,
@@ -3533,7 +3865,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(32.0),
+                perception: q2_perception(32.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 35,
                     cooldown: 3.0,
@@ -3553,10 +3885,7 @@ impl MonsterSpeciesSpec {
                     damage: 35.0,
                     sound: "gladiator/railgun.wav",
                 }),
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::None,
@@ -3578,7 +3907,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(36.0),
+                perception: q2_perception(36.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 35,
                     cooldown: 3.0,
@@ -3603,10 +3932,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec {
                     kind: PowerArmorKind::Shield,
                     cells: 200,
@@ -3626,7 +3952,7 @@ impl MonsterSpeciesSpec {
                 skill_health_bonus: 0,
                 mass: 200.0,
                 mins: vec3(-16.0, -16.0, -24.0),
-                maxs: vec3(16.0, 16.0, 32.0),
+                maxs: vec3(16.0, 16.0, if rerelease { 36.0 } else { 32.0 }),
                 walk_speed: 60.0,
                 run_speed: 121.25,
                 yaw_speed: 20.0,
@@ -3634,7 +3960,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(25.0),
+                perception: q2_perception(25.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 25,
                     cooldown: 3.0,
@@ -3659,16 +3985,17 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::None,
             },
-            "monster_infantry" => Self {
-                classname: "monster_infantry",
+            "monster_infantry" | "monster_infantry_handler" => Self {
+                classname: if classname == "monster_infantry_handler" {
+                    "monster_infantry_handler"
+                } else {
+                    "monster_infantry"
+                },
                 model: "models/monsters/infantry/tris.md2",
                 default_skin: 0,
                 model_scale: 1.0,
@@ -3684,14 +4011,14 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(25.0),
+                perception: q2_perception(25.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 25,
                     cooldown: 3.0,
                     anim_secs: 0.6,
                     damaged_skin: 1,
                 },
-                gib: q2_gib(-40),
+                gib: q2_gib(if rerelease { -65 } else { -40 }),
                 infight: q2_infight(false),
                 attack_check: q2_range_default,
                 melee_reach: 80.0,
@@ -3709,10 +4036,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::None,
@@ -3734,7 +4058,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(18.0),
+                perception: q2_perception(18.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 10,
                     cooldown: 3.0,
@@ -3759,10 +4083,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::None,
@@ -3776,7 +4097,7 @@ impl MonsterSpeciesSpec {
                 skill_health_bonus: 0,
                 mass: 50.0,
                 mins: vec3(-16.0, -16.0, -24.0),
-                maxs: vec3(16.0, 16.0, 32.0),
+                maxs: vec3(16.0, 16.0, if rerelease { 16.0 } else { 32.0 }),
                 walk_speed: 80.0,
                 run_speed: 140.0,
                 yaw_speed: 20.0,
@@ -3784,7 +4105,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(8.0),
+                perception: q2_perception(if rerelease { 12.0 } else { 8.0 }),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 0,
                     cooldown: 3.0,
@@ -3809,10 +4130,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: DeathSequenceSpec {
                     death_anim_secs: 0.0,
@@ -3849,7 +4167,7 @@ impl MonsterSpeciesSpec {
                     counts_in_total_monsters: true,
                     immune_to_laser: false,
                     half_explosion_damage: false,
-                    perception: PerceptionSpec::q2_standard(16.0),
+                    perception: q2_perception(16.0),
                     pain: PainRule::ThresholdWithBloodySkin {
                         threshold: 25,
                         cooldown: 3.0,
@@ -3874,10 +4192,7 @@ impl MonsterSpeciesSpec {
                         nightmare_extra_shots: 0,
                     }),
                     pre_lock_rail: None,
-                    nightmare: NightmareRefireSpec {
-                        skip_attack_finished: false,
-                        check_refire: false,
-                    },
+                    nightmare: NightmareRefireSpec::Q2,
                     // Exact `original/rogue/m_hover.c:751-752`: Daedalus has `POWER_ARMOR_SCREEN = 100`.
                     power_armor: if daedalus {
                         PowerArmorSpec {
@@ -3926,7 +4241,7 @@ impl MonsterSpeciesSpec {
                     counts_in_total_monsters: true,
                     immune_to_laser: false,
                     half_explosion_damage: false,
-                    perception: PerceptionSpec::q2_standard(25.0),
+                    perception: q2_perception(25.0),
                     pain: PainRule::ThresholdWithBloodySkin {
                         threshold: 25,
                         cooldown: 3.0,
@@ -3951,10 +4266,7 @@ impl MonsterSpeciesSpec {
                         nightmare_extra_shots: 0,
                     }),
                     pre_lock_rail: None,
-                    nightmare: NightmareRefireSpec {
-                        skip_attack_finished: false,
-                        check_refire: false,
-                    },
+                    nightmare: NightmareRefireSpec::Q2,
                     power_armor: PowerArmorSpec::NONE,
                     death: no_death_explode,
                     special: BossSpecialSpec::None,
@@ -3968,8 +4280,16 @@ impl MonsterSpeciesSpec {
                 max_health: 300,
                 skill_health_bonus: 0,
                 mass: 300.0,
-                mins: vec3(-32.0, -32.0, -24.0),
-                maxs: vec3(32.0, 32.0, 48.0),
+                mins: if rerelease {
+                    vec3(-18.0, -18.0, -24.0)
+                } else {
+                    vec3(-32.0, -32.0, -24.0)
+                },
+                maxs: if rerelease {
+                    vec3(18.0, 18.0, 30.0)
+                } else {
+                    vec3(32.0, 32.0, 48.0)
+                },
                 walk_speed: 65.0,
                 run_speed: 226.7,
                 yaw_speed: 20.0,
@@ -3977,7 +4297,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(32.0),
+                perception: q2_perception(32.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 25,
                     cooldown: 3.0,
@@ -3988,19 +4308,30 @@ impl MonsterSpeciesSpec {
                 infight: q2_infight(false),
                 attack_check: AttackCheckMode::MeleeOnly,
                 melee_reach: 80.0,
-                melee_damage: 12.0,
+                melee_damage: if rerelease { 9.5 } else { 12.0 },
                 volley: None,
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
-                special: BossSpecialSpec::None,
+                special: BossSpecialSpec::MutantLeap {
+                    enabled: !rerelease || (spawnflags & 8) == 0,
+                    leap_damage: 45.0,
+                },
             },
             "monster_chick" | "monster_chick_heat" => {
                 let heat = classname == "monster_chick_heat";
+                let (default_skin, damaged_skin) = if heat {
+                    if rerelease {
+                        // Rerelease `m_chick.cpp:281`: `skinnum = 2` -> `skinnum |= 1` = `3`!
+                        (2, 3)
+                    } else {
+                        // Classic `xatrix/m_chick.c:270-275, 671`: full HP `skin 3` -> damaged `skin 2`!
+                        (3, 2)
+                    }
+                } else {
+                    (0, 1)
+                };
                 Self {
                     classname: if heat {
                         "monster_chick_heat"
@@ -4008,8 +4339,7 @@ impl MonsterSpeciesSpec {
                         "monster_chick"
                     },
                     model: "models/monsters/bitch/tris.md2",
-                    // Exact `xatrix/m_chick.c:270-275, 671`: full HP skin 3 -> damaged skin 2!
-                    default_skin: if heat { 3 } else { 0 },
+                    default_skin,
                     model_scale: 1.0,
                     max_health: 175,
                     skill_health_bonus: 0,
@@ -4023,12 +4353,12 @@ impl MonsterSpeciesSpec {
                     counts_in_total_monsters: true,
                     immune_to_laser: false,
                     half_explosion_damage: false,
-                    perception: PerceptionSpec::q2_standard(40.0),
+                    perception: q2_perception(40.0),
                     pain: PainRule::ThresholdWithBloodySkin {
                         threshold: 25,
                         cooldown: 3.0,
                         anim_secs: 0.5,
-                        damaged_skin: if heat { 2 } else { 1 },
+                        damaged_skin,
                     },
                     gib: q2_gib(-70),
                     infight: q2_infight(false),
@@ -4042,16 +4372,13 @@ impl MonsterSpeciesSpec {
                         reaim_each_shot: false,
                         yaw_step_deg: 0.0,
                         yaw_start_deg: 0.0,
-                        projectile_speed: 500.0,
+                        projectile_speed: if rerelease && !heat { 650.0 } else { 500.0 },
                         damage_per_shot: 50.0,
                         splash_radius: 70.0,
                         nightmare_extra_shots: 0,
                     }),
                     pre_lock_rail: None,
-                    nightmare: NightmareRefireSpec {
-                        skip_attack_finished: false,
-                        check_refire: false,
-                    },
+                    nightmare: NightmareRefireSpec::Q2,
                     power_armor: PowerArmorSpec::NONE,
                     death: no_death_explode,
                     special: BossSpecialSpec::None,
@@ -4059,6 +4386,8 @@ impl MonsterSpeciesSpec {
             }
             "monster_tank" | "monster_tank_commander" => {
                 let cmdr = classname == "monster_tank_commander";
+                let n64_guardian = rerelease && (spawnflags & 8) != 0;
+                let n64_heat = rerelease && (spawnflags & 16) != 0;
                 Self {
                     classname: if cmdr {
                         "monster_tank_commander"
@@ -4067,12 +4396,18 @@ impl MonsterSpeciesSpec {
                     },
                     model: "models/monsters/tank/tris.md2",
                     default_skin: if cmdr { 2 } else { 0 },
-                    model_scale: 1.0,
-                    max_health: if cmdr { 1000 } else { 750 },
+                    model_scale: if n64_guardian { 1.5 } else { 1.0 },
+                    max_health: if n64_guardian {
+                        1500
+                    } else if cmdr {
+                        1000
+                    } else {
+                        750
+                    },
                     skill_health_bonus: 0,
                     mass: 500.0,
                     mins: vec3(-32.0, -32.0, -16.0),
-                    maxs: vec3(32.0, 32.0, 72.0),
+                    maxs: vec3(32.0, 32.0, if rerelease { 64.0 } else { 72.0 }),
                     walk_speed: 46.9,
                     run_speed: 46.9,
                     yaw_speed: 20.0,
@@ -4080,7 +4415,7 @@ impl MonsterSpeciesSpec {
                     counts_in_total_monsters: true,
                     immune_to_laser: false,
                     half_explosion_damage: false,
-                    perception: PerceptionSpec::q2_standard(48.0),
+                    perception: q2_perception(48.0),
                     pain: PainRule::ThresholdWithBloodySkin {
                         threshold: 30,
                         cooldown: 3.0,
@@ -4099,21 +4434,69 @@ impl MonsterSpeciesSpec {
                         reaim_each_shot: true,
                         yaw_step_deg: 0.0,
                         yaw_start_deg: 0.0,
-                        projectile_speed: 550.0,
+                        projectile_speed: if n64_heat {
+                            500.0
+                        } else if rerelease {
+                            650.0
+                        } else {
+                            550.0
+                        },
                         damage_per_shot: 50.0,
                         splash_radius: 70.0,
                         nightmare_extra_shots: 0,
                     }),
                     pre_lock_rail: None,
-                    nightmare: NightmareRefireSpec {
-                        skip_attack_finished: false,
-                        check_refire: false,
-                    },
+                    nightmare: NightmareRefireSpec::Q2,
                     power_armor: PowerArmorSpec::NONE,
                     death: no_death_explode,
-                    special: BossSpecialSpec::None,
+                    special: BossSpecialSpec::Supertank {
+                        homing_rockets: n64_heat,
+                    },
                 }
             }
+            "monster_tank_stand" => Self {
+                classname: "monster_tank_stand",
+                model: "models/monsters/tank/tris.md2",
+                default_skin: 2,
+                model_scale: 1.5,
+                max_health: 1,
+                skill_health_bonus: 0,
+                mass: 500.0,
+                mins: vec3(-48.0, -48.0, -24.0),
+                maxs: vec3(48.0, 48.0, 96.0),
+                walk_speed: 0.0,
+                run_speed: 0.0,
+                yaw_speed: 0.0,
+                locomotion: LocomotionKind::Stationary,
+                counts_in_total_monsters: false,
+                immune_to_laser: true,
+                half_explosion_damage: false,
+                perception: q2_perception(48.0),
+                pain: PainRule::None,
+                gib: GibRule {
+                    gib_health: i32::MIN,
+                    inclusive_check: false,
+                    always_gib: false,
+                    never_meat_gib: true,
+                    head_model: None,
+                    gib_models: ["", "", ""],
+                },
+                infight: InfightRule {
+                    allow_same_class: false,
+                    ignore_shots: true,
+                    require_locomotion_match: false,
+                    never_mad_at_player: true,
+                },
+                attack_check: AttackCheckMode::Passive,
+                melee_reach: 0.0,
+                melee_damage: 0.0,
+                volley: None,
+                pre_lock_rail: None,
+                nightmare: NightmareRefireSpec::Q2,
+                power_armor: PowerArmorSpec::NONE,
+                death: no_death_explode,
+                special: BossSpecialSpec::Boss3Stand,
+            },
             "monster_floater" => Self {
                 classname: "monster_floater",
                 model: "models/monsters/float/tris.md2",
@@ -4123,7 +4506,7 @@ impl MonsterSpeciesSpec {
                 skill_health_bonus: 0,
                 mass: 300.0,
                 mins: vec3(-24.0, -24.0, -24.0),
-                maxs: vec3(24.0, 24.0, 32.0),
+                maxs: vec3(24.0, 24.0, if rerelease { 48.0 } else { 32.0 }),
                 walk_speed: 60.0,
                 run_speed: 130.0,
                 yaw_speed: 20.0,
@@ -4131,7 +4514,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(16.0),
+                perception: q2_perception(16.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 25,
                     cooldown: 3.0,
@@ -4156,10 +4539,7 @@ impl MonsterSpeciesSpec {
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: DeathSequenceSpec {
                     death_anim_secs: 0.0,
@@ -4181,8 +4561,8 @@ impl MonsterSpeciesSpec {
                 max_health: 50,
                 skill_health_bonus: 0,
                 mass: 100.0,
-                mins: vec3(-16.0, -16.0, 0.0),
-                maxs: vec3(16.0, 16.0, 32.0),
+                mins: vec3(-16.0, -16.0, if rerelease { -8.0 } else { 0.0 }),
+                maxs: vec3(16.0, 16.0, if rerelease { 20.0 } else { 32.0 }),
                 walk_speed: 40.0,
                 run_speed: 240.0,
                 yaw_speed: 20.0,
@@ -4190,7 +4570,7 @@ impl MonsterSpeciesSpec {
                 counts_in_total_monsters: true,
                 immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(16.0),
+                perception: q2_perception(16.0),
                 pain: PainRule::ThresholdWithBloodySkin {
                     threshold: 0,
                     cooldown: 3.0,
@@ -4204,83 +4584,173 @@ impl MonsterSpeciesSpec {
                 melee_damage: 5.0,
                 volley: None,
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
                 death: no_death_explode,
                 special: BossSpecialSpec::None,
             },
-            "monster_boss2" => Self {
-                classname: "monster_boss2",
-                model: "models/monsters/boss2/tris.md2",
+            "monster_boss2" => {
+                let n64_variant = rerelease && (spawnflags & 8) != 0;
+                Self {
+                    classname: "monster_boss2",
+                    model: "models/monsters/boss2/tris.md2",
+                    default_skin: 0,
+                    model_scale: 1.0,
+                    max_health: 2000,
+                    skill_health_bonus: 0,
+                    mass: 1000.0,
+                    mins: vec3(-56.0, -56.0, 0.0),
+                    maxs: vec3(56.0, 56.0, 80.0),
+                    walk_speed: 80.0,
+                    run_speed: 100.0,
+                    yaw_speed: 50.0,
+                    locomotion: LocomotionKind::Fly,
+                    counts_in_total_monsters: true,
+                    immune_to_laser: true,
+                    half_explosion_damage: false,
+                    perception: q2_perception(48.0),
+                    pain: PainRule::ThresholdWithBloodySkin {
+                        threshold: 50,
+                        cooldown: 3.0,
+                        anim_secs: 0.5,
+                        damaged_skin: 1,
+                    },
+                    gib: q2_gib(-200),
+                    infight: q2_infight(true),
+                    attack_check: AttackCheckMode::RangeChances {
+                        melee: 0.8,
+                        near: 0.8,
+                        mid: 0.8,
+                        far: 0.0,
+                        stand_ground: if rerelease { 0.4 } else { 0.8 },
+                        easy_scale: if rerelease { 1.0 } else { 0.5 },
+                        hard_scale: if rerelease { 1.0 } else { 2.0 },
+                        easy_melee_skip_prob: if rerelease { 0.0 } else { 0.75 },
+                        cooldown_base: 0.6,
+                        cooldown_rand: 0.4,
+                    },
+                    melee_reach: 0.0,
+                    melee_damage: 0.0,
+                    volley: Some(VolleySpec {
+                        shot_count: 4,
+                        windup_secs: 1.2,
+                        shot_interval_secs: 0.0,
+                        reaim_each_shot: false,
+                        yaw_step_deg: 6.0,
+                        yaw_start_deg: -9.0,
+                        projectile_speed: if rerelease { 750.0 } else { 500.0 },
+                        damage_per_shot: if n64_variant { 35.0 } else { 50.0 },
+                        splash_radius: 70.0,
+                        nightmare_extra_shots: 0,
+                    }),
+                    pre_lock_rail: None,
+                    nightmare: NightmareRefireSpec::Q2,
+                    power_armor: PowerArmorSpec::NONE,
+                    death: DeathSequenceSpec {
+                        death_anim_secs: 4.9,
+                        visual_boss_explode_after_anim: true,
+                        explosion_damage: 0.0,
+                        explosion_radius: 0.0,
+                        remove_on_finish: true,
+                        builtin_drop_item: None,
+                        suppress_drop_when_gibbed: false,
+                        transform_into_class: None,
+                    },
+                    special: BossSpecialSpec::None,
+                }
+            }
+            "misc_actor" => Self {
+                classname: "misc_actor",
+                model: "players/male/tris.md2",
                 default_skin: 0,
                 model_scale: 1.0,
-                max_health: 2000,
+                max_health: 100,
                 skill_health_bonus: 0,
-                mass: 1000.0,
-                mins: vec3(-56.0, -56.0, 0.0),
-                maxs: vec3(56.0, 56.0, 80.0),
-                walk_speed: 80.0,
-                run_speed: 100.0,
+                mass: 200.0,
+                mins: vec3(-16.0, -16.0, -24.0),
+                maxs: vec3(16.0, 16.0, 32.0),
+                walk_speed: 55.0,
+                run_speed: 140.0,
                 yaw_speed: 20.0,
-                locomotion: LocomotionKind::Fly,
-                counts_in_total_monsters: true,
-                immune_to_laser: true,
+                locomotion: LocomotionKind::Walk,
+                counts_in_total_monsters: false, // `AI_GOOD_GUY` (`m_actor.cpp:418`)
+                immune_to_laser: false,
                 half_explosion_damage: false,
-                perception: PerceptionSpec::q2_standard(48.0),
+                perception: q2_perception(25.0),
                 pain: PainRule::ThresholdWithBloodySkin {
-                    threshold: 50,
+                    threshold: 10,
                     cooldown: 3.0,
                     anim_secs: 0.5,
                     damaged_skin: 1,
                 },
-                gib: q2_gib(-200),
-                infight: q2_infight(true),
-                attack_check: AttackCheckMode::RangeChances {
-                    melee: 0.8,
-                    near: 0.8,
-                    mid: 0.8,
-                    far: 0.0,
-                    stand_ground: 0.8,
-                    easy_scale: 0.5,
-                    hard_scale: 2.0,
-                    easy_melee_skip_prob: 0.75,
-                    cooldown_base: 0.6,
-                    cooldown_rand: 0.4,
+                gib: q2_gib(-40),
+                infight: InfightRule {
+                    allow_same_class: false,
+                    ignore_shots: false,
+                    require_locomotion_match: false,
+                    never_mad_at_player: true,
                 },
+                attack_check: q2_range_default,
                 melee_reach: 0.0,
                 melee_damage: 0.0,
                 volley: Some(VolleySpec {
-                    shot_count: 4,
-                    windup_secs: 1.2,
+                    shot_count: 1,
+                    windup_secs: 0.2,
                     shot_interval_secs: 0.0,
-                    reaim_each_shot: false,
-                    yaw_step_deg: 6.0,
-                    yaw_start_deg: -9.0,
-                    projectile_speed: 500.0,
-                    damage_per_shot: 50.0,
-                    splash_radius: 70.0,
+                    reaim_each_shot: true,
+                    yaw_step_deg: 0.0,
+                    yaw_start_deg: 0.0,
+                    projectile_speed: 0.0,
+                    damage_per_shot: 15.0,
+                    splash_radius: 0.0,
                     nightmare_extra_shots: 0,
                 }),
                 pre_lock_rail: None,
-                nightmare: NightmareRefireSpec {
-                    skip_attack_finished: false,
-                    check_refire: false,
-                },
+                nightmare: NightmareRefireSpec::Q2,
                 power_armor: PowerArmorSpec::NONE,
-                death: DeathSequenceSpec {
-                    death_anim_secs: 4.9,
-                    visual_boss_explode_after_anim: true,
-                    explosion_damage: 0.0,
-                    explosion_radius: 0.0,
-                    remove_on_finish: true,
-                    builtin_drop_item: None,
-                    suppress_drop_when_gibbed: false,
-                    transform_into_class: None,
+                death: no_death_explode,
+                special: BossSpecialSpec::InsaneMarine,
+            },
+            "monster_commander_body" => Self {
+                classname: "monster_commander_body",
+                model: "models/monsters/commandr/tris.md2",
+                default_skin: 0,
+                model_scale: 1.0,
+                max_health: 100,
+                skill_health_bonus: 0,
+                mass: 400.0,
+                mins: vec3(-32.0, -32.0, 0.0),
+                maxs: vec3(32.0, 32.0, 48.0),
+                walk_speed: 0.0,
+                run_speed: 0.0,
+                yaw_speed: 0.0,
+                locomotion: LocomotionKind::Stationary,
+                counts_in_total_monsters: false,
+                immune_to_laser: rerelease,
+                half_explosion_damage: false,
+                perception: q2_perception(24.0),
+                pain: PainRule::None,
+                gib: q2_gib(-40),
+                infight: InfightRule {
+                    allow_same_class: false,
+                    ignore_shots: true,
+                    require_locomotion_match: false,
+                    never_mad_at_player: true,
                 },
-                special: BossSpecialSpec::None,
+                attack_check: AttackCheckMode::Passive,
+                melee_reach: 0.0,
+                melee_damage: 0.0,
+                volley: None,
+                pre_lock_rail: None,
+                nightmare: NightmareRefireSpec::Q2,
+                power_armor: PowerArmorSpec::NONE,
+                death: no_death_explode,
+                // `g_misc.cpp:1414`: `self->flags = FL_GODMODE` in Rerelease!
+                special: if rerelease {
+                    BossSpecialSpec::Boss3Stand
+                } else {
+                    BossSpecialSpec::None
+                },
             },
             _ => return None,
         };
@@ -4363,7 +4833,7 @@ pub struct MonsterRuntimeState {
 impl MonsterRuntimeState {
     pub fn new(spec: MonsterSpeciesSpec, skill: u8, spawnflags: u32) -> Self {
         let mut cells = spec.power_armor.cells;
-        if skill >= 3 {
+        if skill == 3 {
             cells += spec.power_armor.skill3_bonus_cells;
         }
         Self {
@@ -4575,7 +5045,7 @@ impl UnifiedActor {
             maxs: spec.maxs,
             health: hp,
             max_health: hp,
-            armor: 0,
+            armor: spec.combat_armor(),
             skin: spec.default_skin,
             solid: true,
             alive: true,
@@ -4612,7 +5082,7 @@ impl UnifiedActor {
             maxs: spec.maxs,
             health: hp,
             max_health: hp,
-            armor: 0,
+            armor: spec.combat_armor(),
             skin: spec.default_skin,
             solid: true,
             alive: true,
@@ -4838,6 +5308,7 @@ pub struct ActorDamageInput {
     pub dflags: DamageFlags,
     pub hit_point: Vec3,
     pub is_lava_nail: bool,
+    pub means_of_death: u32,
 }
 
 impl ActorDamageInput {
@@ -4849,7 +5320,14 @@ impl ActorDamageInput {
             dflags: DamageFlags::NONE,
             hit_point: vec3(0.0, 0.0, 0.0),
             is_lava_nail: false,
+            means_of_death: 0,
         }
+    }
+
+    #[inline]
+    pub const fn with_means_of_death(mut self, means_of_death: u32) -> Self {
+        self.means_of_death = means_of_death;
+        self
     }
 }
 
@@ -5025,6 +5503,7 @@ impl ActorWorld {
             dflags,
             hit_point,
             is_lava_nail,
+            means_of_death,
         } = hit;
         let now = self.sim_time;
         let roll = self.next_rand01();
@@ -5117,6 +5596,25 @@ impl ActorWorld {
             );
             m.power_armor_cells = (m.power_armor_cells - cells_used).max(0);
             damage = (damage - absorbed).max(0);
+
+            // Regular Combat Armor absorption (`g_combat.cpp:280-316`, e.g. Rerelease `monster_turret` `50` Combat Armor).
+            if actor.armor > 0
+                && damage > 0
+                && !dflags.contains(DamageFlags::NO_ARMOR)
+                && !dflags.contains(DamageFlags::NO_PROTECTION)
+                && !dflags.contains(extra_damage_flags::NO_REG_ARMOR)
+            {
+                let ratio = if dflags.contains(DamageFlags::ENERGY) {
+                    0.3_f32
+                } else {
+                    0.6_f32
+                };
+                let asave = ((damage as f32 * ratio).ceil() as i32)
+                    .min(actor.armor)
+                    .min(damage);
+                actor.armor -= asave;
+                damage -= asave;
+            }
 
             // Zombie `inpain` 2-knockdown state machine (`zombie.qc:339-385`).
             if let PainRule::ZombieKnockdown {
@@ -5347,7 +5845,12 @@ impl ActorWorld {
                         }
                     }
                 };
-                if flinch {
+                // Q2 Nightmare pain immunity (`M_ShouldReactToPain`, `g_monster.cpp:232`):
+                // suppresses pain flinch on `skill >= 3` EXCEPT `MOD_CHAINFIST`!
+                let suppress_nightmare_pain = m.skill >= 3
+                    && m.spec.nightmare.suppress_pain_on_skill3
+                    && means_of_death != MOD_CHAINFIST;
+                if flinch && !suppress_nightmare_pain {
                     m.pain_anim_until = now + anim_secs;
                     if let Some(cd) = new_cd {
                         m.pain_finished = now + cd;
@@ -5357,9 +5860,13 @@ impl ActorWorld {
                         anim_secs,
                         play_sound,
                     });
+                } else if flinch {
+                    if let Some(cd) = new_cd {
+                        m.pain_finished = now + cd;
+                    }
                 }
                 // Nightmare `combat.qc:200-201`: sets `pain_finished = time + 5` after `th_pain`
-                if m.skill >= 3 && m.spec.nightmare.skip_attack_finished {
+                if m.skill >= 3 && m.spec.nightmare.nightmare_pain_cooldown_5s {
                     m.pain_finished = now + 5.0;
                 }
             }
@@ -5502,6 +6009,10 @@ impl ActorWorld {
             let actor_fwd = self.actors[idx].forward();
             let perception = self.actors[idx].perception;
             let cur_target = self.actors[idx].target;
+            let unalerted_ambush = match &self.actors[idx].brain {
+                ActorBrain::Monster(m) => m.ambush && !m.alerted && cur_target.is_none(),
+                _ => false,
+            };
 
             let best_visible = find_best_hostile_target(
                 world,
@@ -5512,6 +6023,7 @@ impl ActorWorld {
                 actor_eye,
                 actor_fwd,
                 &perception,
+                unalerted_ambush,
                 &candidates,
                 cur_target,
             );
@@ -5718,6 +6230,7 @@ fn find_best_hostile_target(
     self_eye: Vec3,
     self_forward: Vec3,
     perception: &PerceptionSpec,
+    unalerted_ambush: bool,
     candidates: &[ParticipantSnapshot],
     current_target: Option<EntityId>,
 ) -> Option<(ParticipantSnapshot, f32)> {
@@ -5758,7 +6271,7 @@ fn find_best_hostile_target(
         // Check FOV unless already targeted or within melee distance
         if current_target != Some(cand.id) && dist >= perception.melee_distance {
             let dir = normalize3_or_zero(delta);
-            if dot3(self_forward, dir) < perception.fov_cos {
+            if !perception.in_front(self_forward, dir, unalerted_ambush) {
                 continue;
             }
         }
@@ -5865,13 +6378,32 @@ fn step_monster_brain(
                 let (s, c) = offset_rad.sin_cos();
                 dir = normalize3_or_zero(vec3(dir.x * c - dir.y * s, dir.x * s + dir.y * c, dir.z));
             }
+            let shot_speed = m
+                .spec
+                .pod_homing_speed(m.skill)
+                .unwrap_or(volley.spec.projectile_speed);
+            let shot_damage = match m.spec.special {
+                BossSpecialSpec::Q2Shambler {
+                    lightning_damage_min,
+                    lightning_damage_max,
+                    lightning_mod,
+                    ..
+                } => {
+                    let _ = lightning_mod;
+                    let span = (lightning_damage_max - lightning_damage_min + 1).max(1);
+                    let rolled = (lightning_damage_min + (roll * span as f32) as i32)
+                        .clamp(lightning_damage_min, lightning_damage_max);
+                    rolled as f32
+                }
+                _ => volley.spec.damage_per_shot,
+            };
             events.push(ActorEvent::VolleyShotFired {
                 actor: actor_id,
                 target: *target,
                 origin: eye,
                 dir,
-                speed: volley.spec.projectile_speed,
-                damage: volley.spec.damage_per_shot,
+                speed: shot_speed,
+                damage: shot_damage,
                 splash_radius: volley.spec.splash_radius,
                 shot_index: shot_idx,
             });
@@ -5958,6 +6490,24 @@ fn step_monster_brain(
             }
         }
 
+        // Mutant leap attack (`m_mutant.cpp:299, 423`, suppressed by flag `8` `NOJUMPING` in Rerelease)
+        if let BossSpecialSpec::MutantLeap {
+            enabled: true,
+            leap_damage,
+        } = m.spec.special
+        {
+            let _ = matches!(m.spec.special, BossSpecialSpec::Supertank { homing_rockets } if homing_rockets);
+            if dist > 100.0 && dist <= 250.0 && now >= m.attack_finished {
+                m.attack_finished = now + 1.0;
+                events.push(ActorEvent::MeleeStrike {
+                    actor: actor_id,
+                    target: vis_target.id,
+                    damage: leap_damage,
+                });
+                return;
+            }
+        }
+
         // Melee attack check
         if m.spec.melee_reach > 0.0 && dist <= m.spec.melee_reach && now >= m.attack_finished {
             // Gremlin weapon steal attempt (`hipgrem.qc:97-250`)
@@ -5975,10 +6525,25 @@ fn step_monster_brain(
             if !(m.skill >= 3 && m.spec.nightmare.skip_attack_finished) {
                 m.attack_finished = now + 0.8;
             }
+            let strike_damage = match m.spec.special {
+                BossSpecialSpec::Q2Shambler {
+                    smash_damage,
+                    claw_damage,
+                    ..
+                } => {
+                    // Exact `m_shambler.cpp:467`: `if (chance > 0.6 || self->health == 600)` smash, else claw!
+                    if *health == max_health || roll > 0.6 {
+                        smash_damage
+                    } else {
+                        claw_damage
+                    }
+                }
+                _ => m.spec.melee_damage,
+            };
             events.push(ActorEvent::MeleeStrike {
                 actor: actor_id,
                 target: vis_target.id,
-                damage: m.spec.melee_damage,
+                damage: strike_damage,
             });
             return;
         }

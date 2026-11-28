@@ -230,7 +230,7 @@ pub fn step_character(
         }
         apply_land_lockout(state, prev_velocity.z, profile);
         let trick_vz = state.velocity.z.max(prev_velocity.z);
-        if profile.trick_jump_ms > 0
+        if profile.ramp_trick_jump()
             && trick_vz >= 100.0
             && state.ground_normal.z >= 0.9
             && !state.crouched
@@ -970,7 +970,9 @@ fn water_move(
                 && !want_jump
                 && !want_crouch
             {
-                w.z -= profile.water_sink_speed;
+                if !profile.water_sink_only_airborne() || !state.on_ground {
+                    w.z -= profile.water_sink_speed;
+                }
             } else if input.up_move != 0.0 {
                 w.z += input.up_move;
             } else if want_jump {
@@ -1018,6 +1020,12 @@ fn water_move(
                 wish_speed = profile.max_speed;
             }
             wish_speed *= profile.water_speed_scale;
+            if profile.crouch_clamps_water_speed() && state.crouched {
+                let duck_speed = profile.max_speed * profile.crouch_speed_scale;
+                if wish_speed > duck_speed {
+                    wish_speed = duck_speed;
+                }
+            }
         }
         InputScaleMode::CmdScale3D => {
             let max_swim = profile.max_speed * profile.water_speed_scale;

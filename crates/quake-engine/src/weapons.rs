@@ -60,8 +60,10 @@ pub struct MuzzleOriginRule {
     pub z_offset: f32,
     /// Alternating `±lateral_alt_offset` added along `right` per shot (Q1 Nailgun / Lava NG, NO `converge_dir`!).
     pub lateral_alt_offset: f32,
-    /// Rotating barrel radius for Hyperblaster `(-r*sin, 0, r*cos)` keyed by gunframe.
+    /// Rotating barrel radius for Hyperblaster: `-r*sin` along `forward`, plus `+r*cos` along `up` (Classic) or `right` (Rerelease).
     pub rotating_barrel_radius: f32,
+    /// When `true` (Q2 Rerelease `p_weapon.cpp:1415-1417`), places `+r*cos` on `right` (`[+r*cos, 0]`) instead of Classic `up` (`[0, +r*cos]`).
+    pub rotating_barrel_horizontal: bool,
     /// When `true`, snaps muzzle coordinates to integers (Q3 `CalcMuzzlePoint`).
     pub snap_integer: bool,
 }
@@ -74,6 +76,7 @@ impl MuzzleOriginRule {
             z_offset,
             lateral_alt_offset: 0.0,
             rotating_barrel_radius: 0.0,
+            rotating_barrel_horizontal: false,
             snap_integer: false,
         }
     }
@@ -97,8 +100,15 @@ impl MuzzleOriginRule {
         }
         if self.rotating_barrel_radius > 0.0 {
             let rot = ((gunframe.saturating_sub(5)) as f32) * (std::f32::consts::TAU / 6.0);
-            pos = add3(pos, scale3(right, -self.rotating_barrel_radius * rot.sin()));
-            pos = add3(pos, scale3(up, self.rotating_barrel_radius * rot.cos()));
+            pos = add3(
+                pos,
+                scale3(forward, -self.rotating_barrel_radius * rot.sin()),
+            );
+            if self.rotating_barrel_horizontal {
+                pos = add3(pos, scale3(right, self.rotating_barrel_radius * rot.cos()));
+            } else {
+                pos = add3(pos, scale3(up, self.rotating_barrel_radius * rot.cos()));
+            }
         }
         if self.snap_integer {
             pos = vec3(pos.x.round(), pos.y.round(), pos.z.round());
@@ -140,8 +150,10 @@ pub enum FireDelivery {
         max_pierce: u8,
         /// When `true`, awards Q3 `Impressive` whenever cumulative rail hits >= 2 (consecutive OR multi-pierce!).
         tracks_impressive: bool,
-        /// Enables single-pellet `2x` surprise bonus on unalerted monsters (Q2 SG/SSG/MG/CG/RG).
+        /// Enables `2x` surprise bonus on unalerted monsters (Q2 SG/SSG/MG/CG/RG).
         surprise_bonus: bool,
+        /// When `true` (Q2 Rerelease), all pellets on the same tick receive the `2x` surprise bonus (`g_combat.cpp:609-614`).
+        same_tick_surprise_bonus: bool,
         /// Enables Q2 SP Machinegun progressive vertical climb (`shots * -1.5°`, `1..=9`).
         sp_vertical_climb_deg: f32,
         /// Enables Q2 Chaingun spinup shot count per frame (`5..=10 -> 1`, `11..=14 -> 2`, `15..=21 -> 3`).
@@ -151,6 +163,8 @@ pub enum FireDelivery {
     Beam {
         range: f32,
         damage: f32,
+        /// Optional underwater beam damage override (e.g. `Some(7.0)` for Q2 Rogue Plasma Beam vs `15.0` dry).
+        underwater_damage: Option<f32>,
         knockback: f32,
         flags: DamageFlags,
         /// When `true`, runs unconditional `±16u` perpendicular dual side traces (Q1 `LightningDamage`).
@@ -217,6 +231,8 @@ pub struct WeaponDef {
     pub quad_order: QuadOrder,
     pub knockback_rule: KnockbackRule,
     pub view_kick_rule: ViewKickRule,
+    /// When `true` (`G_IsWeaponHasteable == false`: Trap, Chainfist, Tesla, Grapple in Rerelease), Haste/Tech3 does not accelerate fire frames.
+    pub no_haste: bool,
     pub timeline: TimelineSpec,
     pub delivery: FireDelivery,
 }
@@ -314,6 +330,23 @@ pub fn fire_weapon(
     targets: &mut [CombatActor],
 ) -> FireOutcome {
     let mut out = FireOutcome::default();
+
+    // Q2 BFG10K frame 9 pre-fire charge check (`p_weapon.c:1058-1068` / `p_weapon.cpp:1836-1849`):
+    // `fire_frames = &[9, 17]` calls `weapon_bfg_fire` on frame 9 to verify ammo & play `bfg__f1y.wav`
+    // without consuming cells or spawning the projectile until frame 17!
+    if let crate::timeline::TimelineMode::GenericFrame(ref g) = def.timeline.mode {
+        if g.charge_frame == Some(input.gunframe) && g.fire_count > 1 {
+            if let Some(pool) = def.ammo_pool {
+                if !shooter_inventory.ammo.has_at_least(pool, def.ammo_per_shot) {
+                    out.out_of_ammo = true;
+                    out.sounds.push("weapons/noammo.wav");
+                    return out;
+                }
+            }
+            out.sounds.push("weapons/bfg__f1y.wav");
+            return out;
+        }
+    }
 
     // Check & consume ammo (except Mjolnir floor slam which consumes cells conditionally).
     let mut shots_to_fire = 1u16;
@@ -512,6 +545,9 @@ pub fn fire_weapon(
                         is_lava_or_slime: false,
                         is_prox_mine: false,
                         is_juiced: false,
+                        same_tick_surprise_bonus: false,
+                        teamplay1_blocks_self_damage: false,
+                        power_armor_min_cell_floor: false,
                     };
                     let res = evaluate_damage(target, &mut dctx);
                     out.direct_hits.push((tid, res));
@@ -612,12 +648,17 @@ pub fn fire_weapon(
             max_pierce,
             tracks_impressive,
             surprise_bonus,
+            same_tick_surprise_bonus,
             ..
         } => {
             let total_pellets = (pellets as usize) * (shots_to_fire as usize);
-            // Shared across ALL pellets in this volley so SSG only doubles pellet #1!
+            // Shared across ALL pellets in this volley (`q2_double` single-pellet Classic vs `q2_rerelease_double` same-tick!).
             let mut shared_surprise = if surprise_bonus {
-                Some(SurpriseBonusState::q2_double())
+                if same_tick_surprise_bonus {
+                    Some(SurpriseBonusState::q2_rerelease_double())
+                } else {
+                    Some(SurpriseBonusState::q2_double())
+                }
             } else {
                 None
             };
@@ -684,6 +725,9 @@ pub fn fire_weapon(
                             is_lava_or_slime: false,
                             is_prox_mine: false,
                             is_juiced: false,
+                            same_tick_surprise_bonus,
+                            teamplay1_blocks_self_damage: false,
+                            power_armor_min_cell_floor: false,
                         };
                         let res = evaluate_damage(target, &mut dctx);
                         shared_surprise = dctx.surprise_bonus;
@@ -718,12 +762,24 @@ pub fn fire_weapon(
         FireDelivery::Beam {
             range,
             damage,
+            underwater_damage,
             knockback,
             flags,
             q1_three_ray_sweep,
             underwater_discharge_per_cell,
             beam_sound,
         } => {
+            let effective_beam_dmg = match underwater_damage {
+                Some(uw)
+                    if input.water_level >= 2
+                        || world
+                            .point_contents(muzzle, Some(input.shooter))
+                            .intersects(ContentMask::MASK_WATER) =>
+                {
+                    uw
+                }
+                _ => damage,
+            };
             if underwater_discharge_per_cell > 0.0 && input.water_level > 1 {
                 let pool = def.ammo_pool.unwrap_or(ammo_pools::CELLS);
                 let drained = shooter_inventory.ammo.drain_all(pool);
@@ -787,7 +843,7 @@ pub fn fire_weapon(
                                     tr.endpos,
                                     basis.forward,
                                     DamageSpec {
-                                        amount: damage,
+                                        amount: effective_beam_dmg,
                                         knockback,
                                         flags,
                                         damage_scale: 1.0,
@@ -807,14 +863,23 @@ pub fn fire_weapon(
                     }
                 }
             } else {
+                let water_tp =
+                    TraceProfile::point(ContentMask::MASK_SHOT | ContentMask::MASK_WATER)
+                        .with_pass(Some(input.shooter), None);
+                let first_tr = world.trace(muzzle, end, &water_tp);
+                let crossed_water = first_tr.contents.intersects(ContentMask::MASK_WATER);
                 let tp = TraceProfile::point(ContentMask::MASK_SHOT)
                     .with_pass(Some(input.shooter), None);
                 let tr = world.trace(muzzle, end, &tp);
                 if let Some(eid) = tr.entity {
                     if let Some(target) = targets.iter_mut().find(|t| t.id == eid && t.takedamage) {
+                        let base_dmg = match underwater_damage {
+                            Some(uw) if crossed_water => uw,
+                            _ => effective_beam_dmg,
+                        };
                         let dmg = match def.quad_order {
-                            QuadOrder::PreFalloff => damage * damage_mult,
-                            QuadOrder::PostFalloff => damage,
+                            QuadOrder::PreFalloff => base_dmg * damage_mult,
+                            QuadOrder::PostFalloff => base_dmg,
                         };
                         let mut dctx = DamageContext::direct(
                             input.shooter,
@@ -1050,6 +1115,7 @@ pub fn q1_axe() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_attack(10.0, 1, 4, 3, 0.5),
         delivery: FireDelivery::Melee {
             range: 64.0,
@@ -1083,6 +1149,7 @@ pub fn q1_shotgun() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_attack(10.0, 1, 6, 1, 0.5),
         delivery: FireDelivery::Hitscan {
             pellets: 6,
@@ -1098,6 +1165,7 @@ pub fn q1_shotgun() -> WeaponDef {
             max_pierce: 1,
             tracks_impressive: false,
             surprise_bonus: false,
+            same_tick_surprise_bonus: false,
             sp_vertical_climb_deg: 0.0,
             chaingun_spinup: false,
         },
@@ -1146,6 +1214,7 @@ pub fn q1_nailgun() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_loop(10.0, 1, 2, 0.2),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -1184,8 +1253,13 @@ pub fn q1_nailgun() -> WeaponDef {
     }
 }
 
-/// Q1 Super Nailgun (`18` dmg, `+16z`, 0 lateral, `-2` punch).
+/// Q1 Super Nailgun (`18` dmg, `+16z`, 0 lateral, `-2` punch; Classic `"spike"` vs Rerelease `"super_spike"`).
 pub fn q1_super_nailgun() -> WeaponDef {
+    q1_super_nailgun_for(false)
+}
+
+/// Q1 Super Nailgun parameterized by `is_rerelease` (`"super_spike"` in Rerelease `quakec/weapons.qc:661` vs `"spike"` in Classic `progs106/weapons.qc:618`).
+pub fn q1_super_nailgun_for(is_rerelease: bool) -> WeaponDef {
     let mut w = q1_nailgun();
     w.id = WeaponId::from("q1_super_nailgun");
     w.display_name = "SUPER NAILGUN";
@@ -1193,11 +1267,16 @@ pub fn q1_super_nailgun() -> WeaponDef {
     w.priority_rank = 60;
     w.muzzle.lateral_alt_offset = 0.0;
     if let FireDelivery::Projectile { ref mut spec, .. } = w.delivery {
-        spec.kind_name = "superspike";
+        spec.kind_name = if is_rerelease { "super_spike" } else { "spike" };
         spec.direct_damage = 18.0;
         spec.direct_knockback = 18.0;
     }
     w
+}
+
+/// Q1 Rerelease Super Nailgun (`kind_name: "super_spike"`).
+pub fn q1_super_nailgun_rerelease() -> WeaponDef {
+    q1_super_nailgun_for(true)
 }
 
 /// Q1 Rogue Lava Nailgun (`9` dmg, pierces player armor, ignites zombies).
@@ -1250,6 +1329,7 @@ pub fn q1_grenade_launcher() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_attack(10.0, 1, 6, 1, 0.6),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -1312,6 +1392,7 @@ pub fn q1_rocket_launcher() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_attack(10.0, 1, 6, 1, 0.8),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -1373,10 +1454,12 @@ pub fn q1_lightning_gun() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_loop(10.0, 1, 2, 0.2),
         delivery: FireDelivery::Beam {
             range: 600.0,
             damage: 30.0,
+            underwater_damage: None,
             knockback: 30.0,
             flags: DamageFlags::ENERGY,
             q1_three_ray_sweep: true,
@@ -1401,6 +1484,7 @@ pub fn hipnotic_laser_cannon() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_loop(10.0, 1, 2, 0.2),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -1456,6 +1540,7 @@ pub fn hipnotic_proximity_gun() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_attack(10.0, 1, 6, 1, 0.6),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -1532,6 +1617,7 @@ pub fn hipnotic_mjolnir(mg3_combo: bool) -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_attack(10.0, 1, 5, 4, 0.7),
         delivery: FireDelivery::Melee {
             range: 32.0,
@@ -1630,6 +1716,7 @@ pub fn rogue_plasma_gun() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_attack(10.0, 1, 6, 1, 0.8),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -1688,6 +1775,7 @@ pub fn q1_ctf_grapple() -> WeaponDef {
         quad_order: QuadOrder::PostFalloff,
         knockback_rule: KnockbackRule::q1_walk(),
         view_kick_rule: ViewKickRule::q1(),
+        no_haste: false,
         timeline: TimelineSpec::discrete_attack(10.0, 1, 2, 1, 0.2),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -1749,6 +1837,7 @@ pub fn q2_blaster(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(4, 8, 52, 55, &[19, 32], &[5], qs),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -1787,7 +1876,7 @@ pub fn q2_blaster(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     }
 }
 
-/// Q2 Shotgun (`12` pellets × `4` dmg, `kick = 8`, `500/500` or `1000/500`, single-pellet 2x surprise).
+/// Q2 Shotgun (`12` pellets × `4` dmg, `kick = 8`, `500/500` or `1000/500`, `2x` surprise).
 pub fn q2_shotgun(is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
     WeaponDef {
@@ -1803,6 +1892,7 @@ pub fn q2_shotgun(is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(7, 18, 36, 39, &[22, 28, 34], &[8], qs),
         delivery: FireDelivery::Hitscan {
             pellets: 12,
@@ -1818,13 +1908,14 @@ pub fn q2_shotgun(is_rerelease: bool) -> WeaponDef {
             max_pierce: 1,
             tracks_impressive: false,
             surprise_bonus: true,
+            same_tick_surprise_bonus: is_rerelease,
             sp_vertical_climb_deg: 0.0,
             chaingun_spinup: false,
         },
     }
 }
 
-/// Q2 Super Shotgun (`20` pellets × `6` dmg, `kick = 12`, dual yaw fan lobes `-5°`/`+5°`, single-pellet 2x surprise).
+/// Q2 Super Shotgun (`20` pellets × `6` dmg, `kick = 12`, dual yaw fan lobes `-5°`/`+5°`, `2x` surprise).
 pub fn q2_super_shotgun(is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
     WeaponDef {
@@ -1840,6 +1931,7 @@ pub fn q2_super_shotgun(is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(6, 17, 57, 61, &[29, 42, 57], &[7], qs),
         delivery: FireDelivery::Hitscan {
             pellets: 20,
@@ -1855,6 +1947,7 @@ pub fn q2_super_shotgun(is_rerelease: bool) -> WeaponDef {
             max_pierce: 1,
             tracks_impressive: false,
             surprise_bonus: true,
+            same_tick_surprise_bonus: is_rerelease,
             sp_vertical_climb_deg: 0.0,
             chaingun_spinup: false,
         },
@@ -1877,6 +1970,7 @@ pub fn q2_machinegun(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(3, 5, 45, 49, &[23, 45], &[4, 5], qs)
             .with_generic_extras(None, Some((6, 4)), None),
         delivery: FireDelivery::Hitscan {
@@ -1893,6 +1987,7 @@ pub fn q2_machinegun(is_dm: bool, is_rerelease: bool) -> WeaponDef {
             max_pierce: 1,
             tracks_impressive: false,
             surprise_bonus: true,
+            same_tick_surprise_bonus: is_rerelease,
             sp_vertical_climb_deg: if !is_dm && !is_rerelease { -1.5 } else { 0.0 },
             chaingun_spinup: false,
         },
@@ -1915,6 +2010,7 @@ pub fn q2_chaingun(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(
             4,
             31,
@@ -1941,6 +2037,7 @@ pub fn q2_chaingun(is_dm: bool, is_rerelease: bool) -> WeaponDef {
             max_pierce: 1,
             tracks_impressive: false,
             surprise_bonus: true,
+            same_tick_surprise_bonus: is_rerelease,
             sp_vertical_climb_deg: 0.0,
             chaingun_spinup: true,
         },
@@ -1963,6 +2060,7 @@ pub fn q2_hand_grenade(is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::throw_generic(3.2, 400.0, 800.0, true, qs),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -2026,6 +2124,7 @@ pub fn q2_grenade_launcher(is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(5, 16, 59, 64, &[34, 51, 59], &[6], qs),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -2089,6 +2188,7 @@ pub fn q2_rocket_launcher(is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(4, 12, 50, 54, &[25, 33, 42, 50], &[5], qs),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -2140,6 +2240,7 @@ pub fn q2_hyperblaster(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
     let mut muzzle = MuzzleOriginRule::new(24.0, 8.0, 14.0);
     muzzle.rotating_barrel_radius = 4.0;
+    muzzle.rotating_barrel_horizontal = is_rerelease;
     WeaponDef {
         id: WeaponId::from("q2_hyperblaster"),
         display_name: "HYPERBLASTER",
@@ -2153,6 +2254,7 @@ pub fn q2_hyperblaster(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(5, 20, 49, 53, &[], &[6, 7, 8, 9, 10, 11], qs)
             .with_generic_extras(None, Some((12, 6)), Some(12)),
         delivery: FireDelivery::Projectile {
@@ -2215,6 +2317,7 @@ pub fn q2_railgun(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(3, 18, 56, 61, &[56], &[4], qs),
         delivery: FireDelivery::Hitscan {
             pellets: 1,
@@ -2226,13 +2329,14 @@ pub fn q2_railgun(is_dm: bool, is_rerelease: bool) -> WeaponDef {
             max_pierce: 16,
             tracks_impressive: false,
             surprise_bonus: true,
+            same_tick_surprise_bonus: is_rerelease,
             sp_vertical_climb_deg: 0.0,
             chaingun_spinup: false,
         },
     }
 }
 
-/// Q2 BFG10K (`50` cells, frame `9` charge + frame `17` fire, `200` direct + `256u` lasers + dual-LOS `bfg_explode`).
+/// Q2 BFG10K (`50` cells, `&[9, 17]` fire frames, `200` direct + `256u` lasers + dual-LOS `bfg_explode`).
 pub fn q2_bfg10k(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
     WeaponDef {
@@ -2248,7 +2352,8 @@ pub fn q2_bfg10k(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
-        timeline: TimelineSpec::weapon_generic(8, 32, 55, 58, &[39, 45, 50, 55], &[17], qs)
+        no_haste: false,
+        timeline: TimelineSpec::weapon_generic(8, 32, 55, 58, &[39, 45, 50, 55], &[9, 17], qs)
             .with_generic_extras(Some(9), None, None),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -2277,6 +2382,7 @@ pub fn q2_bfg10k(is_dm: bool, is_rerelease: bool) -> WeaponDef {
                     explode_delay_secs: 0.1,
                     explode_damage: if is_dm { 200.0 } else { 500.0 },
                     explode_radius: 1000.0,
+                    slide_along_walls: is_rerelease,
                 },
                 direct_damage: 200.0,
                 direct_knockback: 0.0,
@@ -2298,6 +2404,11 @@ pub fn q2_bfg10k(is_dm: bool, is_rerelease: bool) -> WeaponDef {
 /// Q2 Xatrix Ion Ripper (`boomer` unlimited wall-reflect for `3.0s`, `DAMAGE_ENERGY`).
 pub fn q2_xatrix_ion_ripper(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
+    let timeline = if is_rerelease {
+        TimelineSpec::weapon_generic(5, 7, 36, 39, &[36], &[6], qs)
+    } else {
+        TimelineSpec::weapon_generic(4, 6, 36, 39, &[36], &[5], qs)
+    };
     WeaponDef {
         id: WeaponId::from("q2_xatrix_ion_ripper"),
         display_name: "ION RIPPER",
@@ -2311,7 +2422,8 @@ pub fn q2_xatrix_ion_ripper(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
-        timeline: TimelineSpec::weapon_generic(4, 6, 36, 39, &[36], &[5], qs),
+        no_haste: false,
+        timeline,
         delivery: FireDelivery::Projectile {
             count: 1,
             speed: 500.0,
@@ -2367,6 +2479,7 @@ pub fn q2_xatrix_phalanx(is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(5, 20, 58, 63, &[29, 42, 55], &[7, 8], qs),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -2413,9 +2526,14 @@ pub fn q2_xatrix_phalanx(is_rerelease: bool) -> WeaponDef {
     }
 }
 
-/// Q2 Xatrix Trap (`3.2s` cook, floor-settling vortex suction -> spawns `foodcube`!).
+/// Q2 Xatrix Trap (Classic `3.2s` `400..800` `32u` vs Rerelease `5.0s` `300..700` `48u` `20` HP `no_haste`).
 pub fn q2_xatrix_trap(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
+    let timeline = if is_rerelease {
+        TimelineSpec::throw_generic(5.0, 300.0, 700.0, false, qs)
+    } else {
+        TimelineSpec::throw_generic(3.2, 400.0, 800.0, true, qs)
+    };
     WeaponDef {
         id: WeaponId::from("q2_xatrix_trap"),
         display_name: "TRAP",
@@ -2429,10 +2547,11 @@ pub fn q2_xatrix_trap(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
-        timeline: TimelineSpec::throw_generic(3.2, 400.0, 800.0, true, qs),
+        no_haste: is_rerelease,
+        timeline,
         delivery: FireDelivery::Projectile {
             count: 1,
-            speed: 400.0,
+            speed: if is_rerelease { 300.0 } else { 400.0 },
             speed_random_max: 0.0,
             up_velocity: 200.0,
             aim_up_bias: 0.0,
@@ -2450,7 +2569,7 @@ pub fn q2_xatrix_trap(is_dm: bool, is_rerelease: bool) -> WeaponDef {
                 behavior: ProjectileBehavior::VortexTrap {
                     arm_delay_secs: 1.0,
                     suction_radius: 256.0,
-                    capture_radius: 32.0,
+                    capture_radius: if is_rerelease { 48.0 } else { 32.0 },
                     pull_speed: 400.0,
                     mass_limit: 400.0,
                     chew_duration_secs: 2.3,
@@ -2466,20 +2585,35 @@ pub fn q2_xatrix_trap(is_dm: bool, is_rerelease: bool) -> WeaponDef {
                 knockback_rule: KnockbackRule::q2_mass_scaled(),
                 view_kick_rule: ViewKickRule::q2(),
                 lifetime_secs: 30.0,
-                shootable_health: None,
+                shootable_health: if is_rerelease { Some(20.0) } else { None },
                 means_of_death: 0,
             }),
         },
     }
 }
 
-/// Q2 Rogue Chainfist (`15`/`30` @ `64u` Classic vs `7`/`15` @ `24u` Rerelease, lunge + erratic view shake + `DESTROY_ARMOR`).
+/// Q2 Rogue Chainfist (`15`/`30` @ `64u` `+75` lunge `50` kb Classic vs `7`/`15` @ `24u` `7..32` continuous `0` lunge `100` kb `no_haste` Rerelease).
 pub fn q2_rogue_chainfist(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
-    let (range, dmg) = if is_rerelease {
-        (24.0, if is_dm { 15.0 } else { 7.0 })
+    let (range, dmg, kb, lunge, fire_frames) = if is_rerelease {
+        (
+            24.0,
+            if is_dm { 15.0 } else { 7.0 },
+            100.0,
+            0.0,
+            &[
+                7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+                28, 29, 30, 31,
+            ][..],
+        )
     } else {
-        (64.0, if is_dm { 30.0 } else { 15.0 })
+        (
+            64.0,
+            if is_dm { 30.0 } else { 15.0 },
+            50.0,
+            75.0,
+            &[8, 9, 16, 17, 18, 30, 31][..],
+        )
     };
     WeaponDef {
         id: WeaponId::from("q2_rogue_chainfist"),
@@ -2494,18 +2628,19 @@ pub fn q2_rogue_chainfist(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
-        timeline: TimelineSpec::weapon_generic(4, 32, 57, 60, &[], &[8, 9, 16, 17, 18, 30, 31], qs),
+        no_haste: is_rerelease,
+        timeline: TimelineSpec::weapon_generic(4, 32, 57, 60, &[], fire_frames, qs),
         delivery: FireDelivery::Melee {
             range,
             damage: dmg,
             zombie_damage: None,
-            knockback: 2.0,
+            knockback: kb,
             flags: extra_damage_flags::DESTROY_ARMOR,
             world_hit_sound: Some("weapons/sawhit.wav"),
             air_swing_sound: Some("weapons/sawidle.wav"),
             flesh_hit_sound: Some("weapons/sawhit.wav"),
-            hit_lunge_forward: 75.0,
-            hit_lunge_up: 75.0,
+            hit_lunge_forward: lunge,
+            hit_lunge_up: lunge,
             view_shake_deg: 2.5,
             floor_slam: None,
         },
@@ -2530,6 +2665,7 @@ pub fn q2_rogue_etf_rifle(is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(4, 7, 37, 41, &[18, 28], &[6, 7], qs)
             .with_generic_extras(None, Some((8, 6)), None),
         delivery: FireDelivery::Projectile {
@@ -2585,6 +2721,7 @@ pub fn q2_rogue_prox_launcher(is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(5, 16, 59, 64, &[34, 51, 59], &[6], qs),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -2642,14 +2779,15 @@ pub fn q2_rogue_prox_launcher(is_rerelease: bool) -> WeaponDef {
     }
 }
 
-/// Q2 Rogue Plasma Beam (`heat_beam` `15` SP / `7` DM, `2` cells/frame, `DAMAGE_ENERGY`).
+/// Q2 Rogue Plasma Beam (`heatbeam` `15.0` dmg in BOTH SP & DM, `7.0` underwater, `30.0` SP / `75.0` DM kb, `1` cell `(8,12,42,47)` Rerelease vs `2` cells `(8,12,39,44)` Classic).
 pub fn q2_rogue_plasma_beam(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
+    let (idle_last, deactivate_last) = if is_rerelease { (42, 47) } else { (39, 44) };
     WeaponDef {
         id: WeaponId::from("q2_rogue_plasma_beam"),
         display_name: "PLASMA BEAM",
         ammo_pool: Some(ammo_pools::CELLS),
-        ammo_per_shot: 2,
+        ammo_per_shot: if is_rerelease { 1 } else { 2 },
         low_ammo_fallback: None,
         priority_rank: 79,
         ammo_warning_weight: 200,
@@ -2658,12 +2796,22 @@ pub fn q2_rogue_plasma_beam(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
-        timeline: TimelineSpec::weapon_generic(8, 12, 39, 44, &[35], &[9, 10, 11, 12], qs)
-            .with_generic_extras(None, Some((13, 9)), None),
+        no_haste: false,
+        timeline: TimelineSpec::weapon_generic(
+            8,
+            12,
+            idle_last,
+            deactivate_last,
+            &[35],
+            &[9, 10, 11, 12],
+            qs,
+        )
+        .with_generic_extras(None, Some((13, 9)), None),
         delivery: FireDelivery::Beam {
             range: 8192.0,
-            damage: if is_dm { 7.0 } else { 15.0 },
-            knockback: 2.0,
+            damage: 15.0,
+            underwater_damage: Some(7.0),
+            knockback: if is_dm { 75.0 } else { 30.0 },
             flags: DamageFlags::ENERGY,
             q1_three_ray_sweep: false,
             underwater_discharge_per_cell: 0.0,
@@ -2672,19 +2820,22 @@ pub fn q2_rogue_plasma_beam(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     }
 }
 
-/// Q2 Rogue Disruptor (`tracker` `1000` vel, 5-tick pain daemon + `gib_health`, bypasses Power Armor).
+/// Q2 Rogue Disruptor (`tracker`: Rerelease `6` DoT ticks `20 x 6 = 120` total vs Classic `135` SP / `45` DM instant).
 pub fn q2_rogue_disruptor(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
-    let total_dmg = if is_rerelease {
-        if is_dm {
-            45.0
-        } else {
-            135.0
-        }
-    } else if is_dm {
-        30.0
+    let (direct_dmg, pain_daemon) = if is_rerelease {
+        (
+            120.0,
+            Some(crate::projectiles::PainDaemonSpec {
+                ticks: 6,
+                interval_secs: 0.1,
+                damage_per_tick: 20.0,
+                auto_gib_on_kill: true,
+                ground_pop_z_vel: 140.0,
+            }),
+        )
     } else {
-        45.0
+        (if is_dm { 45.0 } else { 135.0 }, None)
     };
     WeaponDef {
         id: WeaponId::from("q2_rogue_disruptor"),
@@ -2699,6 +2850,7 @@ pub fn q2_rogue_disruptor(is_dm: bool, is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: false,
         timeline: TimelineSpec::weapon_generic(4, 9, 29, 34, &[14, 19, 23], &[5], qs),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -2720,15 +2872,9 @@ pub fn q2_rogue_disruptor(is_dm: bool, is_rerelease: bool) -> WeaponDef {
                 behavior: ProjectileBehavior::HomingMissile {
                     turn_rate_rad_per_sec: 8.0,
                     explode_on_timeout: false,
-                    pain_daemon: Some(crate::projectiles::PainDaemonSpec {
-                        ticks: 5,
-                        interval_secs: 0.1,
-                        damage_per_tick: total_dmg / 5.0,
-                        auto_gib_on_kill: true,
-                        ground_pop_z_vel: 140.0,
-                    }),
+                    pain_daemon,
                 },
-                direct_damage: total_dmg,
+                direct_damage: direct_dmg,
                 direct_knockback: 0.0,
                 direct_flags: disruptor_damage_flags(),
                 splash: None,
@@ -2745,9 +2891,23 @@ pub fn q2_rogue_disruptor(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     }
 }
 
-/// Q2 Rogue Tesla (`tesla` floor-settling arc mine, underwater `150` blast, `3` dmg zap).
+/// Q2 Rogue Tesla (`tesla` floor-settling arc mine, `3.0s` arm delay, `50` SP / `20` DM HP Rerelease vs `30` Classic, `no_haste`).
 pub fn q2_rogue_tesla(is_rerelease: bool) -> WeaponDef {
+    q2_rogue_tesla_for(false, is_rerelease)
+}
+
+/// Q2 Rogue Tesla parameterized by `(is_dm, is_rerelease)` (`50.0` SP / `20.0` DM shootable HP in Rerelease vs `30.0` Classic).
+pub fn q2_rogue_tesla_for(is_dm: bool, is_rerelease: bool) -> WeaponDef {
     let qs = if is_rerelease { Some(20.0) } else { None };
+    let hp = if is_rerelease {
+        if is_dm {
+            20.0
+        } else {
+            50.0
+        }
+    } else {
+        30.0
+    };
     WeaponDef {
         id: WeaponId::from("q2_rogue_tesla"),
         display_name: "TESLA",
@@ -2761,6 +2921,7 @@ pub fn q2_rogue_tesla(is_rerelease: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
+        no_haste: true,
         timeline: TimelineSpec::throw_generic(3.2, 400.0, 800.0, false, qs),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -2780,7 +2941,7 @@ pub fn q2_rogue_tesla(is_rerelease: bool) -> WeaponDef {
                 kind_name: "tesla",
                 ballistic: q1_q2_bounce_profile(800.0),
                 behavior: ProjectileBehavior::TeslaMine {
-                    arm_delay_secs: if is_rerelease { 1.5 } else { 3.0 },
+                    arm_delay_secs: 3.0,
                     zap_radius: 128.0,
                     zap_interval_secs: 0.2,
                     zap_damage: 3.0,
@@ -2797,7 +2958,7 @@ pub fn q2_rogue_tesla(is_rerelease: bool) -> WeaponDef {
                 knockback_rule: KnockbackRule::q2_mass_scaled(),
                 view_kick_rule: ViewKickRule::q2(),
                 lifetime_secs: 30.0,
-                shootable_health: Some(20.0),
+                shootable_health: Some(hp),
                 means_of_death: 0,
             }),
         },
@@ -2806,6 +2967,15 @@ pub fn q2_rogue_tesla(is_rerelease: bool) -> WeaponDef {
 
 /// Q2 Threewave CTF Grapple & LMCTF Grapple (`lmctf = true` enables `59` HP shootable hook & `<50u` zero-g hang).
 pub fn q2_grapple(lmctf: bool) -> WeaponDef {
+    q2_grapple_for(lmctf, false)
+}
+
+/// Q2 CTF / LMCTF Grapple parameterized by `(lmctf, is_rerelease)` (`800` speed, `(5,10,31,36)`, `64u` hang, `no_haste` in Rerelease vs `650` & `(5,9,31,36)` Classic).
+pub fn q2_grapple_for(lmctf: bool, is_rerelease: bool) -> WeaponDef {
+    let qs = if is_rerelease { Some(20.0) } else { None };
+    let fire_last = if is_rerelease { 10 } else { 9 };
+    let fly_speed = if is_rerelease { 800.0 } else { 650.0 };
+    let hang_dist = if is_rerelease { 64.0 } else { 50.0 };
     WeaponDef {
         id: WeaponId::from(if lmctf {
             "lmctf_grapple"
@@ -2823,10 +2993,11 @@ pub fn q2_grapple(lmctf: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q2_mass_scaled(),
         view_kick_rule: ViewKickRule::q2(),
-        timeline: TimelineSpec::weapon_generic(5, 9, 31, 36, &[10, 18, 27], &[6], None),
+        no_haste: is_rerelease,
+        timeline: TimelineSpec::weapon_generic(5, fire_last, 31, 36, &[10, 18, 27], &[6], qs),
         delivery: FireDelivery::Projectile {
             count: 1,
-            speed: 650.0,
+            speed: fly_speed,
             speed_random_max: 0.0,
             up_velocity: 0.0,
             aim_up_bias: 0.0,
@@ -2843,7 +3014,7 @@ pub fn q2_grapple(lmctf: bool) -> WeaponDef {
                 ballistic: straight_missile_profile(None),
                 behavior: ProjectileBehavior::GrappleHook {
                     pull_speed: 650.0,
-                    hang_distance: 50.0,
+                    hang_distance: hang_dist,
                     zero_gravity_hang: lmctf,
                     contact_damage: 10.0,
                 },
@@ -2862,6 +3033,11 @@ pub fn q2_grapple(lmctf: bool) -> WeaponDef {
             }),
         },
     }
+}
+
+/// Q2 Rerelease CTF Grapple (`800` fly speed, frames `(5, 10, 31, 36)`, `64.0` hang distance, `no_haste: true`).
+pub fn q2_grapple_rerelease() -> WeaponDef {
+    q2_grapple_for(false, true)
 }
 
 // --- Quake III Arena & Team Arena ---
@@ -2883,6 +3059,7 @@ pub fn q3_gauntlet() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(400, true),
         delivery: FireDelivery::Melee {
             range: 32.0,
@@ -2918,6 +3095,7 @@ pub fn q3_machinegun(is_team_mode: bool) -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(100, false),
         delivery: FireDelivery::Hitscan {
             pellets: 1,
@@ -2931,6 +3109,7 @@ pub fn q3_machinegun(is_team_mode: bool) -> WeaponDef {
             max_pierce: 1,
             tracks_impressive: false,
             surprise_bonus: false,
+            same_tick_surprise_bonus: false,
             sp_vertical_climb_deg: 0.0,
             chaingun_spinup: false,
         },
@@ -2954,6 +3133,7 @@ pub fn q3_shotgun() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(1000, false),
         delivery: FireDelivery::Hitscan {
             pellets: 11,
@@ -2969,6 +3149,7 @@ pub fn q3_shotgun() -> WeaponDef {
             max_pierce: 1,
             tracks_impressive: false,
             surprise_bonus: false,
+            same_tick_surprise_bonus: false,
             sp_vertical_climb_deg: 0.0,
             chaingun_spinup: false,
         },
@@ -2992,6 +3173,7 @@ pub fn q3_grenade_launcher() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(800, false),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -3056,6 +3238,7 @@ pub fn q3_rocket_launcher() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(800, false),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -3119,10 +3302,12 @@ pub fn q3_lightning_gun() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(50, false),
         delivery: FireDelivery::Beam {
             range: 768.0,
             damage: 8.0,
+            underwater_damage: None,
             knockback: 8.0,
             flags: DamageFlags::ENERGY,
             q1_three_ray_sweep: false,
@@ -3149,6 +3334,7 @@ pub fn q3_railgun() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(1500, false),
         delivery: FireDelivery::Hitscan {
             pellets: 1,
@@ -3160,6 +3346,7 @@ pub fn q3_railgun() -> WeaponDef {
             max_pierce: 4,
             tracks_impressive: true,
             surprise_bonus: false,
+            same_tick_surprise_bonus: false,
             sp_vertical_climb_deg: 0.0,
             chaingun_spinup: false,
         },
@@ -3183,6 +3370,7 @@ pub fn q3_plasma_gun() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(100, false),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -3246,6 +3434,7 @@ pub fn q3_bfg10k() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(200, false),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -3309,6 +3498,7 @@ pub fn q3_grappling_hook() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(400, false),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -3367,6 +3557,7 @@ pub fn q3_ta_nailgun() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(1000, false),
         delivery: FireDelivery::Projectile {
             count: 15,
@@ -3424,6 +3615,7 @@ pub fn q3_ta_prox_launcher() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(800, false),
         delivery: FireDelivery::Projectile {
             count: 1,
@@ -3498,6 +3690,7 @@ pub fn q3_ta_chaingun() -> WeaponDef {
         quad_order: QuadOrder::PreFalloff,
         knockback_rule: KnockbackRule::q3_mass_scaled(),
         view_kick_rule: ViewKickRule::q3(),
+        no_haste: false,
         timeline: TimelineSpec::continuous_ms(30, false),
         delivery: FireDelivery::Hitscan {
             pellets: 1,
@@ -3511,6 +3704,7 @@ pub fn q3_ta_chaingun() -> WeaponDef {
             max_pierce: 1,
             tracks_impressive: false,
             surprise_bonus: false,
+            same_tick_surprise_bonus: false,
             sp_vertical_climb_deg: 0.0,
             chaingun_spinup: false,
         },

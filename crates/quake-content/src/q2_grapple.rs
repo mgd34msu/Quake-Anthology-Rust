@@ -18,6 +18,7 @@ pub struct GrappleWeaponDef {
     pub pauses: &'static [i32],
     pub fires: &'static [i32],
     pub repeating: bool,
+    pub no_haste: bool,
 }
 
 /// CTF grapple (classic).
@@ -35,6 +36,7 @@ pub const Q2_CTF_GRAPPLE: GrappleWeaponDef = GrappleWeaponDef {
     pauses: &[10, 18, 27],
     fires: &[6],
     repeating: false,
+    no_haste: true,
 };
 
 /// Rerelease CTF grapple: fireLast 10.
@@ -58,6 +60,7 @@ pub const LMCTF_GRAPPLE: GrappleWeaponDef = GrappleWeaponDef {
     pauses: &[14, 18, 26, 30],
     fires: &[8, 9, 10, 11],
     repeating: true,
+    no_haste: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]

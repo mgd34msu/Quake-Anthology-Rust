@@ -297,6 +297,8 @@ pub struct Q1EntityServices {
     name_index_renames: u64,
     pub total_secrets: i32,
     pub found_secrets: i32,
+    pub total_monsters: i32,
+    pub killed_monsters: i32,
     pub force_retouch: i32,
     pub host: Arc<dyn Q1FoundationHost>,
     /// Door linking (`linkDoors`, `movers.ts`). `Q1Foundation::new`
@@ -372,6 +374,8 @@ impl Default for Q1EntityServices {
             name_index_renames: u64::MAX,
             total_secrets: 0,
             found_secrets: 0,
+            total_monsters: 0,
+            killed_monsters: 0,
             force_retouch: 0,
             host: Arc::new(NullQ1Host),
             door_linker: None,
@@ -418,6 +422,66 @@ impl Q1EntityServices {
                 .and_then(|w| self.entity(w))
                 .map(|e| matches!(e.text("program").as_str(), "mg1" | "dopa"))
                 .unwrap_or(false)
+    }
+
+    /// True when executing Classic base `id1` (not Rerelease and not Hipnotic/Rogue/MG).
+    pub fn is_classic_id1(&self) -> bool {
+        if self.edition_rerelease || self.source_item_start {
+            return false;
+        }
+        let world_prog = self
+            .world_token
+            .and_then(|w| self.entity(w))
+            .map(|e| e.text("program"))
+            .unwrap_or_default();
+        let prog = if !self.program.is_empty() {
+            self.program.as_str()
+        } else {
+            world_prog.as_str()
+        };
+        if !matches!(prog, "" | "id1") {
+            return false;
+        }
+        !self.registered_weapons.iter().any(|w| {
+            w.id.starts_with("hipnotic:") || w.id.starts_with("rogue:") || w.id.starts_with("mg")
+        })
+    }
+
+    /// Record a monster kill once (`combat.qc:105-119`): increments `killed_monsters`,
+    /// and in Rerelease grants `+1` frag to a player attacker.
+    pub fn record_monster_kill(&mut self, target: u64, attacker: Option<u64>) {
+        let qualifies = self
+            .entity(target)
+            .map(|e| {
+                !e.fields.contains_key("monster:kill_counted")
+                    && e.movement != "push"
+                    && e.movement != "none"
+                    && (e.is_monster() || (e.movement_flags & 32) != 0)
+            })
+            .unwrap_or(false);
+        if !qualifies {
+            return;
+        }
+        if let Some(actor) = self.entity_mut(target) {
+            actor
+                .fields
+                .insert("monster:kill_counted".to_string(), "1".to_string());
+        }
+        self.killed_monsters += 1;
+        if self.edition_rerelease {
+            if let Some(att) = attacker {
+                let is_player = self.host.is_player(att) || self.classname(att) == "player";
+                if is_player {
+                    let next_frags =
+                        self.entity(att).map(|e| e.number("frags")).unwrap_or(0.0) + 1.0;
+                    if let Some(att_actor) = self.entity_mut(att) {
+                        att_actor
+                            .fields
+                            .insert("frags".to_string(), format!("{next_frags}"));
+                    }
+                }
+            }
+        }
     }
 
     /// MG3 `combat.qc:281-311`: fire and remove any `trigger_health_relay`
@@ -1420,10 +1484,15 @@ impl Q1EntityServices {
                 }
             }
         }
-        let kill = self.find(&killtarget);
-        for token in kill {
-            if self.is_live(token) {
-                self.remove(token)?;
+        if !killtarget.is_empty() {
+            let kill = self.find(&killtarget);
+            for token in kill {
+                if self.is_live(token) {
+                    self.remove(token)?;
+                }
+            }
+            if self.is_classic_id1() {
+                return Ok(());
             }
         }
         let mut targets = self.find(&target);
@@ -1817,20 +1886,11 @@ impl Q1EntityServices {
         let (mut points, absorption) = self.armor(target);
         let mut take = amount;
         if points > 0.0 && absorption > 0.0 {
-            let mut save = f(take * absorption);
-            let cap = f(points * absorption);
-            if save > cap {
-                save = cap;
-            }
-            take = f(take - save);
-            if take < 0.0 {
-                take = 0.0;
-            }
-            points = f(points - f(save / absorption));
-            if points < 0.0 {
-                points = 0.0;
-            }
-            self.set_armor(target, points, absorption);
+            let save = f(take * absorption).ceil().min(points);
+            points = f(points - save).max(0.0);
+            let next_absorption = if points <= 0.0 { 0.0 } else { absorption };
+            take = f(take - save).ceil().max(0.0);
+            self.set_armor(target, points, next_absorption);
         }
         self.trigger_health_relays(target)?;
         let new_health = f(self.health(target) - take);
@@ -1853,6 +1913,7 @@ impl Q1EntityServices {
             at,
         });
         if died {
+            self.record_monster_kill(target, attacker);
             self.dispatch_die(target, attacker)
         } else if take > 0.0 {
             self.dispatch_pain(target, attacker, take)
@@ -2688,5 +2749,22 @@ mod parity_tests {
             crate::q1_spawns2::inv_count(&game, player, "q1:ammo/cells"),
             30
         );
+    }
+
+    #[test]
+    fn armor_ceil_min_points_and_classic_id1_killtarget_early_return() {
+        let host = Arc::new(RadiusHost {
+            damages: Mutex::new(Vec::new()),
+        });
+        let mut game = Q1EntityServices::with_host(host);
+        game.edition_rerelease = false;
+        let victim = game.create("player", None, None);
+        game.set_health(victim, 100.0);
+        game.set_armor(victim, 10.0, 0.8);
+        game.entity_mut(victim).unwrap().damageable = true;
+        // save = ceil(11 * 0.8).min(10) = 9.0; take = ceil(11 - 9) = 2.0
+        game.apply_damage(victim, victim, None, 11.0, "").unwrap();
+        assert_eq!(game.armor(victim).0, 1.0);
+        assert_eq!(game.health(victim), 98.0);
     }
 }

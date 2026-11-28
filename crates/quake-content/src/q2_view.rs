@@ -865,6 +865,7 @@ pub struct BuildViewInputs {
     pub body_origin: [f64; 3],
     pub velocity: [f64; 3],
     pub ducked: bool,
+    pub grounded: bool,
     pub contents: i32,
     pub recoil: [f64; 3],
     pub view_height: f64,
@@ -951,7 +952,11 @@ pub fn q2_build_view(
             bob,
             cycle,
             speed,
-            if inputs.ducked { 6.0 } else { 1.0 },
+            if inputs.ducked && inputs.grounded {
+                6.0
+            } else {
+                1.0
+            },
             rules,
         )
     };

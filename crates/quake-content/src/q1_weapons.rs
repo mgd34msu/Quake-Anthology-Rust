@@ -275,6 +275,7 @@ pub fn spawn_projectile(
     let classname = match kind {
         "rocket" => "missile",
         "grenade" => "grenade",
+        "superspike" if game.edition_rerelease => "super_spike",
         _ => "spike",
     };
     let token = game.create(classname, None, None);
@@ -539,12 +540,12 @@ fn lightning_live(game: &mut Q1EntityServices, player: u64) -> Result<(), String
         wall_end,
         vscale(forward, crate::q1_weapons2::LIGHTNING_EXTENSION),
     );
-    let delta = vsub(end, entity.origin);
+    let delta = vnormalize(vsub(end, start));
     let (side, neg) = crate::q1_weapons2::lightning_sides(delta);
     let offsets = [[0.0, 0.0, 0.0], side, neg];
     let mut hit: Vec<u64> = Vec::new();
     for offset in offsets {
-        let s = vadd(entity.origin, offset);
+        let s = vadd(start, offset);
         let e = vadd(end, offset);
         let trace = game.trace(s, e, Some(player), true);
         if let Some(target) = trace.actor {

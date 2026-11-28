@@ -72,12 +72,49 @@ pub fn fixbot_definition() -> crate::q2_foundation::Q2MonsterDefinition {
 pub const TURRET_HEALTH: f64 = 50.0;
 /// Turret Rerelease regular combat armor (`50` combat armor).
 pub const TURRET_ARMOR_POWER: i32 = 50;
+/// Classic Rogue `monster_turret` stats (`rogue/m_turret.c`: 240 HP, no armor, scale 1.0, `yaw_speed = 45`).
+pub const TURRET_CLASSIC_HEALTH: f64 = 240.0;
+pub const TURRET_CLASSIC_ARMOR_POWER: i32 = 0;
+pub const TURRET_CLASSIC_SCALE: f64 = 1.0;
+pub const TURRET_CLASSIC_YAW_SPEED: f64 = 45.0;
 pub const TURRET_GIB: f64 = -100.0;
 pub const TURRET_MASS: f64 = 250.0;
 pub const TURRET_SCALE: f64 = 3.5;
+/// Edition-selected turret spawn health (`240.0` Classic Rogue, `50.0` Rerelease).
+pub fn turret_health_for_edition(rerelease: bool) -> f64 {
+    if rerelease {
+        TURRET_HEALTH
+    } else {
+        TURRET_CLASSIC_HEALTH
+    }
+}
+/// Edition-selected turret combat armor (`0` Classic Rogue, `50` Rerelease).
+pub fn turret_armor_for_edition(rerelease: bool) -> i32 {
+    if rerelease {
+        TURRET_ARMOR_POWER
+    } else {
+        TURRET_CLASSIC_ARMOR_POWER
+    }
+}
+/// Edition-selected turret model scale (`1.0` Classic Rogue, `3.5` Rerelease).
+pub fn turret_scale_for_edition(rerelease: bool) -> f64 {
+    if rerelease {
+        TURRET_SCALE
+    } else {
+        TURRET_CLASSIC_SCALE
+    }
+}
 /// Turret Rerelease yaw speed (`yaw_speed = 10 * skill`).
 pub fn turret_yaw_speed(skill: i32) -> f64 {
     10.0 * skill as f64
+}
+/// Edition-selected turret yaw speed (`45.0` Classic Rogue, `10.0 * skill` Rerelease).
+pub fn turret_yaw_speed_for_edition(skill: i32, rerelease: bool) -> f64 {
+    if rerelease {
+        turret_yaw_speed(skill)
+    } else {
+        TURRET_CLASSIC_YAW_SPEED
+    }
 }
 /// Turret Rerelease bullet windup (1.0s) and burst duration (`2.0 + frandom(skill)` at 10Hz).
 pub const TURRET_BULLET_WINDUP: f64 = 1.0;
@@ -1064,18 +1101,27 @@ pub struct TurretFireParams {
 }
 
 pub fn turret_fire_params(kind: TurretFireKind, speed: f64, blind: bool) -> TurretFireParams {
+    turret_fire_params_for_edition(kind, speed, blind, true)
+}
+
+/// Edition-selected turret fire parameters:
+/// Classic Rogue (`rerelease == false`, `rogue/m_turret.c`): `20 / 4 / 50` damage, blind blaster speed `1000`.
+/// Rerelease (`rerelease == true`, `m_rogue_turret.cpp`): `8 / 2 / 40` damage, blind blaster speed `800`.
+pub fn turret_fire_params_for_edition(
+    kind: TurretFireKind,
+    speed: f64,
+    blind: bool,
+    rerelease: bool,
+) -> TurretFireParams {
+    let default_blaster_speed = if rerelease { 800.0 } else { 1000.0 };
     match kind {
         TurretFireKind::Blaster => TurretFireParams {
             kind,
-            damage: 8.0,
-            speed: if blind {
-                800.0
+            damage: if rerelease { 8.0 } else { 20.0 },
+            speed: if blind || speed == 0.0 {
+                default_blaster_speed
             } else {
-                if speed == 0.0 {
-                    800.0
-                } else {
-                    speed
-                }
+                speed
             },
             radius: 0.0,
             radius_damage: 0.0,
@@ -1084,7 +1130,7 @@ pub fn turret_fire_params(kind: TurretFireKind, speed: f64, blind: bool) -> Turr
         },
         TurretFireKind::Bullet => TurretFireParams {
             kind,
-            damage: 2.0,
+            damage: if rerelease { 2.0 } else { 4.0 },
             speed: 300.0,
             radius: 0.0,
             radius_damage: 500.0,
@@ -1093,10 +1139,10 @@ pub fn turret_fire_params(kind: TurretFireKind, speed: f64, blind: bool) -> Turr
         },
         TurretFireKind::Rocket => TurretFireParams {
             kind,
-            damage: 40.0,
+            damage: if rerelease { 40.0 } else { 50.0 },
             speed: if speed == 0.0 { 650.0 } else { speed },
             radius: 70.0,
-            radius_damage: 40.0,
+            radius_damage: if rerelease { 40.0 } else { 50.0 },
             effects: 0,
             flash: 142,
         },

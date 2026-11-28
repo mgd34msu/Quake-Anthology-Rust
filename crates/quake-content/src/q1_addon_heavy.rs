@@ -375,7 +375,19 @@ pub fn heavy_lightning_damage(
     damage: f64,
 ) -> Result<usize, String> {
     const RADIUS: f64 = 16.0;
-    let delta = heavy_vsub(end, start);
+    let raw_delta = heavy_vsub(end, start);
+    let delta_len =
+        (raw_delta[0] * raw_delta[0] + raw_delta[1] * raw_delta[1] + raw_delta[2] * raw_delta[2])
+            .sqrt();
+    let delta = if delta_len == 0.0 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [
+            raw_delta[0] / delta_len,
+            raw_delta[1] / delta_len,
+            raw_delta[2] / delta_len,
+        ]
+    };
     let side = [-delta[1] * 16.0, -delta[1] * 16.0, 0.0];
     let mut hit: Vec<Option<u64>> = Vec::new();
     let count = (damage * 4.0).round() as usize;

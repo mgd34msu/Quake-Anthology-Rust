@@ -738,8 +738,13 @@ pub fn register_foundation_callbacks(game: &mut Q1EntityServices) -> Result<(), 
             actor.damageable = false;
             actor.activator = attacker;
         }
-        game.schedule(token, 0.3, "barrel_explode");
-        Ok(())
+        if game.edition_rerelease {
+            game.schedule(token, 0.3, "barrel_explode");
+            Ok(())
+        } else {
+            let explode = game.named.action_handler("barrel_explode")?;
+            explode(game, token)
+        }
     }));
     game.named.register("barrel_die", handler)?;
     let mut handler = Q1CallbackHandlers::none();
@@ -990,18 +995,26 @@ fn spawn_light(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
 
 fn spawn_barrel(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
     let explobox2 = game.classname(token) == "misc_explobox2";
+    let rerelease = game.edition_rerelease;
     if let Some(actor) = game.entity_mut(token) {
         actor.model = if explobox2 {
             "maps/b_exbox2.bsp".to_string()
         } else {
             "maps/b_explob.bsp".to_string()
         };
-        actor.solid = "bbox".to_string();
-        actor.movement = "none".to_string();
+        if rerelease {
+            actor.solid = "bsp".to_string();
+            actor.movement = "push".to_string();
+        } else {
+            actor.solid = "bbox".to_string();
+            actor.movement = "none".to_string();
+        }
+        actor.max_health = 20.0;
         actor.damageable = true;
         actor.aimed_damage = true;
         actor.die = Some("barrel_die".to_string());
     }
+    game.set_health(token, 20.0);
     game.set_bounds(
         token,
         [0.0, 0.0, 0.0],

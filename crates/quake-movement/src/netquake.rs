@@ -624,11 +624,11 @@ impl<'a> NetQuakeStep<'a> {
         }
         if self.state.water_level == 2 {
             let axes = quake_core::math::angle_vectors(self.state.angles);
-            let forward = Vec3 {
+            let forward = quake_core::math::normalize3_or_zero(Vec3 {
                 x: axes.forward.x,
                 y: axes.forward.y,
                 z: 0.0,
-            };
+            });
             let start = add3(
                 self.state.origin,
                 Vec3 {

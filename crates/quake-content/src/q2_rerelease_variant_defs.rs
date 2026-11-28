@@ -27,7 +27,7 @@ use crate::q2_base_monster_defs::{
     BOSS2_BOUNDS_MAX, BOSS2_BOUNDS_MIN, CHICK_BOUNDS_MAX, CHICK_BOUNDS_MIN, FLOAT_BOUNDS_MIN,
     HOVER_BOUNDS_MAX, HOVER_BOUNDS_MIN, HUMANOID_MAX, HUMANOID_MIN, JORG_BOUNDS_MAX,
     JORG_BOUNDS_MIN, MAKRON_BOUNDS_MAX, MAKRON_BOUNDS_MIN, MEDIC_BOUNDS_MAX, MEDIC_BOUNDS_MIN,
-    MUTANT_BOUNDS_MAX, MUTANT_BOUNDS_MIN, PARASITE_BOUNDS_MAX, PARASITE_BOUNDS_MIN,
+    PARASITE_BOUNDS_MAX, PARASITE_BOUNDS_MIN,
 };
 use crate::q2_foundation::Q2MonsterDefinition as FoundationDef;
 use crate::q2_monster_director::{
@@ -1056,6 +1056,10 @@ pub fn medic_commander_definition() -> Q2RereleaseVariantDefinition {
     def
 }
 
+/// Rerelease mutant bounds (`rerelease/m_mutant.cpp`: `{-18, -18, -24}..{18, 18, 30}`).
+pub const MUTANT_RR_BOUNDS_MIN: [f64; 3] = [-18.0, -18.0, -24.0];
+pub const MUTANT_RR_BOUNDS_MAX: [f64; 3] = [18.0, 18.0, 30.0];
+
 pub fn mutant_definition() -> Q2RereleaseVariantDefinition {
     Q2RereleaseVariantDefinition {
         classname: "monster_mutant",
@@ -1064,8 +1068,8 @@ pub fn mutant_definition() -> Q2RereleaseVariantDefinition {
         health: 300.0,
         gib_health: -120.0,
         mass: 300.0,
-        bounds_min: MUTANT_BOUNDS_MIN,
-        bounds_max: MUTANT_BOUNDS_MAX,
+        bounds_min: MUTANT_RR_BOUNDS_MIN,
+        bounds_max: MUTANT_RR_BOUNDS_MAX,
         scale: 1.0,
         locomotion: None,
         initial_move: "mutant_move_stand",

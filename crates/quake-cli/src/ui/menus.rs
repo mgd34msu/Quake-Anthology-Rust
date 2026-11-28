@@ -138,6 +138,7 @@ pub enum MenuEffect {
     QuitApp,
     LaunchGame {
         product: String,
+        weapons_product: Option<String>,
         map_product: Option<String>,
         enemy_product: Option<String>,
         monster_overrides: HashMap<String, String>,
@@ -148,6 +149,8 @@ pub enum MenuEffect {
         mode: String,
         rules: String,
         skill: i32,
+        grapple: bool,
+        seats: usize,
         title: String,
         hosting_kind: String, // "offline" | "native-server" | "unified-server"
         hosting_port: i64,
@@ -1620,6 +1623,14 @@ impl AnthologyMenus {
     // -------------------------------------------------------------------------
 
     fn native_campaigns(&self) -> Vec<&NativePreset> {
+        let has_both_editions = self
+            .presets
+            .iter()
+            .any(|p| p.family == self.native_family && p.edition == "classic")
+            && self
+                .presets
+                .iter()
+                .any(|p| p.family == self.native_family && p.edition == "rerelease");
         let mut order: Vec<String> = Vec::new();
         let mut by_label: HashMap<String, Vec<&NativePreset>> = HashMap::new();
         for p in &self.presets {
@@ -1635,12 +1646,51 @@ impl AnthologyMenus {
             .into_iter()
             .filter_map(|lbl| {
                 let list = by_label.get(&lbl)?;
-                list.iter()
-                    .find(|p| p.edition == self.native_edition)
-                    .or_else(|| list.first())
-                    .copied()
+                if has_both_editions && self.native_family != GameFamily::Q3 {
+                    list.iter()
+                        .find(|p| p.edition == self.native_edition)
+                        .copied()
+                } else {
+                    list.iter()
+                        .find(|p| p.edition == self.native_edition)
+                        .or_else(|| list.first())
+                        .copied()
+                }
             })
             .collect()
+    }
+
+    /// Resolve `"native"` / `"map"` enemy product for Custom Game: when `map_product` shares
+    /// the same family as `self.custom.product`, prefer the installed edition matching
+    /// `self.custom.product` (unless the campaign only exists in Rerelease).
+    fn resolve_native_enemy_product(&self, map_prod: &str) -> String {
+        let Some(base_p) = self.find_product(&self.custom.product) else {
+            return map_prod.to_string();
+        };
+        let Some(map_p) = self.find_product(map_prod) else {
+            return map_prod.to_string();
+        };
+        if base_p.family == map_p.family
+            && base_p.family != GameFamily::Q3
+            && base_p.edition != map_p.edition
+            && (base_p.edition == "classic" || base_p.edition == "rerelease")
+        {
+            let target_seg = format!("-{}-", base_p.edition);
+            let candidate = if map_prod.contains("-classic-") {
+                map_prod.replacen("-classic-", &target_seg, 1)
+            } else if map_prod.contains("-rerelease-") {
+                map_prod.replacen("-rerelease-", &target_seg, 1)
+            } else {
+                String::new()
+            };
+            if !candidate.is_empty()
+                && !(base_p.edition == "classic" && is_rerelease_exclusive_campaign(&candidate))
+                && self.find_product(&candidate).is_some_and(|c| c.installed)
+            {
+                return candidate;
+            }
+        }
+        map_prod.to_string()
     }
 
     fn custom_rows(&self) -> Vec<SelectionRow> {
@@ -6156,14 +6206,13 @@ impl AnthologyMenus {
                     self.custom.weapons.clone()
                 };
                 let enemy_prod = match self.custom.enemies.as_str() {
-                    "native" | "map" => Some(self.custom.map_product.clone()),
-                    "custom" => Some(
-                        if self.monster_source == "native" || self.monster_source == "map" {
-                            self.custom.map_product.clone()
-                        } else {
-                            self.monster_source.clone()
-                        },
-                    ),
+                    "native" => Some(self.resolve_native_enemy_product(&self.custom.map_product)),
+                    "map" => Some(self.custom.map_product.clone()),
+                    "custom" => Some(match self.monster_source.as_str() {
+                        "native" => self.resolve_native_enemy_product(&self.custom.map_product),
+                        "map" => self.custom.map_product.clone(),
+                        other => other.to_string(),
+                    }),
                     other => Some(other.to_string()),
                 };
                 // Exact TS `StartupSelectionModel.options`: PvP rules imply deathmatch.
@@ -6171,8 +6220,11 @@ impl AnthologyMenus {
                     "ctf" | "lmctf" | "tag" | "deathball" => "deathmatch".to_string(),
                     _ => self.custom.mode.clone(),
                 };
+                let grapple = self.custom.grapple != "disabled" && self.custom.grapple != "off";
+                let seats = self.custom.seats.parse::<usize>().unwrap_or(1).clamp(1, 4);
                 out.push(MenuEffect::LaunchGame {
-                    product: weapon_prod,
+                    product: self.custom.product.clone(),
+                    weapons_product: Some(weapon_prod),
                     map_product: Some(self.custom.map_product.clone()),
                     enemy_product: enemy_prod,
                     monster_overrides: self.monster_overrides.clone(),
@@ -6183,6 +6235,8 @@ impl AnthologyMenus {
                     mode: eff_mode,
                     rules: self.custom.rules.clone(),
                     skill,
+                    grapple,
+                    seats,
                     title,
                     hosting_kind: self.host_kind.clone(),
                     hosting_port: port,
@@ -6196,8 +6250,20 @@ impl AnthologyMenus {
                     .and_then(|pid| self.presets.iter().find(|p| p.id == pid))
                     .cloned()
                 {
+                    let launch_product = if is_rerelease_exclusive_campaign(&preset.product_id)
+                        && preset.product_id.contains("-classic-")
+                    {
+                        let rr = preset.product_id.replacen("-classic-", "-rerelease-", 1);
+                        if self.find_product(&rr).is_some_and(|p| p.installed) {
+                            rr
+                        } else {
+                            preset.product_id.clone()
+                        }
+                    } else {
+                        preset.product_id.clone()
+                    };
                     let map = self.native_arena.clone().unwrap_or_else(|| {
-                        let prod = self.find_product(&preset.product_id);
+                        let prod = self.find_product(&launch_product);
                         let mode_map = prod.and_then(|p| match preset.rules.as_str() {
                             "horde" => p
                                 .maps
@@ -6239,10 +6305,12 @@ impl AnthologyMenus {
                     } else {
                         "singleplayer"
                     };
+                    let grapple = matches!(preset.rules.as_str(), "ctf" | "lmctf");
                     out.push(MenuEffect::LaunchGame {
-                        product: preset.product_id.clone(),
-                        map_product: Some(preset.product_id.clone()),
-                        enemy_product: Some(preset.product_id),
+                        product: launch_product.clone(),
+                        weapons_product: None,
+                        map_product: Some(launch_product.clone()),
+                        enemy_product: Some(launch_product),
                         monster_overrides: HashMap::new(),
                         character_product: None,
                         character_model: None,
@@ -6251,6 +6319,8 @@ impl AnthologyMenus {
                         mode: mode.into(),
                         rules: preset.rules,
                         skill,
+                        grapple,
+                        seats: 1,
                         title: preset.label,
                         hosting_kind: "offline".into(),
                         hosting_port: 26000,
@@ -6622,14 +6692,13 @@ impl AnthologyMenus {
                     self.custom.weapons.clone()
                 };
                 let enemy_prod = match self.custom.enemies.as_str() {
-                    "native" | "map" => Some(self.custom.map_product.clone()),
-                    "custom" => Some(
-                        if self.monster_source == "native" || self.monster_source == "map" {
-                            self.custom.map_product.clone()
-                        } else {
-                            self.monster_source.clone()
-                        },
-                    ),
+                    "native" => Some(self.resolve_native_enemy_product(&self.custom.map_product)),
+                    "map" => Some(self.custom.map_product.clone()),
+                    "custom" => Some(match self.monster_source.as_str() {
+                        "native" => self.resolve_native_enemy_product(&self.custom.map_product),
+                        "map" => self.custom.map_product.clone(),
+                        other => other.to_string(),
+                    }),
                     other => Some(other.to_string()),
                 };
                 let char_prod = if self.custom.character == "native" {
@@ -6655,8 +6724,11 @@ impl AnthologyMenus {
                 } else {
                     self.custom.mode.clone()
                 };
+                let grapple = self.custom.grapple != "disabled" && self.custom.grapple != "off";
+                let seats = self.custom.seats.parse::<usize>().unwrap_or(1).clamp(1, 4);
                 out.push(MenuEffect::LaunchGame {
-                    product: weapons_prod,
+                    product: self.custom.product.clone(),
+                    weapons_product: Some(weapons_prod),
                     map_product: Some(self.custom.map_product.clone()),
                     enemy_product: enemy_prod,
                     monster_overrides: self.monster_overrides.clone(),
@@ -6667,6 +6739,8 @@ impl AnthologyMenus {
                     mode: launch_mode,
                     rules: self.custom.rules.clone(),
                     skill: self.custom.skill.parse().unwrap_or(1),
+                    grapple,
+                    seats,
                     title,
                     hosting_kind: "unified-server".into(),
                     hosting_port: port,
@@ -7211,12 +7285,16 @@ impl AnthologyMenus {
                     self.settings.bloom = true;
                     self.settings.smooth_anim = true;
                     self.settings.dynamic_shadows = true;
+                    self.settings.q1_enhanced_models = true;
+                    self.settings.q2_md5_use = true;
                 } else {
                     self.settings.anisotropy = 1.0;
                     self.settings.msaa = false;
                     self.settings.bloom = false;
                     self.settings.smooth_anim = false;
                     self.settings.dynamic_shadows = false;
+                    self.settings.q1_enhanced_models = false;
+                    self.settings.q2_md5_use = false;
                 }
                 out.push(MenuEffect::ApplyPlayerSettings);
             }
@@ -7320,6 +7398,7 @@ impl AnthologyMenus {
             if let Some(p) = self.find_product(item_id).cloned() {
                 out.push(MenuEffect::LaunchGame {
                     product: p.id.clone(),
+                    weapons_product: None,
                     map_product: Some(p.id.clone()),
                     enemy_product: Some(p.id),
                     monster_overrides: HashMap::new(),
@@ -7330,6 +7409,8 @@ impl AnthologyMenus {
                     mode: "singleplayer".into(),
                     rules: "standard".into(),
                     skill: 1,
+                    grapple: false,
+                    seats: 1,
                     title: p.title,
                     hosting_kind: "offline".into(),
                     hosting_port: 26000,
@@ -8543,9 +8624,22 @@ fn difficulties_for_product(product: &str) -> Vec<(&'static str, &'static str)> 
     }
 }
 
+fn is_rerelease_exclusive_campaign(product_id: &str) -> bool {
+    let lower = product_id.to_ascii_lowercase();
+    lower.ends_with("-dopa")
+        || lower.ends_with("-mg1")
+        || lower.ends_with("-mg3")
+        || lower.ends_with("-quake64")
+        || lower.ends_with("-mg2")
+        || lower.ends_with("-n64")
+}
+
 fn build_native_presets(products: &[CatalogProductInfo]) -> Vec<NativePreset> {
     // Exact TS `StartupSelectionModel.presets()` (`startup-selection.ts:560-602`):
     // official classic/rerelease campaigns (excluding CTF/LMCTF) plus mode presets.
+    // Rerelease-exclusive campaigns (`dopa`, `mg1`, `mg3`, `quake64`, `mg2`, `n64`) only
+    // shipped in Nightdive's Rereleases, so skip synthetic `"classic"` duplicates and
+    // assign them to `"rerelease"`.
     let mut campaigns = Vec::new();
     for p in products {
         if !p.installed
@@ -8555,13 +8649,28 @@ fn build_native_presets(products: &[CatalogProductInfo]) -> Vec<NativePreset> {
         {
             continue;
         }
+        let mut effective_id = p.id.clone();
+        let mut effective_edition = p.edition.clone();
+        if p.edition == "classic" && is_rerelease_exclusive_campaign(&p.id) {
+            let rr_id = p.id.replacen("-classic-", "-rerelease-", 1);
+            if products
+                .iter()
+                .any(|cand| cand.id == rr_id && cand.installed)
+            {
+                continue;
+            }
+            effective_edition = "rerelease".to_string();
+            if products.iter().any(|cand| cand.id == rr_id) {
+                effective_id = rr_id;
+            }
+        }
         let def_skill = if p.family == GameFamily::Q3 { "2" } else { "1" };
         campaigns.push(NativePreset {
-            id: p.id.clone(),
-            product_id: p.id.clone(),
+            id: effective_id.clone(),
+            product_id: effective_id,
             label: p.title.clone(),
             family: p.family,
-            edition: p.edition.clone(),
+            edition: effective_edition,
             rules: "standard".into(),
             default_skill: def_skill.into(),
             unavailable: None,
@@ -8924,6 +9033,7 @@ mod tests {
         match out.first() {
             Some(MenuEffect::LaunchGame {
                 product,
+                weapons_product,
                 map_product,
                 enemy_product,
                 character_product,
@@ -8933,6 +9043,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(product, "q2-classic-baseq2");
+                assert_eq!(weapons_product.as_deref(), Some("q2-classic-baseq2"));
                 assert_eq!(map_product.as_deref(), Some("q1-classic-id1"));
                 assert_eq!(enemy_product.as_deref(), Some("q2-classic-baseq2"));
                 assert_eq!(character_product.as_deref(), Some("q3-baseq3"));
@@ -8941,6 +9052,97 @@ mod tests {
                 assert_eq!(mode, "singleplayer");
             }
             other => panic!("expected LaunchGame effect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rerelease_exclusive_campaigns_filter_to_rerelease_tab_and_custom_game_preserves_product() {
+        let mut prods = test_products();
+        prods.push(CatalogProductInfo {
+            id: "q1-classic-mg1".into(),
+            title: "Dimension of the Machine".into(),
+            family: GameFamily::Q1,
+            edition: "classic".into(),
+            installed: true,
+            default_map: "maps/mg1.bsp".into(),
+            maps: vec!["maps/mg1.bsp".into()],
+            map_labels: HashMap::new(),
+            models: vec!["player".into()],
+            skins_by_model: HashMap::new(),
+        });
+        prods.push(CatalogProductInfo {
+            id: "q1-rerelease-mg1".into(),
+            title: "Dimension of the Machine".into(),
+            family: GameFamily::Q1,
+            edition: "rerelease".into(),
+            installed: true,
+            default_map: "maps/mg1.bsp".into(),
+            maps: vec!["maps/mg1.bsp".into()],
+            map_labels: HashMap::new(),
+            models: vec!["player".into()],
+            skins_by_model: HashMap::new(),
+        });
+        prods.push(CatalogProductInfo {
+            id: "q2-rerelease-baseq2".into(),
+            title: "Quake II".into(),
+            family: GameFamily::Q2,
+            edition: "rerelease".into(),
+            installed: true,
+            default_map: "maps/base1.bsp".into(),
+            maps: vec!["maps/base1.bsp".into()],
+            map_labels: HashMap::new(),
+            models: vec!["male".into()],
+            skins_by_model: HashMap::new(),
+        });
+
+        let mut menus = AnthologyMenus::new(prods, AllSettings::default(), "q2-rerelease-baseq2");
+        let ctx = test_ctx(false);
+        menus.native_family = GameFamily::Q1;
+        menus.native_edition = "classic".into();
+        let classic_ids: Vec<&str> = menus
+            .native_campaigns()
+            .into_iter()
+            .map(|p| p.product_id.as_str())
+            .collect();
+        assert!(!classic_ids.contains(&"q1-classic-mg1"));
+        assert!(!classic_ids.contains(&"q1-rerelease-mg1"));
+
+        menus.native_edition = "rerelease".into();
+        let rr_ids: Vec<&str> = menus
+            .native_campaigns()
+            .into_iter()
+            .map(|p| p.product_id.as_str())
+            .collect();
+        assert!(rr_ids.contains(&"q1-rerelease-mg1"));
+
+        // Custom Game keeps `product == self.custom.product` while passing `weapons_product` separately
+        // and matching `enemy_product` edition when `enemies == "native"`!
+        menus.open_for_capture("session", None, &ctx);
+        menus.apply_custom_choice("mapProduct", "q2-classic-baseq2");
+        menus.apply_custom_choice("weapons", "q1-classic-id1");
+        menus.apply_custom_choice("enemies", "native");
+        menus.apply_custom_choice("grapple", "enabled");
+        menus.apply_custom_choice("seats", "2");
+        let mut out = Vec::new();
+        menus.handle_button(MENU_SESSION, "ui:startup:play", &ctx, &mut out);
+        match out.first() {
+            Some(MenuEffect::LaunchGame {
+                product,
+                weapons_product,
+                map_product,
+                enemy_product,
+                grapple,
+                seats,
+                ..
+            }) => {
+                assert_eq!(product, "q2-rerelease-baseq2");
+                assert_eq!(weapons_product.as_deref(), Some("q1-classic-id1"));
+                assert_eq!(map_product.as_deref(), Some("q2-classic-baseq2"));
+                assert_eq!(enemy_product.as_deref(), Some("q2-rerelease-baseq2"));
+                assert!(*grapple);
+                assert_eq!(*seats, 2);
+            }
+            other => panic!("expected LaunchGame, got {other:?}"),
         }
     }
 

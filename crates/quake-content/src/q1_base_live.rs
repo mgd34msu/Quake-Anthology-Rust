@@ -150,8 +150,17 @@ pub fn launch_spike(
     velocity: [f64; 3],
     kind: &str,
 ) -> u64 {
+    let rerelease = game.edition_rerelease;
     let (classname, model, projectile) = match kind {
-        "superspike" => ("superspike", "spike", "superspike"),
+        "superspike" => (
+            if rerelease {
+                "super_spike"
+            } else {
+                "superspike"
+            },
+            "spike",
+            "superspike",
+        ),
         "wizard" => ("wizard_spike", "w_spike", "spike"),
         "wizard2" => ("wizard_spike", "w_spike2", "spike"),
         "knight" => ("knight_spike", "k_spike", "spike"),
@@ -161,6 +170,9 @@ pub fn launch_spike(
     if let Some(actor) = game.entity_mut(token) {
         actor.projectile = Some(projectile.to_string());
         actor.touch = Some("projectile_touch".to_string());
+        if kind == "knight" && rerelease {
+            actor.effects |= 64;
+        }
     }
     token
 }
@@ -223,10 +235,15 @@ pub fn throw_head(
     let ry = game.host.random();
     let rz = game.host.random();
     let spin = crate::q1_projectiles::head_angular_y(game.host.random());
+    let rerelease = game.edition_rerelease;
     if let Some(actor) = game.entity_mut(token) {
         actor.model = format!("progs/{model}.mdl");
         actor.frame = 0;
-        actor.movement = "bounce".to_string();
+        actor.movement = if rerelease {
+            "gib".to_string()
+        } else {
+            "bounce".to_string()
+        };
         actor.damageable = false;
         actor.solid = "none".to_string();
         actor.origin = [
@@ -334,10 +351,15 @@ pub fn throw_gib(game: &mut Q1EntityServices, origin: [f64; 3], model: &str, dam
     let ry = game.host.random();
     let rz = game.host.random();
     let scale = crate::q1_projectiles::gib_scale(damage);
+    let rerelease = game.edition_rerelease;
     if let Some(actor) = game.entity_mut(token) {
         actor.model = format!("progs/{model}.mdl");
         actor.solid = "bbox".to_string();
-        actor.movement = "bounce".to_string();
+        actor.movement = if rerelease {
+            "gib".to_string()
+        } else {
+            "bounce".to_string()
+        };
         actor.origin = origin;
         actor.velocity = crate::q1_projectiles::damage_velocity(rx, ry, rz, damage);
         actor.angular_velocity = [
@@ -1500,6 +1522,11 @@ impl BaseMonsters {
         mut driver: MonsterDriver,
     ) -> Result<(), String> {
         driver.skill = game.skill;
+        driver.edition_rerelease = game.edition_rerelease;
+        let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
+        if driver.species == "zombie" && (spawnflags & 1) != 0 {
+            driver.movement_flags |= 1;
+        }
         let mut host = LiveMonsterHost {
             game: &mut *game,
             monsters: &mut *self,
@@ -1670,10 +1697,15 @@ impl LiveMonsterHost<'_> {
             }
         }
         self.game.schedule(token, spawn.lifetime, "SUB_Remove");
+        let rerelease = self.game.edition_rerelease;
         match spawn.classname.as_str() {
-            "spike" | "superspike" | "wizard_spike" | "knight_spike" | "chthon_lavaball" => {
+            "spike" | "superspike" | "super_spike" | "wizard_spike" | "knight_spike"
+            | "chthon_lavaball" => {
                 if let Some(actor) = self.game.entity_mut(token) {
                     actor.touch = Some("projectile_touch".to_string());
+                    if spawn.classname == "knight_spike" && rerelease {
+                        actor.effects |= 64;
+                    }
                 }
             }
             "enforcer_laser" => {
@@ -1686,6 +1718,9 @@ impl LiveMonsterHost<'_> {
                 if let Some(actor) = self.game.entity_mut(token) {
                     actor.movement = "bounce".to_string();
                     actor.touch = Some("base:ogre_grenade_touch".to_string());
+                    if rerelease {
+                        actor.effects |= 64;
+                    }
                 }
                 self.game
                     .schedule(token, spawn.lifetime, "base:ogre_grenade_explode");
@@ -1992,6 +2027,57 @@ impl MonsterHost for LiveMonsterHost<'_> {
             self.game.set_origin(token, origin);
         }
     }
+    fn add_total_monsters(&mut self, count: i32) {
+        self.game.total_monsters += count;
+    }
+    fn trace_lightning_lane(
+        &mut self,
+        owner: u32,
+        start: [f64; 3],
+        end: [f64; 3],
+        _enemy_hint: Option<u32>,
+    ) -> Option<u32> {
+        let owner_token = self.token(owner);
+        let trace = self.game.trace(start, end, owner_token, true);
+        let victim_token = trace.actor?;
+        if self.game.can_take_damage(victim_token) {
+            emit(
+                self.game,
+                "particles",
+                &format!(
+                    "{}",
+                    crate::q1_weapons2::lightning_color(self.game.is_mg3())
+                ),
+                Some(victim_token),
+                trace.end,
+            );
+        }
+        slot_for_token(self.game, victim_token)
+    }
+    fn fire_bullets(
+        &mut self,
+        shooter: u32,
+        _origin: [f64; 3],
+        yaw: f64,
+        direction: [f64; 3],
+        count: i32,
+        spread: [f64; 3],
+        _damage_per_pellet: f64,
+        _enemy_hint: Option<u32>,
+    ) {
+        if let Some(shooter_token) = self.token(shooter) {
+            let _ = crate::q1_weapons::fire_bullets(
+                self.game,
+                shooter_token,
+                direction,
+                [0.0, yaw, 0.0],
+                count,
+                spread[0],
+                spread[1],
+                "shotgun",
+            );
+        }
+    }
 }
 
 /// `registerMonsterCallbacks` (`monsters.ts` + `creatures.ts` legacy +
@@ -2233,11 +2319,30 @@ pub fn register_base_monster_callbacks(
                 ));
             };
             let attacker_slot = attacker.and_then(|a| slot_for_token(game, a));
-            let mut host = LiveMonsterHost {
-                game: &mut *game,
-                monsters: &mut guard,
-            };
-            let _ = driver.die(&mut host, attacker_slot, &mut |_| {});
+            let was_counted = driver.counted_death;
+            let mut gibs = Vec::new();
+            {
+                let mut host = LiveMonsterHost {
+                    game: &mut *game,
+                    monsters: &mut guard,
+                };
+                let _ = driver.die(&mut host, attacker_slot, &mut |model| {
+                    gibs.push(model.to_string());
+                });
+            }
+            if !was_counted && driver.counted_death {
+                game.record_monster_kill(token, attacker);
+            }
+            if !gibs.is_empty() {
+                let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
+                let damage = game.health(token);
+                if let Some(head) = driver.spec().head {
+                    let _ = throw_head(game, token, head, damage);
+                }
+                for model in &gibs {
+                    let _ = throw_gib(game, origin, model, damage);
+                }
+            }
             guard.drivers.insert(token, driver);
             Ok(())
         }));

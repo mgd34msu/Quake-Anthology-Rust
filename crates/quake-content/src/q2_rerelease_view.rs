@@ -93,9 +93,14 @@ pub fn bob_sign(time: f64) -> f64 {
     }
 }
 
-/// Kick component gains: pitch/roll caps 1.2 with duck multiplier 6.
-pub fn kick_pitch(bob: f64, speed: f64, run_pitch: f64, duck: bool) -> f64 {
-    (bob * run_pitch * speed * if duck { 6.0 } else { 1.0 }).min(1.2)
+/// Kick component gains: pitch/roll caps 1.2 with duck multiplier 6 only when grounded.
+pub fn kick_pitch(bob: f64, speed: f64, bob_pitch: f64, duck: bool, grounded: bool) -> f64 {
+    (bob * bob_pitch * speed * if duck && grounded { 6.0 } else { 1.0 }).min(1.2)
+}
+
+/// Roll bob gain (`rerelease/p_view.cpp:388`: `bob_roll`, duck multiplier 6 only when grounded).
+pub fn kick_roll(bob: f64, speed: f64, bob_roll: f64, duck: bool, grounded: bool) -> f64 {
+    kick_pitch(bob, speed, bob_roll, duck, grounded)
 }
 
 /// Recoil offset clamps.
@@ -354,6 +359,7 @@ pub struct RereleaseBuildInputs {
     pub velocity: [f64; 3],
     pub view_angles: [f64; 3],
     pub ducked: bool,
+    pub grounded: bool,
     pub dead: bool,
     pub recoil_angles: [f64; 3],
     pub recoil_origin: [f64; 3],
@@ -413,8 +419,8 @@ pub fn q2_rerelease_build_view(
     let (forward, right) = native_vectors(inputs.view_angles);
     let mut kick = [0.0, 0.0, 0.0];
     if !inputs.dead && !extra.bob_skip {
-        let pitch_term = kick_pitch(bob, speed, rules.run_pitch, duck);
-        let roll_term = kick_pitch(bob, speed, rules.run_roll, duck);
+        let pitch_term = kick_pitch(bob, speed, rules.bob_pitch, duck, inputs.grounded);
+        let roll_term = kick_roll(bob, speed, rules.bob_roll, duck, inputs.grounded);
         kick = [
             inputs.recoil_angles[0]
                 + damage_ratio * inputs.damage_pitch
@@ -504,6 +510,7 @@ pub fn q2_rerelease_build_view_full(
             velocity: inputs.velocity,
             view_angles: inputs.view_angles,
             ducked: inputs.ducked,
+            grounded: inputs.grounded,
             dead: state.dead,
             recoil_angles,
             recoil_origin,

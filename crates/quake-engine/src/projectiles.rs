@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use quake_core::math::{add3, angle_vectors, length3, normalize3_or_zero, scale3, sub3};
+use quake_core::math::{add3, angle_vectors, dot3, length3, normalize3_or_zero, scale3, sub3};
 
 use crate::combat::{
     can_damage, evaluate_damage, evaluate_splash, CombatActor, DamageContext, DamageOutcome,
@@ -102,6 +102,8 @@ pub enum ProjectileBehavior {
         explode_delay_secs: f32,
         explode_damage: f32,
         explode_radius: f32,
+        /// When `true` (Q2 Rerelease), slides along world wall normals instead of detonating on wall touch.
+        slide_along_walls: bool,
     },
     /// Xatrix `weapon_trap`: floor-settling vortex suction -> kills targets with `mass < mass_limit`,
     /// chews for `chew_duration_secs`, and spawns a `foodcube` health pickup.
@@ -921,8 +923,22 @@ impl ProjectileWorld {
                     core_splash_damage,
                     core_splash_radius,
                     explode_delay_secs,
+                    slide_along_walls,
                     ..
                 } => {
+                    if slide_along_walls && hit_actor_id.is_none() {
+                        let into = dot3(prev_velocity, step_res.hit_normal);
+                        let slid = if into < 0.0 {
+                            sub3(prev_velocity, scale3(step_res.hit_normal, into))
+                        } else {
+                            prev_velocity
+                        };
+                        proj.state.velocity = slid;
+                        proj.state.origin =
+                            add3(proj.state.origin, scale3(step_res.hit_normal, 0.5));
+                        proj.state.at_rest = false;
+                        return;
+                    }
                     // Fixed 200 direct hit (NOT Quad-multiplied) + 100u core splash (`g_weapon.c:780-782`).
                     if let Some(tid) = hit_actor_id {
                         let saved_mult = proj.attacker_damage_mult;
@@ -1398,6 +1414,9 @@ impl ProjectileWorld {
             is_lava_or_slime: false,
             is_prox_mine: false,
             is_juiced: false,
+            same_tick_surprise_bonus: false,
+            teamplay1_blocks_self_damage: false,
+            power_armor_min_cell_floor: false,
         };
         let out = evaluate_damage(target, &mut dctx);
         summary.direct_hits.push((proj.id, target_id, out));
@@ -1453,6 +1472,9 @@ impl ProjectileWorld {
             is_lava_or_slime: false,
             is_prox_mine: false,
             is_juiced: false,
+            same_tick_surprise_bonus: false,
+            teamplay1_blocks_self_damage: false,
+            power_armor_min_cell_floor: false,
         };
         let out = evaluate_damage(target, &mut dctx);
         summary.direct_hits.push((proj.id, target_id, out));
@@ -1495,6 +1517,8 @@ impl ProjectileWorld {
             attacker_has_vampire: false,
             is_lightning_discharge: false,
             is_prox_mine: is_q3_prox,
+            teamplay1_blocks_self_damage: false,
+            power_armor_min_cell_floor: false,
         };
         let hits = evaluate_splash(
             world,

@@ -2194,3 +2194,551 @@ fn func_door_fires_target_immediately_and_start_open_inverts_area_portal() {
     let _ = movers.step(&mut world, &mut riders, 1.5);
     assert!(world.areas_connected(1, 2));
 }
+
+// ===========================================================================
+// 9. CLASSIC VS RERELEASE PARITY: Q1/Q2 SHAMBLER ERA LOOKUP, NIGHTMARE RULES,
+//    PERCEPTION & RANGE CHANCE TABLES, POWER ARMOR ENERGY/CELL FLOOR,
+//    Q2 NIGHTMARE CHAINFIST PAIN, FULL Q2 RERELEASE MONSTER DIFFS,
+//    EXPLOBOX DELAYS & CLASSIC `killtarget_skips_target`
+// ===========================================================================
+
+#[test]
+fn q1_vs_rerelease_actors_and_q2_shambler_era_lookup_parity() {
+    use quake_engine::actors::{AttackCheckMode, EntityEra, MOD_TESLA};
+
+    // 1. Q1 Classic vs Rerelease `q1_nightmare`, `monster_shambler`, `monster_shalrath`, `monster_fish`
+    let army_cl = MonsterSpeciesSpec::lookup("monster_army", false, false, 0).unwrap();
+    let army_rr = MonsterSpeciesSpec::lookup("monster_army", true, false, 0).unwrap();
+    assert!(army_cl.nightmare.skip_attack_finished);
+    assert!(!army_rr.nightmare.skip_attack_finished);
+
+    let sham_cl =
+        MonsterSpeciesSpec::lookup_with_era("monster_shambler", EntityEra::Q1, false, false, 0)
+            .unwrap();
+    let sham_q1_rr =
+        MonsterSpeciesSpec::lookup_with_era("monster_shambler", EntityEra::Q1, true, false, 0)
+            .unwrap();
+    assert_eq!(sham_cl.model, "progs/shambler.mdl");
+    assert!(sham_cl.half_explosion_damage);
+    assert_eq!(sham_cl.volley.unwrap().nightmare_extra_shots, 1);
+    assert_eq!(sham_q1_rr.volley.unwrap().nightmare_extra_shots, 0);
+
+    // 2. Q2 Rerelease / MG2 `monster_shambler` (`EntityEra::Q2`)
+    let sham_q2 =
+        MonsterSpeciesSpec::lookup_with_era("monster_shambler", EntityEra::Q2, true, true, 0)
+            .unwrap();
+    assert_eq!(sham_q2, MonsterSpeciesSpec::q2_shambler(0));
+    assert_eq!(sham_q2.model, "models/monsters/shambler/tris.md2");
+    assert_eq!(sham_q2.max_health, 600);
+    assert_eq!(sham_q2.mass, 500.0);
+    assert!(!sham_q2.half_explosion_damage);
+    let q2_v = sham_q2.volley.unwrap();
+    assert_eq!(q2_v.shot_count, 3);
+    assert_eq!(q2_v.nightmare_extra_shots, 0);
+    assert_eq!(q2_v.projectile_speed, 0.0); // Hitscan!
+    assert!(matches!(
+        sham_q2.attack_check,
+        AttackCheckMode::UnconditionalInRange { max_range, .. } if max_range >= 8192.0
+    ));
+    assert_eq!(
+        sham_q2.special,
+        BossSpecialSpec::Q2Shambler {
+            lightning_damage_min: 8,
+            lightning_damage_max: 11,
+            lightning_mod: MOD_TESLA,
+            smash_damage: 115.0,
+            claw_damage: 75.0,
+        }
+    );
+
+    // 3. Q1 `monster_shalrath`: `250.0` pod homing speed in Rerelease vs `350.0` on Classic Nightmare
+    let shal_cl = MonsterSpeciesSpec::lookup("monster_shalrath", false, false, 0).unwrap();
+    let shal_rr = MonsterSpeciesSpec::lookup("monster_shalrath", true, false, 0).unwrap();
+    assert_eq!(shal_cl.pod_homing_speed(1), Some(250.0));
+    assert_eq!(shal_cl.pod_homing_speed(3), Some(350.0));
+    assert_eq!(shal_rr.pod_homing_speed(1), Some(250.0));
+    assert_eq!(shal_rr.pod_homing_speed(3), Some(250.0));
+
+    // 4. Q1 `monster_fish`: ONLY Hipnotic (`xatrix_or_rogue == true`) gibs at `-20`!
+    let fish_id1 = MonsterSpeciesSpec::lookup("monster_fish", false, false, 0).unwrap();
+    let fish_q1_rr = MonsterSpeciesSpec::lookup("monster_fish", true, false, 0).unwrap();
+    let fish_hip = MonsterSpeciesSpec::lookup("monster_fish", false, true, 0).unwrap();
+    assert!(fish_id1.gib.never_meat_gib);
+    assert_eq!(fish_id1.gib.gib_health, i32::MIN);
+    assert!(!fish_id1.gib.should_gib(-500));
+    assert!(fish_q1_rr.gib.never_meat_gib);
+    assert_eq!(fish_q1_rr.gib.gib_health, i32::MIN);
+    assert!(!fish_hip.gib.never_meat_gib);
+    assert_eq!(fish_hip.gib.gib_health, -20);
+    assert!(!fish_hip.gib.should_gib(-20));
+    assert!(fish_hip.gib.should_gib(-21));
+}
+
+#[test]
+fn q2_classic_vs_rerelease_perception_pain_power_armor_and_species_parity() {
+    use quake_engine::actors::{PerceptionSpec, PowerArmorSpec, RangeChanceTable, MOD_CHAINFIST};
+
+    // 1. `PerceptionSpec::q2_rerelease()` & `RangeChanceTable::q2_rerelease()`
+    let p_cl = PerceptionSpec::q2_standard(25.0);
+    let p_rr = PerceptionSpec::q2_rerelease();
+    assert_eq!(
+        (p_rr.melee_distance, p_rr.near_distance, p_rr.mid_distance),
+        (20.0, 440.0, 940.0)
+    );
+    assert!((p_rr.fov_cos - (-0.30)).abs() < 1e-6);
+    assert!((p_rr.ambush_fov_cos - 0.15).abs() < 1e-6);
+    assert!(p_cl.concealed_by_darkness(5));
+    assert!(!p_rr.concealed_by_darkness(0)); // NO `light_level <= 5` stealth in Rerelease!
+
+    let rc_rr = RangeChanceTable::q2_rerelease();
+    assert_eq!(
+        (rc_rr.melee, rc_rr.near, rc_rr.mid, rc_rr.stand_ground),
+        (0.40, 0.25, 0.06, 0.70)
+    );
+    assert_eq!(
+        (
+            rc_rr.easy_scale,
+            rc_rr.hard_scale,
+            rc_rr.easy_melee_skip_prob
+        ),
+        (1.0, 1.0, 0.0)
+    );
+
+    // 2. `PowerArmorSpec::absorb`: `DAMAGE_ENERGY` `0.5x` max-save / `2x` cell drain + `max(damage_per_cell, used)` floor
+    let shield = PowerArmorSpec {
+        kind: PowerArmorKind::Shield,
+        cells: 10,
+        frontal_cone_dot: 0.3,
+        disabled_during_attack2: false,
+        skill3_bonus_cells: 0,
+    };
+    // 10 cells * 2 dpc = 20 max normal save, halved to 10 on DAMAGE_ENERGY, draining (10/2)*2 = 10 cells!
+    let (e_save, e_cells) = shield.absorb(
+        10,
+        30,
+        DamageFlags::ENERGY,
+        vec3(1.0, 0.0, 0.0),
+        vec3(1.0, 0.0, 0.0),
+        false,
+    );
+    assert_eq!((e_save, e_cells), (10, 10));
+    // Tiny 2-damage hit saves 1 point and enforces `max(damage_per_cell = 2, used)` cell floor!
+    let (tiny_save, tiny_cells) = shield.absorb(
+        10,
+        2,
+        DamageFlags::NONE,
+        vec3(1.0, 0.0, 0.0),
+        vec3(1.0, 0.0, 0.0),
+        false,
+    );
+    assert_eq!((tiny_save, tiny_cells), (1, 2));
+
+    // 3. Q2 Nightmare (`skill >= 3`) pain immunity EXCEPT `MOD_CHAINFIST`
+    let mut actors = ActorWorld::new();
+    let gunner_id = EntityId(700);
+    actors.add_actor(UnifiedActor::spawn_monster(
+        gunner_id,
+        MonsterSpeciesSpec::lookup("monster_gunner", true, true, 0).unwrap(),
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.0, 0.0, 0.0),
+        3, // Nightmare!
+        0,
+    ));
+    let mut ev = Vec::new();
+    actors.apply_damage(ActorDamageInput::new(gunner_id, 40), &mut ev);
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, ActorEvent::PainFlinch { .. })),
+        "Q2 Nightmare monster must suppress non-Chainfist pain flinch"
+    );
+    actors.sim_time += 4.0;
+    ev.clear();
+    actors.apply_damage(
+        ActorDamageInput::new(gunner_id, 40).with_means_of_death(MOD_CHAINFIST),
+        &mut ev,
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, ActorEvent::PainFlinch { .. })),
+        "MOD_CHAINFIST must bypass Q2 Nightmare pain suppression"
+    );
+
+    // 4. Classic vs Rerelease Q2 Monster Roster Diffs
+    let gladb_cl = MonsterSpeciesSpec::lookup("monster_gladb", false, true, 0).unwrap();
+    let gladb_rr = MonsterSpeciesSpec::lookup("monster_gladb", true, true, 0).unwrap();
+    assert_eq!(
+        (
+            gladb_cl.max_health,
+            gladb_cl.power_armor.cells,
+            gladb_cl.model,
+            gladb_cl.default_skin,
+            gladb_cl.maxs.z,
+            gladb_cl.volley.unwrap().damage_per_shot
+        ),
+        (800, 400, "models/monsters/gladb/tris.md2", 0, 64.0, 100.0)
+    );
+    assert_eq!(
+        (
+            gladb_rr.max_health,
+            gladb_rr.power_armor.cells,
+            gladb_rr.model,
+            gladb_rr.default_skin,
+            gladb_rr.maxs.z,
+            gladb_rr.volley.unwrap().damage_per_shot
+        ),
+        (250, 250, "models/monsters/gladiatr/tris.md2", 2, 42.0, 35.0)
+    );
+
+    let tur_cl_b = MonsterSpeciesSpec::lookup("monster_turret", false, true, 8).unwrap();
+    let tur_rr_b = MonsterSpeciesSpec::lookup("monster_turret", true, true, 8).unwrap();
+    let tur_rr_mg = MonsterSpeciesSpec::lookup("monster_turret", true, true, 16).unwrap();
+    let tur_rr_rk = MonsterSpeciesSpec::lookup("monster_turret", true, true, 32).unwrap();
+    assert_eq!(
+        (
+            tur_cl_b.max_health,
+            tur_cl_b.combat_armor(),
+            tur_cl_b.volley.unwrap().damage_per_shot
+        ),
+        (240, 0, 20.0)
+    );
+    assert_eq!(
+        (
+            tur_rr_b.max_health,
+            tur_rr_b.combat_armor(),
+            tur_rr_b.volley.unwrap().damage_per_shot
+        ),
+        (50, 50, 8.0)
+    );
+    assert_eq!(tur_rr_mg.volley.unwrap().damage_per_shot, 2.0);
+    assert_eq!(tur_rr_rk.volley.unwrap().damage_per_shot, 40.0);
+    assert!(MonsterSpeciesSpec::lookup("turret_invisible_brain", true, true, 0).is_some());
+
+    let st_rr = MonsterSpeciesSpec::lookup("monster_supertank", true, true, 0).unwrap();
+    let st_rr_sh = MonsterSpeciesSpec::lookup("monster_supertank", true, true, 8).unwrap();
+    let b5_cl = MonsterSpeciesSpec::lookup("monster_boss5", false, true, 0).unwrap();
+    let b5_rr = MonsterSpeciesSpec::lookup("monster_boss5", true, true, 0).unwrap();
+    assert_eq!(
+        (
+            st_rr.power_armor.kind,
+            st_rr.volley.unwrap().projectile_speed,
+            st_rr.volley.unwrap().damage_per_shot
+        ),
+        (PowerArmorKind::None, 750.0, 50.0)
+    );
+    assert_eq!(
+        (
+            st_rr_sh.power_armor.cells,
+            st_rr_sh.volley.unwrap().damage_per_shot
+        ),
+        (400, 40.0)
+    );
+    assert_eq!(
+        (
+            b5_cl.power_armor.cells,
+            b5_cl.volley.unwrap().damage_per_shot,
+            b5_cl.special
+        ),
+        (
+            400,
+            50.0,
+            BossSpecialSpec::Supertank {
+                homing_rockets: false
+            }
+        )
+    );
+    assert_eq!(
+        (
+            b5_rr.power_armor.cells,
+            b5_rr.volley.unwrap().damage_per_shot,
+            b5_rr.special
+        ),
+        (
+            400,
+            40.0,
+            BossSpecialSpec::Supertank {
+                homing_rockets: true
+            }
+        )
+    );
+
+    // Widow / Widow2 Shield strictly on `skill == 3` & Carrier `2000/2000/3000/4000`
+    let widow_spec = MonsterSpeciesSpec::lookup("monster_widow", true, true, 0).unwrap();
+    let widow2_spec = MonsterSpeciesSpec::lookup("monster_widow2", true, true, 0).unwrap();
+    let w_s2 = UnifiedActor::spawn_monster(
+        EntityId(701),
+        widow_spec,
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.0, 0.0, 0.0),
+        2,
+        0,
+    );
+    let w_s3 = UnifiedActor::spawn_monster(
+        EntityId(702),
+        widow_spec,
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.0, 0.0, 0.0),
+        3,
+        0,
+    );
+    let w2_s3 = UnifiedActor::spawn_monster(
+        EntityId(703),
+        widow2_spec,
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.0, 0.0, 0.0),
+        3,
+        0,
+    );
+    if let quake_engine::actors::ActorBrain::Monster(m) = w_s2.brain {
+        assert_eq!(m.power_armor_cells, 0);
+    }
+    if let quake_engine::actors::ActorBrain::Monster(m) = w_s3.brain {
+        assert_eq!(m.power_armor_cells, 500);
+    }
+    if let quake_engine::actors::ActorBrain::Monster(m) = w2_s3.brain {
+        assert_eq!(m.power_armor_cells, 750);
+    }
+    let carrier = MonsterSpeciesSpec::lookup("monster_carrier", true, true, 0).unwrap();
+    assert_eq!(
+        [
+            carrier.spawn_health(0),
+            carrier.spawn_health(1),
+            carrier.spawn_health(2),
+            carrier.spawn_health(3)
+        ],
+        [2000, 2000, 3000, 4000]
+    );
+
+    // Berserk (`slam_damage: 8.0`, flag `8` `NOJUMPING`), Mutant, Infantry, Gunner, Gladiator, Chick, Tank, Flyer, Floater, Flipper, Boss2, Gekk, Stalker, Guardian, misc_actor, monster_commander_body
+    let berserk_rr = MonsterSpeciesSpec::lookup("monster_berserk", true, true, 0).unwrap();
+    let berserk_nojump = MonsterSpeciesSpec::lookup("monster_berserk", true, true, 8).unwrap();
+    assert!(
+        matches!(berserk_rr.special, BossSpecialSpec::BerserkSlam { enabled: true, slam_damage, .. } if (slam_damage - 8.0).abs() < 1e-5)
+    );
+    assert!(matches!(
+        berserk_nojump.special,
+        BossSpecialSpec::BerserkSlam { enabled: false, .. }
+    ));
+
+    let mut_rr = MonsterSpeciesSpec::lookup("monster_mutant", true, true, 0).unwrap();
+    assert_eq!(
+        (mut_rr.mins, mut_rr.maxs, mut_rr.melee_damage),
+        (vec3(-18.0, -18.0, -24.0), vec3(18.0, 18.0, 30.0), 9.5)
+    );
+    assert!(matches!(
+        mut_rr.special,
+        BossSpecialSpec::MutantLeap { enabled: true, .. }
+    ));
+
+    let inf_rr = MonsterSpeciesSpec::lookup("monster_infantry_handler", true, true, 0).unwrap();
+    assert_eq!(inf_rr.gib.gib_health, -65);
+    assert_eq!(
+        MonsterSpeciesSpec::lookup("monster_gunner", true, true, 0)
+            .unwrap()
+            .maxs
+            .z,
+        36.0
+    );
+    assert_eq!(
+        MonsterSpeciesSpec::lookup("monster_gladiator", true, true, 0)
+            .unwrap()
+            .maxs
+            .z,
+        42.0
+    );
+    assert_eq!(
+        MonsterSpeciesSpec::lookup("monster_chick", true, true, 0)
+            .unwrap()
+            .volley
+            .unwrap()
+            .projectile_speed,
+        650.0
+    );
+    assert_eq!(
+        MonsterSpeciesSpec::lookup("monster_chick_heat", true, true, 0)
+            .unwrap()
+            .default_skin,
+        2
+    );
+
+    let tank_rr = MonsterSpeciesSpec::lookup("monster_tank", true, true, 0).unwrap();
+    let tank_n64 =
+        MonsterSpeciesSpec::lookup("monster_tank_commander", true, true, 8 | 16).unwrap();
+    assert_eq!(
+        (tank_rr.maxs.z, tank_rr.volley.unwrap().projectile_speed),
+        (64.0, 650.0)
+    );
+    assert_eq!(
+        (tank_n64.max_health, tank_n64.model_scale, tank_n64.special),
+        (
+            1500,
+            1.5,
+            BossSpecialSpec::Supertank {
+                homing_rockets: true
+            }
+        )
+    );
+    assert!(MonsterSpeciesSpec::lookup("monster_tank_stand", true, true, 0).is_some());
+
+    assert_eq!(
+        MonsterSpeciesSpec::lookup("monster_flyer", true, true, 0)
+            .unwrap()
+            .maxs
+            .z,
+        16.0
+    );
+    assert_eq!(
+        MonsterSpeciesSpec::lookup("monster_floater", true, true, 0)
+            .unwrap()
+            .maxs
+            .z,
+        48.0
+    );
+    let flip_rr = MonsterSpeciesSpec::lookup("monster_flipper", true, true, 0).unwrap();
+    assert_eq!((flip_rr.mins.z, flip_rr.maxs.z), (-8.0, 20.0));
+
+    let boss2_rr = MonsterSpeciesSpec::lookup("monster_boss2", true, true, 0).unwrap();
+    let boss2_n64 = MonsterSpeciesSpec::lookup("monster_boss2", true, true, 8).unwrap();
+    assert_eq!(
+        (
+            boss2_rr.yaw_speed,
+            boss2_rr.volley.unwrap().projectile_speed,
+            boss2_rr.volley.unwrap().damage_per_shot
+        ),
+        (50.0, 750.0, 50.0)
+    );
+    assert_eq!(boss2_n64.volley.unwrap().damage_per_shot, 35.0);
+
+    let gekk_rr = MonsterSpeciesSpec::lookup("monster_gekk", true, true, 0).unwrap();
+    assert_eq!(
+        (gekk_rr.mins.x, gekk_rr.maxs.x, gekk_rr.melee_damage),
+        (-18.0, 18.0, 7.0)
+    );
+    assert_eq!(
+        MonsterSpeciesSpec::lookup("monster_stalker", true, true, 0)
+            .unwrap()
+            .volley
+            .unwrap()
+            .damage_per_shot,
+        5.0
+    );
+    let guard = MonsterSpeciesSpec::lookup("monster_guardian", true, true, 0).unwrap();
+    assert_eq!(
+        (
+            guard.mass,
+            guard.melee_damage,
+            guard.volley.unwrap().damage_per_shot
+        ),
+        (850.0, 85.0, 25.0)
+    );
+    assert!(MonsterSpeciesSpec::lookup("misc_actor", true, true, 0).is_some());
+    assert!(MonsterSpeciesSpec::lookup("monster_commander_body", true, true, 0).is_some());
+}
+
+#[test]
+fn rerelease_explobox_delays_instant_90_threshold_and_classic_killtarget_skips_target() {
+    let mut tw = TriggerWorld::new("e1m1").with_killtarget_skips_target(true);
+
+    // 1. Q1 Rerelease `misc_explobox`: `0.3s` delay + `pushable: true`
+    let q1_rr_box = BreakableEntity::q1_explobox_rerelease(EntityId(801), vec3(0.0, 0.0, 0.0));
+    assert!(q1_rr_box.pushable);
+    assert!((q1_rr_box.explode_delay_secs - 0.3).abs() < 1e-5);
+    tw.add_breakable(q1_rr_box);
+
+    // 2. Q2 Rerelease `misc_explobox`: `0.75s` delay on `< 90` dmg vs instant detonate on `>= 90` dmg!
+    let q2_rr_slow =
+        BreakableEntity::q2_explobox_rerelease(EntityId(802), vec3(64.0, 0.0, 0.0), None, None);
+    let q2_rr_fast =
+        BreakableEntity::q2_explobox_rerelease(EntityId(803), vec3(128.0, 0.0, 0.0), None, None);
+    tw.add_breakable(q2_rr_slow);
+    tw.add_breakable(q2_rr_fast);
+
+    let mut ev = Vec::new();
+    tw.damage_breakable(EntityId(801), 20, &mut ev);
+    tw.damage_breakable(EntityId(802), 20, &mut ev); // < 90 -> 0.75s burn!
+    assert!(ev.is_empty());
+
+    tw.damage_breakable(EntityId(803), 100, &mut ev); // >= 90 -> instant boom!
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::BreakableExploded { breakable, .. } if *breakable == EntityId(803)
+    )));
+
+    let ev_035 = tw.step(&mut [], 0.35);
+    assert!(ev_035.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::BreakableExploded { breakable, .. } if *breakable == EntityId(801)
+    )));
+    assert!(!ev_035.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::BreakableExploded { breakable, .. } if *breakable == EntityId(802)
+    )));
+
+    let ev_080 = tw.step(&mut [], 0.45);
+    assert!(ev_080.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::BreakableExploded { breakable, .. } if *breakable == EntityId(802)
+    )));
+
+    // 3. Classic `id1` `killtarget_skips_target == true` vs Rerelease `false`
+    tw.add_trigger(TriggerEntity {
+        id: EntityId(810),
+        targetname: Some("classic_relay".to_string()),
+        target: Some("should_be_skipped".to_string()),
+        killtarget: Some("doomed_goal".to_string()),
+        message: None,
+        bounds: Bounds::default(),
+        spec: default_trigger_spec(),
+        enabled: true,
+        kind: TriggerKind::Relay,
+    });
+    tw.add_target(TargetEntity {
+        id: EntityId(811),
+        targetname: "doomed_goal".to_string(),
+        target: None,
+        killtarget: None,
+        message: None,
+        origin: vec3(0.0, 0.0, 0.0),
+        kind: TargetKind::Goal {
+            sound: "misc/secret.wav".to_string(),
+            completed: false,
+        },
+    });
+    ev.clear();
+    tw.activate_targetname("classic_relay", None, &mut ev);
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::KillTarget { killtarget, .. } if killtarget == "doomed_goal"
+    )));
+    assert!(
+        !ev.iter().any(|e| matches!(
+            e,
+            WorldTriggerEvent::FireTarget { target, .. } if target == "should_be_skipped"
+        )),
+        "Classic id1 SUB_UseTargets must return after killtarget without firing target"
+    );
+    assert!(tw.targets.iter().all(|t| t.targetname != "doomed_goal"));
+
+    // Rerelease / Hipnotic / Rogue / Q2 (`killtarget_skips_target == false`): fires BOTH!
+    let mut tw_rr = TriggerWorld::new("e1m1");
+    tw_rr.add_trigger(TriggerEntity {
+        id: EntityId(820),
+        targetname: Some("rr_relay".to_string()),
+        target: Some("fires_after_kill".to_string()),
+        killtarget: Some("doomed_2".to_string()),
+        message: None,
+        bounds: Bounds::default(),
+        spec: default_trigger_spec(),
+        enabled: true,
+        kind: TriggerKind::Relay,
+    });
+    ev.clear();
+    tw_rr.activate_targetname("rr_relay", None, &mut ev);
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::KillTarget { killtarget, .. } if killtarget == "doomed_2"
+    )));
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        WorldTriggerEvent::FireTarget { target, .. } if target == "fires_after_kill"
+    )));
+}

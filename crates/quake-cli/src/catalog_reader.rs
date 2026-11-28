@@ -289,7 +289,9 @@ impl CatalogSceneAssetReader {
         let mut root_archives = Vec::new();
         let mut seen_root = HashSet::new();
         for product in &chain {
-            if product.edition == "rerelease" {
+            if product.edition == "rerelease"
+                || product.content_directory.split('/').nth(1) == Some("rerelease")
+            {
                 let kpf = if product.family == "q1" {
                     "quakeex.kpf"
                 } else if product.family == "q2" {
@@ -460,6 +462,63 @@ fn reference(
 }
 
 impl CatalogSceneAssetReader {
+    /// Read all matching occurrences of `path` across `root_archives` and `chain`
+    /// from lowest precedence (`QuakeEX.kpf` / `Q2Game.kpf` root archives, then base
+    /// product `pak0..pakN` + loose files) to highest precedence (active product + user
+    /// overrides), so callers like KEX localization can merge base and override tables.
+    pub fn read_all_layered(&self, path: &str) -> Vec<Vec<u8>> {
+        let normalized = path.replace('\\', "/");
+        if normalized.is_empty()
+            || normalized.contains('\0')
+            || normalized.starts_with('/')
+            || normalized
+                .split('/')
+                .any(|part| part == ".." || part == ".")
+            || (normalized.len() >= 2
+                && normalized.as_bytes()[0].is_ascii_alphabetic()
+                && normalized.as_bytes()[1] == b':')
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for archive in self.root_archives.iter().rev() {
+            if let Ok(Some(asset)) =
+                self.read_from_archive(&archive.path, &archive.format, &normalized)
+            {
+                out.push(asset.bytes);
+            }
+        }
+        for product in self.chain.iter().rev() {
+            for archive in product.archives.iter().rev() {
+                if let Ok(Some(asset)) =
+                    self.read_from_archive(&archive.path, &archive.format, &normalized)
+                {
+                    out.push(asset.bytes);
+                }
+            }
+            if let Some(root) = product.loose_root.as_deref() {
+                let loose = std::path::Path::new(root).join(&normalized);
+                if let Ok(bytes) = std::fs::read(&loose) {
+                    out.push(bytes);
+                }
+            }
+            for archive in product.user_archives.iter().rev() {
+                if let Ok(Some(asset)) =
+                    self.read_from_archive(&archive.path, &archive.format, &normalized)
+                {
+                    out.push(asset.bytes);
+                }
+            }
+            if let Some(root) = product.user_root.as_deref() {
+                let loose = std::path::Path::new(root).join(&normalized);
+                if let Ok(bytes) = std::fs::read(&loose) {
+                    out.push(bytes);
+                }
+            }
+        }
+        out
+    }
+
     fn list_chain(&self, prefix: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -468,21 +527,57 @@ impl CatalogSceneAssetReader {
                 out.push(path);
             }
         };
+        let norm_prefix = prefix
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        fn walk_loose_dir(
+            base_root: &std::path::Path,
+            dir: &std::path::Path,
+            norm_prefix: &str,
+            push: &mut dyn FnMut(String),
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    walk_loose_dir(base_root, &path, norm_prefix, push);
+                } else if ft.is_file() {
+                    if let Ok(rel) = path.strip_prefix(base_root) {
+                        let rel_str = rel
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .trim_start_matches('/')
+                            .to_string();
+                        if rel_str.to_ascii_lowercase().starts_with(norm_prefix) {
+                            push(rel_str);
+                        }
+                    }
+                }
+            }
+        }
         for product in &self.chain {
             for root in [product.loose_root.as_deref(), product.user_root.as_deref()]
                 .into_iter()
                 .flatten()
             {
-                let dir = std::path::Path::new(root).join(prefix);
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        if entry.path().is_file() {
-                            if let Some(name) = entry.file_name().to_str() {
-                                push_unique(format!("{prefix}{name}"));
-                            }
-                        }
+                let base_root = std::path::Path::new(root);
+                let start_dir = if norm_prefix.is_empty() {
+                    base_root.to_path_buf()
+                } else if norm_prefix.ends_with('/') {
+                    base_root.join(norm_prefix.trim_end_matches('/'))
+                } else {
+                    match norm_prefix.rfind('/') {
+                        Some(idx) => base_root.join(&norm_prefix[..idx]),
+                        None => base_root.to_path_buf(),
                     }
-                }
+                };
+                walk_loose_dir(base_root, &start_dir, &norm_prefix, &mut push_unique);
             }
             for archive_mount in product.archives.iter().chain(product.user_archives.iter()) {
                 let Some(cached) =
@@ -496,7 +591,7 @@ impl CatalogSceneAssetReader {
                     CachedArchiveEntry::Failed => continue,
                 };
                 for path in paths {
-                    if path.to_ascii_lowercase().starts_with(prefix) {
+                    if path.to_ascii_lowercase().starts_with(&norm_prefix) {
                         push_unique(path.clone());
                     }
                 }
@@ -514,7 +609,7 @@ impl CatalogSceneAssetReader {
                 CachedArchiveEntry::Failed => continue,
             };
             for path in paths {
-                if path.to_ascii_lowercase().starts_with(prefix) {
+                if path.to_ascii_lowercase().starts_with(&norm_prefix) {
                     push_unique(path.clone());
                 }
             }

@@ -39,7 +39,8 @@ use quake_guest::concurrent_supervisor::{
 use quake_guest::qc_builtins::QcHostKind;
 
 use crate::gameplay::{
-    resolve_title_preset, weapon_specs_for_product, AmmoPool, GameplaySession, KeyFlags,
+    resolve_title_preset, resolve_title_preset_with_map_product, weapon_specs_for_product,
+    AmmoPool, GameplaySession, KeyFlags,
 };
 use crate::mod_supervisor_bridge::LiveModSupervisorBridge;
 use crate::player_controller::{PlayerController, WorldCollider};
@@ -159,12 +160,26 @@ fn classic_q1_titles_weapons_combat_movers_and_shub_parity() {
     assert!(!mg3.iter().any(|w| w.name == "PROXIMITY GUN"));
 
     let rogue = weapon_specs_for_product("rogue", GameFamily::Q1);
-    assert_eq!(rogue.len(), 14);
+    assert_eq!(rogue.len(), 13);
     assert!(rogue.iter().any(|w| w.name == "SUPER LAVA NAILGUN"));
     assert!(rogue.iter().any(|w| w.name == "MULTI-GRENADE"));
     assert!(rogue.iter().any(|w| w.name == "MULTI-ROCKET"));
     assert!(rogue.iter().any(|w| w.name == "PLASMA GUN"));
-    assert!(rogue.iter().any(|w| w.name == "GRAPPLE"));
+    assert!(
+        !rogue.iter().any(|w| w.name == "GRAPPLE"),
+        "SP Rogue must NOT include v_star.mdl GRAPPLE"
+    );
+    assert!(
+        !weapon_specs_for_product("q1-rerelease-rogue", GameFamily::Q1)
+            .iter()
+            .any(|w| w.name == "GRAPPLE")
+    );
+    assert!(weapon_specs_for_product("q1-classic-ctf", GameFamily::Q1)
+        .iter()
+        .any(|w| w.name == "GRAPPLE"));
+    assert!(weapon_specs_for_product("q1-rerelease-ctf", GameFamily::Q1)
+        .iter()
+        .any(|w| w.name == "GRAPPLE"));
 
     // 2. Pentagram post-armor depletion + `items/protect3.wav` + zero health loss.
     let world = synth_world(
@@ -1191,5 +1206,1154 @@ fn verifier_w3_regression_parity_all_nine_items() {
             .iter()
             .any(|s| s.path == "weapons/spike2.wav"),
         "trap_spikeshooter spike must emit weapons/spike2.wav"
+    );
+}
+
+/// Edition resolution (`resolve_title_preset_with_map_product`) + `GameplaySession` cross-module
+/// graphical HUD & level-transition helpers (`apply_map_context`, `active_poi_hud`,
+/// `active_boss_healthbars`, `active_story_text`, `pending_spawnpoint_target`,
+/// `find_player_spawn_for_target`).
+#[test]
+fn preset_precedence_and_graphical_hud_helpers_parity() {
+    // 1. Campaign-before-generic precedence & Classic vs Rerelease edition detection!
+    for classic_q1 in [
+        "q1-classic-id1",
+        "q1-classic-hipnotic",
+        "q1-classic-rogue",
+        "q1-classic-dopa",
+    ] {
+        let p = resolve_title_preset_with_map_product(
+            GameFamily::Q1,
+            classic_q1,
+            GameFamily::Q1,
+            classic_q1,
+            GameFamily::Q1,
+            classic_q1,
+            "singleplayer",
+        );
+        assert!(
+            !p.rules.rerelease_features,
+            "{classic_q1} must NOT set rerelease_features"
+        );
+        assert_eq!(
+            p.rules.nightmare_hp_cap, None,
+            "{classic_q1} must NOT cap Nightmare HP at 50"
+        );
+    }
+    for rr_q1 in [
+        "q1-rerelease-id1",
+        "q1-rerelease-hipnotic",
+        "q1-rerelease-rogue",
+        "q1-rerelease-dopa",
+        "q1-rerelease-mg1",
+        "q1-rerelease-mg3",
+    ] {
+        let p = resolve_title_preset_with_map_product(
+            GameFamily::Q1,
+            rr_q1,
+            GameFamily::Q1,
+            rr_q1,
+            GameFamily::Q1,
+            rr_q1,
+            "singleplayer",
+        );
+        assert!(
+            p.rules.rerelease_features,
+            "{rr_q1} must enable rerelease_features"
+        );
+        assert_eq!(
+            p.rules.nightmare_hp_cap,
+            Some(50),
+            "{rr_q1} must cap Nightmare HP at 50"
+        );
+    }
+    let q1_ctf_c = resolve_title_preset_with_map_product(
+        GameFamily::Q1,
+        "q1-classic-ctf",
+        GameFamily::Q1,
+        "q1-classic-ctf",
+        GameFamily::Q1,
+        "q1-classic-ctf",
+        "ctf",
+    );
+    let q1_ctf_r = resolve_title_preset_with_map_product(
+        GameFamily::Q1,
+        "q1-rerelease-ctf",
+        GameFamily::Q1,
+        "q1-rerelease-ctf",
+        GameFamily::Q1,
+        "q1-rerelease-ctf",
+        "ctf",
+    );
+    assert!(!q1_ctf_c.rules.rerelease_features && q1_ctf_c.rules.grapple_enabled);
+    assert!(q1_ctf_r.rules.rerelease_features && q1_ctf_r.rules.grapple_enabled);
+    assert_eq!(q1_ctf_r.rules.qc_max_builtin, Some(92));
+
+    let q2_xat_c = resolve_title_preset_with_map_product(
+        GameFamily::Q2,
+        "q2-classic-xatrix",
+        GameFamily::Q2,
+        "q2-classic-xatrix",
+        GameFamily::Q2,
+        "q2-classic-xatrix",
+        "singleplayer",
+    );
+    let q2_xat_r = resolve_title_preset_with_map_product(
+        GameFamily::Q2,
+        "q2-rerelease-xatrix",
+        GameFamily::Q2,
+        "q2-rerelease-xatrix",
+        GameFamily::Q2,
+        "q2-rerelease-xatrix",
+        "singleplayer",
+    );
+    assert!(!q2_xat_c.rules.rerelease_features);
+    assert!(q2_xat_r.rules.rerelease_features);
+
+    let q2_n64_c = resolve_title_preset_with_map_product(
+        GameFamily::Q2,
+        "q2-classic-n64",
+        GameFamily::Q2,
+        "q2-classic-n64",
+        GameFamily::Q2,
+        "q2-classic-n64",
+        "singleplayer",
+    );
+    let q2_n64_r = resolve_title_preset_with_map_product(
+        GameFamily::Q2,
+        "q2-rerelease-n64",
+        GameFamily::Q2,
+        "q2-rerelease-n64",
+        GameFamily::Q2,
+        "q2-rerelease-n64",
+        "singleplayer",
+    );
+    assert!(!q2_n64_c.rules.rerelease_features && q2_n64_c.rules.n64_instant_items);
+    assert!(q2_n64_r.rules.rerelease_features && q2_n64_r.rules.n64_instant_items);
+
+    let q2_ctf_r = resolve_title_preset_with_map_product(
+        GameFamily::Q2,
+        "q2-rerelease-ctf",
+        GameFamily::Q2,
+        "q2-rerelease-ctf",
+        GameFamily::Q2,
+        "q2-rerelease-ctf",
+        "ctf",
+    );
+    let q2_lmctf_r = resolve_title_preset_with_map_product(
+        GameFamily::Q2,
+        "q2-rerelease-lmctf",
+        GameFamily::Q2,
+        "q2-rerelease-lmctf",
+        GameFamily::Q2,
+        "q2-rerelease-lmctf",
+        "lmctf",
+    );
+    assert!(q2_ctf_r.rules.rerelease_features && q2_ctf_r.rules.grapple_enabled);
+    assert!(q2_lmctf_r.rules.rerelease_features && q2_lmctf_r.rules.grapple_enabled);
+
+    // 2. `apply_map_context` + HUD helpers (`active_poi_hud`, `active_boss_healthbars`,
+    //    `active_story_text`, `pending_spawnpoint_target`, `find_player_spawn_for_target`)!
+    let ent = r#"{
+        "classname" "worldspawn"
+    }
+    {
+        "classname" "info_player_start"
+        "origin" "10 20 30"
+        "angle" "45"
+    }
+    {
+        "classname" "info_player_start"
+        "targetname" "start"
+        "origin" "512 -128 64"
+        "angle" "90"
+    }
+    {
+        "classname" "monster_jorg"
+        "targetname" "boss_a"
+        "origin" "300 0 24"
+    }
+    {
+        "classname" "monster_guardian"
+        "targetname" "boss_b"
+        "origin" "400 0 24"
+    }
+    {
+        "classname" "target_poi"
+        "targetname" "poi_obj"
+        "origin" "0 200 24"
+        "message" "Reactor Core"
+    }
+    {
+        "classname" "target_healthbar"
+        "targetname" "hb_trig"
+        "target" "boss_a"
+        "message" "Makron"
+    }
+    {
+        "classname" "target_healthbar"
+        "targetname" "hb_trig"
+        "target" "boss_b"
+        "message" "Guardian"
+    }
+    {
+        "classname" "target_story"
+        "targetname" "story_on"
+        "message" "Primary Conduit Offline"
+    }
+    {
+        "classname" "target_story"
+        "targetname" "story_off"
+        "message" ""
+    }
+    {
+        "classname" "trigger_multiple"
+        "model" "*1"
+        "target" "poi_obj"
+        "wait" "1"
+    }
+    {
+        "classname" "trigger_multiple"
+        "model" "*2"
+        "target" "hb_trig"
+        "wait" "1"
+    }
+    {
+        "classname" "trigger_multiple"
+        "model" "*3"
+        "target" "story_on"
+        "wait" "1"
+    }
+    {
+        "classname" "trigger_multiple"
+        "model" "*4"
+        "target" "story_off"
+        "wait" "1"
+    }
+    {
+        "classname" "trigger_changelevel"
+        "model" "*5"
+        "map" "mgu1m2$start"
+    }"#;
+    assert_eq!(
+        GameplaySession::find_player_spawn_for_target(ent, Some("start")),
+        Some(([512.0, -128.0, 68.0], 90.0))
+    );
+    assert_eq!(
+        GameplaySession::find_player_spawn_for_target(ent, None),
+        Some(([10.0, 20.0, 34.0], 45.0))
+    );
+
+    let world = synth_world(
+        ent,
+        &[
+            ([50.0, -20.0, 0.0], [90.0, 20.0, 64.0]),
+            ([110.0, -20.0, 0.0], [150.0, 20.0, 64.0]),
+            ([170.0, -20.0, 0.0], [210.0, 20.0, 64.0]),
+            ([230.0, -20.0, 0.0], [270.0, 20.0, 64.0]),
+            ([500.0, -20.0, 0.0], [540.0, 20.0, 64.0]),
+        ],
+    );
+    let mut gp = make_session(
+        &world,
+        GameFamily::Q2,
+        "q2-classic-baseq2",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut player = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let collider = WorldCollider::empty();
+
+    gp.apply_map_context("q2-classic-n64", "q64/outpost");
+    let ls_classic = lightstyles_from_save(&gp, &player);
+    assert_eq!(
+        (
+            &ls_classic[12][..],
+            &ls_classic[13][..],
+            &ls_classic[14][..]
+        ),
+        ("m", "m", "m"),
+        "Classic N64 map context must NOT populate Rerelease lightstyles 12..14"
+    );
+
+    gp.apply_map_context("q2-rerelease-mg2", "q64/mgu1m1");
+    let ls_rr = lightstyles_from_save(&gp, &player);
+    assert!(
+        ls_rr[12] != "m" && ls_rr[13] != "m",
+        "Rerelease map context must populate animated N64 lightstyles 12..14"
+    );
+
+    // Trigger POI (`*1`), dual boss healthbars (`*2`), story on (`*3`), story off (`*4`), and changelevel (`*5`).
+    player.origin = [70.0, 0.0, 24.0];
+    gp.step(0.05, 0.05, &mut player, &collider);
+    let (poi_label, poi_rel) = gp
+        .active_poi_hud([0.0, 0.0, 24.0], 0.0)
+        .expect("active POI");
+    assert_eq!(poi_label, "Reactor Core");
+    assert!((poi_rel - 90.0).abs() < 1.0);
+
+    player.origin = [130.0, 0.0, 24.0];
+    gp.step(0.05, 0.10, &mut player, &collider);
+    let bars = gp.active_boss_healthbars();
+    assert_eq!(bars[0].as_ref().map(|(n, _)| n.as_str()), Some("Makron"));
+    assert_eq!(bars[1].as_ref().map(|(n, _)| n.as_str()), Some("Guardian"));
+    assert!((bars[0].as_ref().unwrap().1 - 1.0).abs() < 1e-4);
+
+    player.origin = [190.0, 0.0, 24.0];
+    gp.step(0.05, 0.15, &mut player, &collider);
+    assert_eq!(gp.active_story_text(), Some("Primary Conduit Offline"));
+
+    player.origin = [250.0, 0.0, 24.0];
+    gp.step(0.05, 0.20, &mut player, &collider);
+    assert_eq!(
+        gp.active_story_text(),
+        None,
+        "Empty target_story must clear active story banner"
+    );
+
+    player.origin = [520.0, 0.0, 24.0];
+    gp.step(0.05, 0.25, &mut player, &collider);
+    assert_eq!(gp.pending_level_change.as_deref(), Some("mgu1m2"));
+    assert_eq!(gp.pending_spawnpoint_target(), Some("start"));
+}
+
+/// Quake 1 Classic vs Rerelease gameplay differences:
+/// Nightmare 100 vs 50 HP cap & `[50, 100]` vs `[25, 50]` transition clamp,
+/// turret-fire cooldown vs normal cooldown, Shambler 4th lightning bolt (`40` vs `30`),
+/// Vore homing pod speed (`350` vs `285` MG3 vs `250`), `0.0s` vs `0.3s` barrels,
+/// `2x` vs `1x` Rotfish count, `killtarget` early return, and SP backpack downgrade fix.
+#[test]
+fn q1_classic_vs_rerelease_nightmare_barrels_rotfish_killtarget_and_backpack_parity() {
+    let collider = WorldCollider::empty();
+    let ent = r#"{
+        "classname" "worldspawn"
+    }
+    {
+        "classname" "monster_fish"
+        "origin" "500 200 24"
+    }
+    {
+        "classname" "misc_explobox"
+        "origin" "120 -16 24"
+    }
+    {
+        "classname" "func_wall"
+        "model" "*1"
+        "targetname" "doomed_relay"
+    }
+    {
+        "classname" "func_wall"
+        "model" "*2"
+        "targetname" "after_kill"
+    }
+    {
+        "classname" "trigger_once"
+        "model" "*3"
+        "killtarget" "doomed_relay"
+        "target" "after_kill"
+    }"#;
+    let world = synth_world(
+        ent,
+        &[
+            ([700.0, -16.0, 0.0], [732.0, 16.0, 32.0]),
+            ([800.0, -16.0, 0.0], [832.0, 16.0, 32.0]),
+            ([300.0, -24.0, 0.0], [348.0, 24.0, 64.0]),
+        ],
+    );
+
+    let mut gp_c = GameplaySession::from_decoded_mixed_full(
+        &world,
+        GameFamily::Q1,
+        GameFamily::Q1,
+        "q1-classic-id1",
+        &HashMap::new(),
+        GameFamily::Q1,
+        "q1-classic-id1",
+        GameFamily::Q1,
+        &[],
+        "singleplayer",
+        3, // Nightmare!
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut gp_r = GameplaySession::from_decoded_mixed_full(
+        &world,
+        GameFamily::Q1,
+        GameFamily::Q1,
+        "q1-rerelease-id1",
+        &HashMap::new(),
+        GameFamily::Q1,
+        "q1-rerelease-id1",
+        GameFamily::Q1,
+        &[],
+        "singleplayer",
+        3, // Nightmare!
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut p_c = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+    let mut p_r = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+
+    // 1. Nightmare HP cap (`100` Classic vs `50` Rerelease) & transition clamp (`[50, 100]` vs `[25, 50]`)!
+    assert_eq!(gp_c.health, 100);
+    assert_eq!(gp_r.health, 50);
+    gp_c.health = 10;
+    gp_c.clamp_q1_transition_health();
+    assert_eq!(gp_c.health, 50);
+    gp_c.health = 180;
+    gp_c.clamp_q1_transition_health();
+    assert_eq!(gp_c.health, 100);
+
+    gp_r.health = 10;
+    gp_r.clamp_q1_transition_health();
+    assert_eq!(gp_r.health, 25);
+    gp_r.health = 90;
+    gp_r.clamp_q1_transition_health();
+    assert_eq!(gp_r.health, 50);
+
+    // 2. Rotfish `total_enemies` bug (`2` on Classic Q1 vs `1` on Q1 Rerelease)!
+    assert_eq!(
+        gp_c.total_enemies, 2,
+        "Classic Q1 monster_fish must count twice"
+    );
+    assert_eq!(
+        gp_r.total_enemies, 1,
+        "Rerelease Q1 monster_fish must count once"
+    );
+
+    // 3. Exploding barrel (`misc_explobox`): `0.0s` immediate on Classic vs `0.3s` delayed on Rerelease!
+    gp_c.give_all();
+    gp_r.give_all();
+    p_c.active_weapon_slot = 1; // Shotgun
+    p_r.active_weapon_slot = 1;
+    p_c.yaw = 0.0;
+    p_r.yaw = 0.0;
+    assert!(gp_c.fire_weapon(&mut p_c, &collider)); // 24 dmg -> destroys 20 HP barrel immediately on Classic!
+    assert!(gp_r.fire_weapon(&mut p_r, &collider)); // 24 dmg -> starts 0.3s fuse on Rerelease!
+    assert!(
+        gp_c.pending_sounds
+            .iter()
+            .any(|s| s.path == "weapons/r_exp3.wav"),
+        "Classic Q1 barrel must detonate immediately at 0.0s"
+    );
+    assert!(
+        !gp_r
+            .pending_sounds
+            .iter()
+            .any(|s| s.path == "weapons/r_exp3.wav"),
+        "Rerelease Q1 barrel must wait 0.3s before detonating"
+    );
+    gp_r.step(0.35, 0.35, &mut p_r, &collider);
+    assert!(
+        gp_r.pending_sounds
+            .iter()
+            .any(|s| s.path == "weapons/r_exp3.wav"),
+        "Rerelease Q1 barrel must detonate after 0.3s chain-reaction fuse"
+    );
+
+    // 4. `SUB_UseTargets` `killtarget` early return on Classic Q1 vs firing `target` on Q1 Rerelease!
+    let c_before = gp_c
+        .inline_models()
+        .into_iter()
+        .find(|m| m.model == 2)
+        .unwrap()
+        .alternate_animation;
+    let r_before = gp_r
+        .inline_models()
+        .into_iter()
+        .find(|m| m.model == 2)
+        .unwrap()
+        .alternate_animation;
+    p_c.origin = [324.0, 0.0, 24.0];
+    p_r.origin = [324.0, 0.0, 24.0];
+    gp_c.step(0.05, 0.40, &mut p_c, &collider);
+    gp_r.step(0.05, 0.40, &mut p_r, &collider);
+    let c_after = gp_c
+        .inline_models()
+        .into_iter()
+        .find(|m| m.model == 2)
+        .unwrap()
+        .alternate_animation;
+    let r_after = gp_r
+        .inline_models()
+        .into_iter()
+        .find(|m| m.model == 2)
+        .unwrap()
+        .alternate_animation;
+    assert_eq!(
+        c_before, c_after,
+        "Classic Q1 killtarget must return early without firing target"
+    );
+    assert_ne!(
+        r_before, r_after,
+        "Q1 Rerelease must fire BOTH killtarget and target"
+    );
+
+    // 5. Monster Nightmare rules: Shambler 4th bolt (`40` vs `30`) & turret-fire (`0.0s` cooldown vs `> 0.0s`)!
+    let sham_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+            "gravity" "0.001"
+        }
+        {
+            "classname" "monster_shambler"
+            "origin" "120 0 24"
+            "angle" "180"
+        }"#,
+        &[],
+    );
+    let mut sh_c = GameplaySession::from_decoded_mixed_full(
+        &sham_world,
+        GameFamily::Q1,
+        GameFamily::Q1,
+        "q1-classic-id1",
+        &HashMap::new(),
+        GameFamily::Q1,
+        "q1-classic-id1",
+        GameFamily::Q1,
+        &[],
+        "singleplayer",
+        3,
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut sh_r = GameplaySession::from_decoded_mixed_full(
+        &sham_world,
+        GameFamily::Q1,
+        GameFamily::Q1,
+        "q1-rerelease-id1",
+        &HashMap::new(),
+        GameFamily::Q1,
+        "q1-rerelease-id1",
+        GameFamily::Q1,
+        &[],
+        "singleplayer",
+        3,
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut sp_c = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+    let mut sp_r = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+    sh_c.health = 100;
+    sh_r.health = 50;
+    // Step 0.95s (`19 * 0.05s`): Classic Q1 Nightmare skips `SUB_AttackFinished(1.0)` on sight (`subs.qc:303`)
+    // and completes `0.60s` Shambler windup -> 40 dmg (4 bolts); Rerelease is still in its 1.0s sight delay!
+    let mut t_sh = 0.0f64;
+    for _ in 0..19 {
+        t_sh += 0.05;
+        sh_c.step(0.05, t_sh, &mut sp_c, &collider);
+        sh_r.step(0.05, t_sh, &mut sp_r, &collider);
+    }
+    assert_eq!(
+        100 - sh_c.health,
+        40,
+        "Classic Q1 Nightmare Shambler must cast 4 lightning bolts (40 dmg)"
+    );
+    assert_eq!(
+        50 - sh_r.health,
+        0,
+        "Q1 Rerelease Nightmare Shambler must honor 1.0s SUB_AttackFinished sight delay"
+    );
+    // Advance another 0.80s (`t = 1.75s`): Classic Q1 Nightmare turret-fires a second 40-dmg cast (`80` total)!
+    for _ in 0..16 {
+        t_sh += 0.05;
+        sh_c.step(0.05, t_sh, &mut sp_c, &collider);
+        sh_r.step(0.05, t_sh, &mut sp_r, &collider);
+    }
+    assert_eq!(
+        100 - sh_c.health,
+        80,
+        "Classic Q1 Nightmare Shambler must turret-fire with 0 cooldown"
+    );
+    // Advance another 0.30s (`t = 2.05s`): Rerelease Shambler finishes 1.0s sight + 0.60s windup -> 30 dmg (3 bolts),
+    // then advance 0.70s (`t = 2.75s`) and verify Rerelease does NOT turret-fire!
+    for _ in 0..6 {
+        t_sh += 0.05;
+        sh_r.step(0.05, t_sh, &mut sp_r, &collider);
+    }
+    assert_eq!(
+        50 - sh_r.health,
+        30,
+        "Q1 Rerelease Nightmare Shambler must cast 3 lightning bolts (30 dmg)"
+    );
+    for _ in 0..14 {
+        t_sh += 0.05;
+        sh_r.step(0.05, t_sh, &mut sp_r, &collider);
+    }
+    assert_eq!(
+        50 - sh_r.health,
+        30,
+        "Q1 Rerelease Nightmare Shambler must respect normal attack cooldown"
+    );
+
+    // 6. Vore (`monster_shalrath`) Nightmare pod speed: `350` Classic, `285` MG3, `250` Rerelease!
+    let vore_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+            "gravity" "0.001"
+        }
+        {
+            "classname" "monster_shalrath"
+            "origin" "130 0 24"
+            "angle" "180"
+        }"#,
+        &[],
+    );
+    let measure_vore_step = |prod: &str| -> f32 {
+        let mut v_gp = GameplaySession::from_decoded_mixed_full(
+            &vore_world,
+            GameFamily::Q1,
+            GameFamily::Q1,
+            prod,
+            &HashMap::new(),
+            GameFamily::Q1,
+            prod,
+            GameFamily::Q1,
+            &[],
+            "singleplayer",
+            3,
+            ([0.0, 0.0, 24.0], 0.0),
+        );
+        let mut vp = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+        let mut vt = 0.0f64;
+        let mut x0_opt = None;
+        for _ in 0..80 {
+            vt += 0.05;
+            v_gp.step(0.05, vt, &mut vp, &collider);
+            if let Some(pod) = v_gp
+                .render_entities()
+                .into_iter()
+                .find(|r| r.model.contains("v_spike"))
+            {
+                x0_opt = Some(pod.origin);
+                break;
+            }
+        }
+        let p0 = x0_opt.expect("vore pod spawned");
+        vt += 0.10;
+        v_gp.step(0.10, vt, &mut vp, &collider);
+        let p1 = v_gp
+            .render_entities()
+            .into_iter()
+            .find(|r| r.model.contains("v_spike"))
+            .expect("vore pod in flight")
+            .origin;
+        ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt() / 0.10
+    };
+    let v_classic = measure_vore_step("q1-classic-id1");
+    let v_mg3 = measure_vore_step("q1-rerelease-mg3");
+    let v_rr = measure_vore_step("q1-rerelease-id1");
+    assert!(
+        (v_classic - 350.0).abs() < 5.0,
+        "Classic NM Vore pod speed ~350, got {v_classic}"
+    );
+    assert!(
+        (v_mg3 - 285.0).abs() < 5.0,
+        "MG3 NM Vore pod speed ~285, got {v_mg3}"
+    );
+    assert!(
+        (v_rr - 250.0).abs() < 5.0,
+        "Rerelease NM Vore pod speed ~250, got {v_rr}"
+    );
+
+    // 7. Backpack SP weapon downgrade fix (`RankForWeapon` + underwater Lightning Gun protection)!
+    p_c.origin = [-200.0, 0.0, 24.0];
+    p_r.origin = [-200.0, 0.0, 24.0];
+    p_c.active_weapon_slot = 6; // Rocket Launcher (rank 6)
+    p_r.active_weapon_slot = 6; // Rocket Launcher
+    gp_c.spawn_dropped_backpack([-200.0, 0.0, 24.0], vec![AmmoPool::Q1Shells], 5, Some(1)); // Grunt Shotgun backpack
+    gp_r.spawn_dropped_backpack([-200.0, 0.0, 24.0], vec![AmmoPool::Q1Shells], 5, Some(1));
+    gp_c.step(0.05, 0.50, &mut p_c, &collider);
+    gp_r.step(0.05, 0.50, &mut p_r, &collider);
+    assert_eq!(
+        p_c.active_weapon_slot, 1,
+        "Classic Q1 SP backpack must downgrade Rocket Launcher -> Shotgun"
+    );
+    assert_eq!(
+        p_r.active_weapon_slot, 6,
+        "Q1 Rerelease SP backpack must NOT downgrade Rocket Launcher -> Shotgun"
+    );
+
+    // Underwater Lightning Gun backpack must NOT auto-switch on Rerelease!
+    p_r.active_weapon_slot = 2; // Super Shotgun (outranked by Lightning Gun slot 7 on dry land)
+    p_r.in_water = true;
+    p_r.waterlevel = 3;
+    gp_r.spawn_dropped_backpack([-200.0, 0.0, 24.0], vec![AmmoPool::Q1Cells], 15, Some(7)); // Lightning Gun backpack
+    gp_r.step(0.05, 0.55, &mut p_r, &collider);
+    assert_eq!(
+        p_r.active_weapon_slot, 2,
+        "Q1 Rerelease must NEVER auto-switch to Lightning Gun underwater"
+    );
+}
+
+/// Quake 2 Classic vs Rerelease weapons, Power Armor energy penalty & 2-cell floor,
+/// uncapped Ancient/Legacy Head overheal, full-blast shotgun surprise `2x` bonus,
+/// `0.2s` vs `0.75s`/`>=90` barrels, and monster Classic-vs-Rerelease parity.
+#[test]
+fn q2_classic_vs_rerelease_weapons_armor_surprise_barrels_and_monsters_parity() {
+    let collider = WorldCollider::empty();
+
+    // 1. Weapon spec parity: Rerelease CTF/LMCTF Grapple, Hyperblaster 1000 vs 1500, Plasma Beam 2 vs 1!
+    let w_ctf_r = weapon_specs_for_product("q2-rerelease-ctf", GameFamily::Q2);
+    let w_lmctf_r = weapon_specs_for_product("q2-rerelease-lmctf", GameFamily::Q2);
+    assert_eq!(w_ctf_r.len(), 21);
+    assert!(w_ctf_r.iter().any(|w| w.name == "GRAPPLE"));
+    assert!(w_lmctf_r.iter().any(|w| w.name == "GRAPPLE"));
+
+    let hb_c = weapon_specs_for_product("q2-classic-baseq2", GameFamily::Q2)
+        .iter()
+        .find(|w| w.name == "HYPERBLASTER")
+        .unwrap();
+    let hb_r = weapon_specs_for_product("q2-rerelease-baseq2", GameFamily::Q2)
+        .iter()
+        .find(|w| w.name == "HYPERBLASTER")
+        .unwrap();
+    assert_eq!(hb_c.projectile.unwrap().speed, 1000.0);
+    assert_eq!(hb_r.projectile.unwrap().speed, 1500.0);
+
+    let pb_c = weapon_specs_for_product("q2-classic-rogue", GameFamily::Q2)
+        .iter()
+        .find(|w| w.name == "PLASMA BEAM")
+        .unwrap();
+    let pb_r = weapon_specs_for_product("q2-rerelease-rogue", GameFamily::Q2)
+        .iter()
+        .find(|w| w.name == "PLASMA BEAM")
+        .unwrap();
+    assert_eq!(pb_c.ammo_cost, 2);
+    assert_eq!(pb_r.ammo_cost, 1);
+
+    // 2. Railgun: Classic `150` non-piercing single-target vs Rerelease `100` multi-entity piercing!
+    let rail_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "monster_gladiator"
+            "origin" "150 0 24"
+            "angle" "180"
+        }
+        {
+            "classname" "monster_gladiator"
+            "origin" "260 0 24"
+            "angle" "180"
+        }"#,
+        &[],
+    );
+    let mut rg_c = make_session(
+        &rail_world,
+        GameFamily::Q2,
+        "q2-classic-baseq2",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut rg_r = make_session(
+        &rail_world,
+        GameFamily::Q2,
+        "q2-rerelease-baseq2",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut pr_c = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let mut pr_r = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    // Wake both gladiators first so surprise 2x doesn't skew rail damage!
+    rg_c.step(0.05, 0.05, &mut pr_c, &collider);
+    rg_r.step(0.05, 0.05, &mut pr_r, &collider);
+    rg_c.step(0.05, 0.10, &mut pr_c, &collider);
+    rg_r.step(0.05, 0.10, &mut pr_r, &collider);
+    rg_c.give_all();
+    rg_r.give_all();
+    // Ammo caps: Rockets == 50 on Q2, Disruptor Rounds == 12 on Rerelease!
+    assert_eq!(rg_c.ammo[AmmoPool::Q2Rockets.index()], 50);
+    assert_eq!(rg_r.ammo[AmmoPool::Q2Rockets.index()], 50);
+    assert_eq!(rg_r.ammo[AmmoPool::Q2Disruptor.index()], 12);
+
+    pr_c.active_weapon_slot = weapon_specs_for_product("q2-classic-baseq2", GameFamily::Q2)
+        .iter()
+        .position(|w| w.name == "RAILGUN")
+        .unwrap();
+    pr_r.active_weapon_slot = weapon_specs_for_product("q2-rerelease-baseq2", GameFamily::Q2)
+        .iter()
+        .position(|w| w.name == "RAILGUN")
+        .unwrap();
+    assert!(rg_c.fire_weapon(&mut pr_c, &collider));
+    assert!(rg_r.fire_weapon(&mut pr_r, &collider));
+    let sc = rg_c.capture_save_json(&pr_c, "q2", "q2", "q2", "m");
+    let sr = rg_r.capture_save_json(&pr_r, "q2", "q2", "q2", "m");
+    assert_eq!(
+        sc["gameplay"]["enemies_health"][0].as_i64(),
+        Some(400 - 150),
+        "Classic Q2 SP Railgun must deal 150 damage to first target"
+    );
+    assert_eq!(
+        sc["gameplay"]["enemies_health"][1].as_i64(),
+        Some(400),
+        "Classic Q2 Railgun must NOT pierce through to second monster"
+    );
+    assert_eq!(
+        sr["gameplay"]["enemies_health"][0].as_i64(),
+        Some(400 - 100),
+        "Rerelease Q2 Railgun must deal 100 damage to first target"
+    );
+    assert_eq!(
+        sr["gameplay"]["enemies_health"][1].as_i64(),
+        Some(400 - 100),
+        "Rerelease Q2 Railgun MUST pierce through to second monster"
+    );
+
+    // 3. Chaingun `1 -> 2 -> 3` spin-up ramp & Rerelease SP Machinegun zero recoil climb!
+    let rr_specs = weapon_specs_for_product("q2-rerelease-baseq2", GameFamily::Q2);
+    pr_r.active_weapon_slot = rr_specs
+        .iter()
+        .position(|w| w.name == "MACHINEGUN")
+        .unwrap();
+    pr_r.punch_pitch = 0.0;
+    pr_r.fire_cooldown = 0.0;
+    assert!(rg_r.fire_weapon(&mut pr_r, &collider));
+    pr_r.fire_cooldown = 0.0;
+    assert!(rg_r.fire_weapon(&mut pr_r, &collider));
+    assert_eq!(
+        pr_r.punch_pitch, 0.0,
+        "Standard Q2 Rerelease SP Machinegun must have 0.0 recoil climb"
+    );
+
+    pr_r.active_weapon_slot = rr_specs.iter().position(|w| w.name == "CHAINGUN").unwrap();
+    pr_r.fire_cooldown = 0.0;
+    rg_r.ammo[AmmoPool::Q2Bullets.index()] = 100;
+    assert!(rg_r.fire_weapon(&mut pr_r, &collider)); // spin 1 -> 1 bullet (99 left)
+    assert_eq!(rg_r.ammo[AmmoPool::Q2Bullets.index()], 99);
+    pr_r.fire_cooldown = 0.0;
+    assert!(rg_r.fire_weapon(&mut pr_r, &collider)); // spin 2 -> 2 bullets (97 left)
+    assert_eq!(rg_r.ammo[AmmoPool::Q2Bullets.index()], 97);
+    pr_r.fire_cooldown = 0.0;
+    assert!(rg_r.fire_weapon(&mut pr_r, &collider)); // spin 3 -> 3 bullets (94 left)
+    assert_eq!(rg_r.ammo[AmmoPool::Q2Bullets.index()], 94);
+
+    // 4. Disruptor Rerelease 6x20 = 120 DoT + auto-gib vs Classic Rogue 135 instant!
+    let dis_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "monster_berserk"
+            "origin" "120 0 24"
+        }"#,
+        &[],
+    );
+    let mut dc = make_session(
+        &dis_world,
+        GameFamily::Q2,
+        "q2-classic-rogue",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut dr = make_session(
+        &dis_world,
+        GameFamily::Q2,
+        "q2-rerelease-rogue",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut pd_c = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let mut pd_r = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    dc.step(0.05, 0.05, &mut pd_c, &collider); // wake berserk (240 HP)
+    dr.step(0.05, 0.05, &mut pd_r, &collider);
+    dc.give_all();
+    dr.give_all();
+    assert_eq!(dc.ammo[AmmoPool::Q2Disruptor.index()], 100);
+    assert_eq!(dr.ammo[AmmoPool::Q2Disruptor.index()], 12);
+    let c_dis_slot = weapon_specs_for_product("q2-classic-rogue", GameFamily::Q2)
+        .iter()
+        .position(|w| w.name == "DISRUPTOR")
+        .unwrap();
+    let r_dis_slot = weapon_specs_for_product("q2-rerelease-rogue", GameFamily::Q2)
+        .iter()
+        .position(|w| w.name == "DISRUPTOR")
+        .unwrap();
+    pd_c.active_weapon_slot = c_dis_slot;
+    pd_r.active_weapon_slot = r_dis_slot;
+    assert!(dc.fire_weapon(&mut pd_c, &collider));
+    assert!(dr.fire_weapon(&mut pd_r, &collider));
+    dc.step(0.15, 0.20, &mut pd_c, &collider); // impact!
+    dr.step(0.15, 0.20, &mut pd_r, &collider); // impact -> starts 6x20 DoT!
+    let hp_c_hit = dc.capture_save_json(&pd_c, "q2", "q2", "q2", "m")["gameplay"]["enemies_health"]
+        [0]
+    .as_i64()
+    .unwrap();
+    assert_eq!(
+        hp_c_hit,
+        240 - 135,
+        "Classic Rogue Disruptor must deal 135 instant"
+    );
+    for step_i in 1..=14 {
+        dr.step(0.05, 0.20 + step_i as f64 * 0.05, &mut pd_r, &collider);
+    }
+    let hp_r_dot = dr.capture_save_json(&pd_r, "q2", "q2", "q2", "m")["gameplay"]["enemies_health"]
+        [0]
+    .as_i64()
+    .unwrap();
+    assert_eq!(
+        hp_r_dot,
+        240 - 120,
+        "Rerelease Disruptor must deal 6x20 = 120 DoT total"
+    );
+
+    // 5. Trap: Classic `3.2s` cook-in-hand vs Rerelease `5.0s` hold without exploding in hand!
+    dc.health = 100;
+    dr.health = 100;
+    let mut tx = make_session(
+        &dis_world,
+        GameFamily::Q2,
+        "q2-classic-xatrix",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut px = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    tx.give_all();
+    tx.health = 100;
+    tx.armor = 50;
+    tx.armor_type = 0.30; // Jacket armor keeps player alive (`13` HP) so SP auto-respawn doesn't reset health to 100!
+    tx.power_shield_active = false;
+    tx.power_screen_active = false;
+    let traps_before = tx.ammo[AmmoPool::Q2Trap.index()];
+    assert!(tx.start_cook_throwable(true));
+    for s in 1..=34 {
+        tx.step(0.10, s as f64 * 0.10, &mut px, &collider); // 3.4s > 3.2s -> Classic Trap explodes in hand!
+    }
+    assert_eq!(tx.ammo[AmmoPool::Q2Trap.index()], traps_before - 1);
+    assert!(
+        tx.health < 100,
+        "Classic Xatrix Trap must explode in hand when cooked past 3.2s"
+    );
+
+    dr.health = 100;
+    assert!(dr.start_cook_throwable(true));
+    dr.step(4.5, 6.0, &mut pd_r, &collider); // 4.5s -> Rerelease Trap still held safely!
+    assert_eq!(
+        dr.health, 100,
+        "Rerelease Trap must NOT explode in hand at 4.5s"
+    );
+    dr.step(1.0, 7.0, &mut pd_r, &collider); // > 5.0s -> auto-throws instead of blowing up player!
+    assert_eq!(
+        dr.health, 100,
+        "Rerelease Trap held 5.0s must never explode in player's hand"
+    );
+
+    // 6. `CheckPowerArmor`: energy weapon penalty (halved cell capacity + doubled cell drain)
+    //    & Rerelease minimum `2`-cell Power Shield drain!
+    dr.health = 100;
+    dr.armor = 0;
+    dr.power_shield_active = true;
+    dr.ammo[AmmoPool::Q2Cells.index()] = 10;
+    dr.apply_player_damage_energy(30, None, &mut pd_r);
+    assert_eq!(
+        dr.ammo[AmmoPool::Q2Cells.index()],
+        0,
+        "Power Shield against 30 energy dmg with 10 cells must drain all 10 cells (5 effective * 2 = 10 dmg saved)"
+    );
+    assert_eq!(dr.health, 80);
+
+    dr.health = 100;
+    dr.power_shield_active = true;
+    dr.ammo[AmmoPool::Q2Cells.index()] = 10;
+    dr.apply_player_damage_from(2, None, &mut pd_r);
+    assert_eq!(
+        dr.ammo[AmmoPool::Q2Cells.index()],
+        8,
+        "Rerelease Power Shield must drain minimum 2 cells on positive absorbed hit"
+    );
+
+    // 7. `item_legacy_head` Rerelease uncapped `+5` overheal above Megahealth (`150 -> 155`)!
+    let head_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "item_legacy_head"
+            "origin" "0 0 24"
+        }"#,
+        &[],
+    );
+    let mut hg = make_session(
+        &head_world,
+        GameFamily::Q2,
+        "q2-rerelease-baseq2",
+        "deathmatch",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut hp_pl = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    hg.health = 150; // Megahealth overheal!
+    hg.step(0.05, 0.05, &mut hp_pl, &collider);
+    assert_eq!(hg.max_health_bonus, 5);
+    assert_eq!(
+        hg.health, 155,
+        "Rerelease item_legacy_head must add +5 uncapped on top of Megahealth overheal"
+    );
+
+    // 8. Surprise `2x` shotgun bonus: Q2 Shotgun fires 12 pellets * 4 dmg:
+    //    Classic grants `2x` on 1st pellet ONLY (`8 + 11*4 = 52`)
+    //    vs Rerelease grants `2x` on ALL 12 pellets (`12*8 = 96`)!
+    let sg_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "monster_tank"
+            "origin" "64 0 24"
+            "angle" "0"
+        }"#,
+        &[],
+    );
+    let mut sg_c = make_session(
+        &sg_world,
+        GameFamily::Q2,
+        "q2-classic-baseq2",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut sg_r = make_session(
+        &sg_world,
+        GameFamily::Q2,
+        "q2-rerelease-baseq2",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut ps_c = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let mut ps_r = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    sg_c.give_all();
+    sg_r.give_all();
+    ps_c.active_weapon_slot = weapon_specs_for_product("q2-classic-baseq2", GameFamily::Q2)
+        .iter()
+        .position(|w| w.name == "SHOTGUN")
+        .unwrap();
+    ps_r.active_weapon_slot = rr_specs.iter().position(|w| w.name == "SHOTGUN").unwrap();
+    assert!(sg_c.fire_weapon(&mut ps_c, &collider));
+    assert!(sg_r.fire_weapon(&mut ps_r, &collider));
+    let tank_c = sg_c.capture_save_json(&ps_c, "q2", "q2", "q2", "m")["gameplay"]["enemies_health"]
+        [0]
+    .as_i64()
+    .unwrap();
+    let tank_r = sg_r.capture_save_json(&ps_r, "q2", "q2", "q2", "m")["gameplay"]["enemies_health"]
+        [0]
+    .as_i64()
+    .unwrap();
+    assert_eq!(
+        750 - tank_c,
+        52,
+        "Classic Q2 Shotgun surprise hit must double ONLY pellet #1 (52 total)"
+    );
+    assert_eq!(
+        750 - tank_r,
+        96,
+        "Rerelease Q2 Shotgun surprise hit must double ALL 12 pellets (96 total)"
+    );
+
+    // 9. Q2 Barrels (`0.2s` Classic vs `0.75s` Rerelease burn / `0.0s` instant when single hit >= 90),
+    //    `gladb` (`800` vs `250`), `turret` (`240` vs `50`), 0-dmg `flyer` death vs 50-dmg `kamikaze`,
+    //    Q2 `monster_shambler` `1.0x` explosion dmg, and `trigger_health_relay`!
+    let mix_q2_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "monster_gladb"
+            "origin" "400 100 24"
+        }
+        {
+            "classname" "monster_turret"
+            "origin" "400 200 24"
+        }
+        {
+            "classname" "monster_flyer"
+            "origin" "48 0 24"
+        }
+        {
+            "classname" "misc_explobox"
+            "origin" "160 -80 24"
+        }"#,
+        &[],
+    );
+    let mut mq_c = GameplaySession::from_decoded_mixed_full(
+        &mix_q2_world,
+        GameFamily::Q2,
+        GameFamily::Q2,
+        "q2-classic-xatrix",
+        &HashMap::new(),
+        GameFamily::Q2,
+        "q2-classic-rogue",
+        GameFamily::Q2,
+        &[],
+        "singleplayer",
+        0,
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut mq_r = GameplaySession::from_decoded_mixed_full(
+        &mix_q2_world,
+        GameFamily::Q2,
+        GameFamily::Q2,
+        "q2-rerelease-baseq2",
+        &HashMap::new(),
+        GameFamily::Q2,
+        "q2-rerelease-baseq2",
+        GameFamily::Q2,
+        &[],
+        "singleplayer",
+        0,
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut pm_c = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let mut pm_r = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    let mc_snap = mq_c.capture_save_json(&pm_c, "q2", "q2", "q2", "m");
+    let mr_snap = mq_r.capture_save_json(&pm_r, "q2", "q2", "q2", "m");
+    assert_eq!(mc_snap["gameplay"]["enemies_health"][0].as_i64(), Some(800)); // Classic gladb
+    assert_eq!(mr_snap["gameplay"]["enemies_health"][0].as_i64(), Some(250)); // Rerelease gladb
+    assert_eq!(mc_snap["gameplay"]["enemies_health"][1].as_i64(), Some(240)); // Classic turret
+    assert_eq!(mr_snap["gameplay"]["enemies_health"][1].as_i64(), Some(50)); // Rerelease turret
+
+    // Kill flyer right next to player (`48u` away): `BossExplode` / flyer explosion must deal 0 splash damage!
+    mq_r.give_all();
+    mq_r.health = 100;
+    pm_r.active_weapon_slot = weapon_specs_for_product("q2-rerelease-baseq2", GameFamily::Q2)
+        .iter()
+        .position(|w| w.name == "RAILGUN")
+        .unwrap(); // Railgun -> kills 50 HP flyer instantly
+    assert!(mq_r.fire_weapon(&mut pm_r, &collider));
+    assert_eq!(
+        mq_r.health, 100,
+        "Killing monster_flyer at close range must deal ZERO death-explosion splash damage"
+    );
+
+    // Shoot barrel with Shotgun (`44` dmg >= 10 HP barrel, < 90 dmg threshold):
+    // Classic explodes at 0.2s (`<= 0.30s`), Rerelease burns for 0.75s!
+    mq_c.give_all();
+    pm_c.yaw = (-80.0f32).atan2(160.0).to_degrees();
+    pm_c.active_weapon_slot = weapon_specs_for_product("q2-classic-rogue", GameFamily::Q2)
+        .iter()
+        .position(|w| w.name == "SHOTGUN")
+        .unwrap();
+    mq_c.pending_sounds.clear();
+    assert!(mq_c.fire_weapon(&mut pm_c, &collider));
+    mq_c.step(0.30, 0.30, &mut pm_c, &collider); // 0.30s >= 0.20s -> Classic barrel already exploded!
+    assert!(
+        mq_c.pending_sounds
+            .iter()
+            .any(|s| s.path == "weapons/rocklx1a.wav"),
+        "Classic Q2 barrel must explode after 0.2s delay"
+    );
+
+    pm_r.yaw = (-80.0f32).atan2(160.0).to_degrees();
+    pm_r.active_weapon_slot = rr_specs.iter().position(|w| w.name == "SHOTGUN").unwrap();
+    pm_r.fire_cooldown = 0.0;
+    mq_r.pending_sounds.clear();
+    assert!(mq_r.fire_weapon(&mut pm_r, &collider));
+    mq_r.step(0.30, 0.30, &mut pm_r, &collider); // 0.30s < 0.75s -> still burning!
+    assert!(
+        !mq_r
+            .pending_sounds
+            .iter()
+            .any(|s| s.path == "weapons/rocklx1a.wav"),
+        "Q2 Rerelease barrel killed by <90 dmg must burn for 0.75s before exploding"
+    );
+    mq_r.step(0.50, 0.80, &mut pm_r, &collider); // 0.80s >= 0.75s -> explodes!
+    assert!(
+        mq_r.pending_sounds
+            .iter()
+            .any(|s| s.path == "weapons/rocklx1a.wav"),
+        "Q2 Rerelease barrel must explode at 0.75s"
     );
 }

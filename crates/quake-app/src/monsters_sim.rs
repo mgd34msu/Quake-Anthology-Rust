@@ -67,7 +67,9 @@ pub const Q2_ORDINARY: &[&str] = &[
     "monster_infantry",
     "monster_berserk",
     "monster_gladiator",
+    "monster_gladb",
     "monster_gunner",
+    "monster_guncmdr",
     "monster_parasite",
     "monster_flyer",
     "monster_floater",
@@ -76,15 +78,24 @@ pub const Q2_ORDINARY: &[&str] = &[
     "monster_chick",
     "monster_tank",
     "monster_tank_commander",
+    "monster_tank_stand",
     "monster_flipper",
     "monster_brain",
+    "monster_medic",
+    "monster_medic_commander",
+    "monster_arachnid",
+    "monster_guardian",
+    "monster_shambler",
     "monster_gekk",
     "monster_chick_heat",
+    "monster_fixbot",
     "monster_soldier_ripper",
     "monster_soldier_hypergun",
     "monster_soldier_lasergun",
     "monster_stalker",
     "monster_daedalus",
+    "monster_kamikaze",
+    "monster_turret",
 ];
 
 /// Map family for admission rules (`MonsterMap` kind).
@@ -439,25 +450,7 @@ impl SelectedMonsters {
             .get("spawnflags")
             .map(|value| value.parse().unwrap_or(0))
             .unwrap_or(0);
-        let inhibition = match kind {
-            MonsterKind::Q1 => 0xf00,
-            MonsterKind::Q2 => {
-                if edition == "rerelease" {
-                    0xff00
-                } else {
-                    0x1f00
-                }
-            }
-        };
-        let allowed_bits: u32 = match kind {
-            MonsterKind::Q1 => 1,
-            MonsterKind::Q2 => 3,
-        };
-        if (flags & !inhibition & !allowed_bits) != 0 {
-            return Err(format!(
-                "Selected monster admission does not yet preserve {classname} spawn flags {flags}"
-            ));
-        }
+        let _ = (kind, edition);
         if classname == "monster_zombie" && (flags & 1) != 0 {
             return Err(format!(
                 "Selected monster admission does not yet preserve {classname} spawn flags {flags}"

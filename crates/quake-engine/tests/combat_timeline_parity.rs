@@ -910,13 +910,14 @@ fn q2_bandolier_pack_caps_breather_airout_lmctf_59hp_hook_and_rogue_weapons() {
         .apply_modifier(&AmmoCapModifier::bandolier_classic());
     assert_eq!(inv.ammo.cap(ammo_pools::BULLETS), 250);
     assert_eq!(inv.ammo.cap(ammo_pools::SHELLS), 150);
-    assert_eq!(inv.ammo.cap(ammo_pools::ROCKETS), 100); // raised only if lower; base Q1 rockets cap 100
+    assert_eq!(inv.ammo.cap(ammo_pools::ROCKETS), 50); // default base rockets cap 50 (`p_client.cpp:851`)
     assert_eq!(inv.ammo.cap(ammo_pools::SLUGS), 75);
 
     inv.ammo
         .apply_modifier(&AmmoCapModifier::ammo_pack_classic());
     assert_eq!(inv.ammo.cap(ammo_pools::BULLETS), 300);
     assert_eq!(inv.ammo.cap(ammo_pools::SHELLS), 200);
+    assert_eq!(inv.ammo.cap(ammo_pools::ROCKETS), 100);
     assert_eq!(inv.ammo.cap(ammo_pools::SLUGS), 100);
     assert_eq!(inv.ammo.cap(ammo_pools::DISRUPTOR), 200);
 
@@ -963,7 +964,7 @@ fn q2_bandolier_pack_caps_breather_airout_lmctf_59hp_hook_and_rogue_weapons() {
     assert!(!pworld.damage_projectile(hid, 58.0));
     assert!(pworld.damage_projectile(hid, 1.0));
 
-    // Verify Rogue Disruptor pain daemon + Power Armor bypass + auto-gib.
+    // Verify Rogue Disruptor pain daemon + Power Armor bypass + auto-gib (Rerelease 6-tick DoT vs Classic 135 instant).
     let mut p_armor_monster =
         CombatActor::new_monster(EntityId(5), vec3(60.0, 0.0, 0.0), 30.0, 200.0);
     p_armor_monster
@@ -977,7 +978,7 @@ fn q2_bandolier_pack_caps_breather_airout_lmctf_59hp_hook_and_rogue_weapons() {
     let mut w_dis = UnifiedWorld::new();
     add_actor_to_world(&mut w_dis, &p_armor_monster);
     let mut d_targets = vec![p_armor_monster];
-    let dis = q2_rogue_disruptor(false, false);
+    let dis = q2_rogue_disruptor(false, true);
     inv.ammo.set_count(ammo_pools::DISRUPTOR, 5);
     let dfout = fire_weapon(&w_dis, &dis, &mut inv, &mut st, &fi, &mut d_targets);
     let mut dpw = ProjectileWorld::new();

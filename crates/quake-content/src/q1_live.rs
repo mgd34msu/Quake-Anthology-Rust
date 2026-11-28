@@ -255,11 +255,37 @@ fn door_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(),
     let Some(key) = lock_key(spawnflags) else {
         return Ok(());
     };
-    // Inventory consumption (`host.inventory.consume`) has no seam on
-    // `Q1FoundationHost`: a keyed door reports the need and stays
-    // locked (fail closed) until the orchestrator wires inventory.
-    key_message(game, token, other, key);
-    Ok(())
+    if crate::q1_spawns2::inv_count(game, other, key) <= 0 {
+        key_message(game, token, other, key);
+        return Ok(());
+    }
+    crate::q1_spawns2::inv_give(game, other, key, -1);
+    let world_type = game
+        .entity(token)
+        .map(|e| e.number("worldtype") as i32)
+        .unwrap_or(0);
+    sound(game, token, crate::q1_doors::key_use_sound(world_type));
+    // `door_touch` clears touch on this door and the next door in the link ring.
+    let ring = game
+        .entity(master)
+        .map(|e| e.door_group.clone())
+        .unwrap_or_default();
+    let next_door = if ring.is_empty() {
+        None
+    } else {
+        let index = ring.iter().position(|&d| d == token).unwrap_or(0);
+        ring.get(crate::q1_doors::door_touch_next_index(index, ring.len()))
+            .copied()
+    };
+    if let Some(actor) = game.entity_mut(token) {
+        actor.touch = None;
+    }
+    if let Some(next_token) = next_door {
+        if let Some(actor) = game.entity_mut(next_token) {
+            actor.touch = None;
+        }
+    }
+    door_use(game, master, Some(other))
 }
 
 fn button_sound_index(sounds: i32) -> usize {
@@ -319,10 +345,15 @@ fn button_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(
             key_message(game, token, other, key);
             return Ok(());
         }
-        // Consume key unless BUTTON_KEY_ALWAYS_REQUIRED (flag 64) is set.
-        if (spawnflags & 64) == 0 {
+        // Consume key unless BUTTON_KEY_ALWAYS_REQUIRED (flag 32) is set.
+        if (spawnflags & 32) == 0 {
             crate::q1_spawns2::inv_give(game, other, key, -1);
         }
+        let world_type = game
+            .entity(token)
+            .map(|e| e.number("worldtype") as i32)
+            .unwrap_or(0);
+        sound(game, token, crate::q1_doors::key_use_sound(world_type));
     }
     button_fire(game, token, Some(other))
 }
@@ -401,17 +432,20 @@ fn secret_fire(
             0,
             [0.0, 0.0, 0.0],
         ));
-    let _ = (mangle, bounds_min, bounds_max);
-    // `makeVectors` is host-side in TS; use the movedir-free fallback:
-    // vertical secret doors travel on z, sideways on x.
+    let basis = basis_from_angles(mangle);
+    let size = vsub(bounds_max, bounds_min);
     let width = num(game, token, "t_width");
     let length = num(game, token, "t_length");
-    let dest1 = if (spawnflags & 4) != 0 {
-        vadd(pos1, [0.0, 0.0, -if width != 0.0 { width } else { 64.0 }])
-    } else {
-        vadd(pos1, [if width != 0.0 { width } else { 64.0 }, 0.0, 0.0])
-    };
-    let dest2 = vadd(dest1, [0.0, if length != 0.0 { length } else { 64.0 }, 0.0]);
+    let (dest1, dest2) = crate::q1_doors::secret_dest(
+        pos1,
+        basis.right,
+        basis.up,
+        basis.forward,
+        spawnflags,
+        width,
+        length,
+        size,
+    );
     if let Some(actor) = game.entity_mut(token) {
         actor.dest1 = dest1;
         actor.dest2 = dest2;
@@ -1929,12 +1963,12 @@ fn lightning_live(game: &mut Q1EntityServices, player: u64, cells: i32) -> Resul
         wall_end,
         vscale(forward, crate::q1_weapons2::LIGHTNING_EXTENSION),
     );
-    let delta = vsub(end, entity.origin);
+    let delta = vnormalize(vsub(end, start));
     let (side, neg) = crate::q1_weapons2::lightning_sides(delta);
     let offsets = [[0.0, 0.0, 0.0], side, neg];
     let mut hit: Vec<u64> = Vec::new();
     for offset in offsets {
-        let s = vadd(entity.origin, offset);
+        let s = vadd(start, offset);
         let e = vadd(end, offset);
         let trace = game.trace(s, e, Some(player), true);
         if let Some(target) = trace.actor {

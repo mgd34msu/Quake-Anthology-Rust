@@ -279,6 +279,12 @@ impl LiveMonsterWorldRegistry {
         let slot = game.entity(token).map(|e| e.slot).unwrap_or(0);
         let mut driver = MonsterDriver::new(slot, &classname, origin, &self.prefix)?;
         driver.skill = game.skill;
+        driver.edition_rerelease = game.edition_rerelease;
+        let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
+        if driver.species == "zombie" && (spawnflags & 1) != 0 {
+            driver.movement_flags |= 1;
+        }
+        game.total_monsters += driver.total_monsters_count();
         let mut host_guard = SharedMonsterHost(self.host.clone_for_driver());
         let _ = driver.spawn(&mut host_guard);
         if let Some(actor) = game.entity_mut(token) {

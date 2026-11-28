@@ -87,7 +87,7 @@ pub const TANK_STAND_EFFECT_COLOR: i32 = 0;
 // projection and gib spawning stay host-bound.
 // ---------------------------------------------------------------------------
 
-use crate::q2_foundation::{Q2MonsterDefinition, TANK_BOUNDS_MAX, TANK_BOUNDS_MIN};
+use crate::q2_foundation::{Q2MonsterDefinition, TANK_BOUNDS_MIN};
 use crate::q2_foundation_muzzle::muzzle_offset;
 use crate::q2_gibs::GibOptions;
 use crate::q2_live_callbacks::gib_spawn_plan;
@@ -392,6 +392,9 @@ pub fn is_live(classname: &str) -> bool {
 /// [`crate::q2_foundation::TANK_BOUNDS_*`]; the rerelease `moves`
 /// table and `blocked` dispatch live in the battle/execute layer,
 /// not in the row.
+/// Rerelease tank top bound (`rerelease/m_tank.cpp`: `{32, 32, 64}`).
+pub const TANK_RR_BOUNDS_MAX: [f64; 3] = [32.0, 32.0, 64.0];
+
 pub fn tank_definition() -> Q2MonsterDefinition {
     Q2MonsterDefinition {
         classname: TANK_CLASSNAME,
@@ -401,7 +404,7 @@ pub fn tank_definition() -> Q2MonsterDefinition {
         gib_health: TANK_GIB,
         mass: TANK_MASS,
         bounds_min: TANK_BOUNDS_MIN,
-        bounds_max: TANK_BOUNDS_MAX,
+        bounds_max: TANK_RR_BOUNDS_MAX,
         scale: TANK_SCALE,
         initial_move: "tank_move_stand",
         has_melee: true,

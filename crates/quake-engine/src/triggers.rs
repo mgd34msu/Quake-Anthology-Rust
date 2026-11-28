@@ -204,8 +204,11 @@ pub struct BreakableEntity {
     /// Explosion damage on destruction (`0.0` default for `func_explosive` per `g_misc.c:760`!).
     pub explosion_damage: f32,
     pub explosion_radius: f32,
-    /// Chain explosion delay (`0.2s` for Q2 `misc_explobox` per `g_misc.c:966`).
+    /// Chain explosion delay (`0.2s` Classic Q2, `0.3s` Q1 Rerelease, `0.75s` Q2 Rerelease).
     pub explode_delay_secs: f32,
+    /// Optional single-hit damage threshold that bypasses `explode_delay_secs` for instant detonation
+    /// (`Some(90.0)` in Q2 Rerelease `g_misc.cpp:1154`).
+    pub instant_explode_damage_threshold: Option<f32>,
     pub pending_explode_at: Option<f32>,
     pub shootable: bool,
     pub pushable: bool,
@@ -234,6 +237,7 @@ impl BreakableEntity {
             explosion_damage: 160.0,
             explosion_radius: 200.0,
             explode_delay_secs: 0.0,
+            instant_explode_damage_threshold: None,
             pending_explode_at: None,
             shootable: true,
             pushable: false,
@@ -242,6 +246,16 @@ impl BreakableEntity {
             trigger_spawn: false,
             destroyed: false,
             damage_threshold: 0,
+        }
+    }
+
+    /// Exact Q1 Rerelease `misc_explobox` (`quake-rerelease-qc/quakec/misc.qc:252-294`):
+    /// `0.3s` chain detonation delay (`barrel_detonate`) and `MOVETYPE_PUSH` (`pushable: true`).
+    pub fn q1_explobox_rerelease(id: EntityId, origin: Vec3) -> Self {
+        Self {
+            explode_delay_secs: 0.3,
+            pushable: true,
+            ..Self::q1_explobox(id, origin)
         }
     }
 
@@ -269,6 +283,7 @@ impl BreakableEntity {
             explosion_damage: dmg,
             explosion_radius: dmg + 40.0,
             explode_delay_secs: 0.2,
+            instant_explode_damage_threshold: None,
             pending_explode_at: None,
             shootable: true,
             pushable: true,
@@ -277,6 +292,21 @@ impl BreakableEntity {
             trigger_spawn: false,
             destroyed: false,
             damage_threshold: 0,
+        }
+    }
+
+    /// Exact Q2 Rerelease `misc_explobox` (`quake2-rerelease-dll/rerelease/g_misc.cpp:1147-1223`):
+    /// `0.75s` `barrel_burn` delay unless `damage >= 90` (rockets/rail/explosions detonate immediately!).
+    pub fn q2_explobox_rerelease(
+        id: EntityId,
+        origin: Vec3,
+        health_override: Option<i32>,
+        dmg_override: Option<f32>,
+    ) -> Self {
+        Self {
+            explode_delay_secs: 0.75,
+            instant_explode_damage_threshold: Some(90.0),
+            ..Self::q2_explobox(id, origin, health_override, dmg_override)
         }
     }
 
@@ -309,6 +339,7 @@ impl BreakableEntity {
             explosion_damage: dmg,
             explosion_radius: if dmg > 0.0 { dmg + 40.0 } else { 0.0 },
             explode_delay_secs: 0.0,
+            instant_explode_damage_threshold: None,
             pending_explode_at: None,
             shootable,
             pushable: false,
@@ -343,6 +374,7 @@ impl BreakableEntity {
             explosion_damage: 0.0,
             explosion_radius: 0.0,
             explode_delay_secs: 0.0,
+            instant_explode_damage_threshold: None,
             pending_explode_at: None,
             shootable: true,
             pushable: false,
@@ -963,6 +995,9 @@ pub struct TriggerWorld {
     pub corpses: CorpseQueue,
     pub lightstyles: Vec<String>,
     pub sim_time: f32,
+    /// Classic `id1` `SUB_UseTargets` early `return` after `killtarget` (`progs106/subs.qc:245-255`):
+    /// when `true`, an entity with a non-empty `killtarget` removes matching entities and skips firing `target`.
+    pub killtarget_skips_target: bool,
 }
 
 impl Default for TriggerWorld {
@@ -981,7 +1016,25 @@ impl TriggerWorld {
             corpses: CorpseQueue::default(),
             lightstyles: vec!["m".to_string(); 64],
             sim_time: 0.0,
+            killtarget_skips_target: false,
         }
+    }
+
+    pub fn with_killtarget_skips_target(mut self, enabled: bool) -> Self {
+        self.killtarget_skips_target = enabled;
+        self
+    }
+
+    /// Removes all triggers, targets, and breakables whose `targetname` matches `killtarget`.
+    pub fn remove_by_targetname(&mut self, killtarget: &str) {
+        if killtarget.is_empty() {
+            return;
+        }
+        self.triggers
+            .retain(|tr| tr.targetname.as_deref() != Some(killtarget));
+        self.targets.retain(|tgt| tgt.targetname != killtarget);
+        self.breakables
+            .retain(|br| br.targetname.as_deref() != Some(killtarget));
     }
 
     pub fn add_trigger(&mut self, tr: TriggerEntity) {
@@ -1032,15 +1085,20 @@ impl TriggerWorld {
         let Some(br) = self.breakables.iter_mut().find(|b| b.id == breakable_id) else {
             return false;
         };
-        if br.destroyed || !br.shootable || damage < br.damage_threshold {
+        if br.destroyed
+            || !br.shootable
+            || br.pending_explode_at.is_some()
+            || damage < br.damage_threshold
+        {
             return false;
         }
         br.health -= damage;
         if br.health <= 0 {
-            if br.explode_delay_secs > 0.0 {
-                if br.pending_explode_at.is_none() {
-                    br.pending_explode_at = Some(now + br.explode_delay_secs);
-                }
+            let instant_detonate = br
+                .instant_explode_damage_threshold
+                .is_some_and(|thr| (damage as f32) >= thr);
+            if br.explode_delay_secs > 0.0 && !instant_detonate {
+                br.pending_explode_at = Some(now + br.explode_delay_secs);
             } else {
                 let center = br.center();
                 let dmg = br.explosion_damage;
@@ -1078,6 +1136,8 @@ impl TriggerWorld {
         let mut chained_targets: Vec<(EntityId, String)> = Vec::new();
         let mut chained_kills: Vec<(EntityId, String)> = Vec::new();
 
+        let skip_target_on_kill = self.killtarget_skips_target;
+
         // 1. Triggers matching targetname (`trigger_relay`, `trigger_counter`, `trigger_hurt`, targeted `trigger_teleport`)
         for tr in &mut self.triggers {
             if tr.targetname.as_deref() != Some(targetname) {
@@ -1092,11 +1152,16 @@ impl TriggerWorld {
                             sound: Some("misc/talk.wav"),
                         });
                     }
-                    if let Some(ref t) = tr.target {
-                        chained_targets.push((tr.id, t.clone()));
-                    }
+                    let has_kt = tr.killtarget.as_deref().is_some_and(|s| !s.is_empty());
                     if let Some(ref kt) = tr.killtarget {
-                        chained_kills.push((tr.id, kt.clone()));
+                        if !kt.is_empty() {
+                            chained_kills.push((tr.id, kt.clone()));
+                        }
+                    }
+                    if !(skip_target_on_kill && has_kt) {
+                        if let Some(ref t) = tr.target {
+                            chained_targets.push((tr.id, t.clone()));
+                        }
                     }
                 }
                 TriggerKind::Counter { remaining, style } => {
@@ -1126,11 +1191,16 @@ impl TriggerWorld {
                         });
                     }
                     if *remaining == 0 {
-                        if let Some(ref t) = tr.target {
-                            chained_targets.push((tr.id, t.clone()));
-                        }
+                        let has_kt = tr.killtarget.as_deref().is_some_and(|s| !s.is_empty());
                         if let Some(ref kt) = tr.killtarget {
-                            chained_kills.push((tr.id, kt.clone()));
+                            if !kt.is_empty() {
+                                chained_kills.push((tr.id, kt.clone()));
+                            }
+                        }
+                        if !(skip_target_on_kill && has_kt) {
+                            if let Some(ref t) = tr.target {
+                                chained_targets.push((tr.id, t.clone()));
+                            }
                         }
                     }
                 }
@@ -1450,25 +1520,31 @@ impl TriggerWorld {
                         sound: Some("misc/talk.wav"),
                     });
                 }
-                if let Some(ref t) = tgt.target {
-                    chained_targets.push((tgt.id, t.clone()));
-                }
+                let has_kt = tgt.killtarget.as_deref().is_some_and(|s| !s.is_empty());
                 if let Some(ref kt) = tgt.killtarget {
-                    chained_kills.push((tgt.id, kt.clone()));
+                    if !kt.is_empty() {
+                        chained_kills.push((tgt.id, kt.clone()));
+                    }
+                }
+                if !(skip_target_on_kill && has_kt) {
+                    if let Some(ref t) = tgt.target {
+                        chained_targets.push((tgt.id, t.clone()));
+                    }
                 }
             }
         }
 
+        for (src, kt) in chained_kills {
+            self.remove_by_targetname(&kt);
+            events.push(WorldTriggerEvent::KillTarget {
+                source: src,
+                killtarget: kt,
+            });
+        }
         for (src, t) in chained_targets {
             events.push(WorldTriggerEvent::FireTarget {
                 source: src,
                 target: t,
-            });
-        }
-        for (src, kt) in chained_kills {
-            events.push(WorldTriggerEvent::KillTarget {
-                source: src,
-                killtarget: kt,
             });
         }
     }
@@ -1481,13 +1557,24 @@ impl TriggerWorld {
         let mut events = Vec::new();
         let mut auto_fire_names: Vec<(EntityId, String)> = Vec::new();
 
+        let skip_target_on_kill = self.killtarget_skips_target;
+        let mut step_kills: Vec<(EntityId, String)> = Vec::new();
+
         // 1. Evaluate `trigger_always` and `target_crosslevel_target`
         for tr in &mut self.triggers {
             if let TriggerKind::Always { fired } = &mut tr.kind {
                 if !*fired {
                     *fired = true;
-                    if let Some(ref t) = tr.target {
-                        auto_fire_names.push((tr.id, t.clone()));
+                    let has_kt = tr.killtarget.as_deref().is_some_and(|s| !s.is_empty());
+                    if let Some(ref kt) = tr.killtarget {
+                        if !kt.is_empty() {
+                            step_kills.push((tr.id, kt.clone()));
+                        }
+                    }
+                    if !(skip_target_on_kill && has_kt) {
+                        if let Some(ref t) = tr.target {
+                            auto_fire_names.push((tr.id, t.clone()));
+                        }
                     }
                 }
             }
@@ -1509,14 +1596,16 @@ impl TriggerWorld {
                             sound: Some("misc/talk.wav"),
                         });
                     }
-                    if let Some(ref t) = tgt.target {
-                        auto_fire_names.push((tgt.id, t.clone()));
-                    }
+                    let has_kt = tgt.killtarget.as_deref().is_some_and(|s| !s.is_empty());
                     if let Some(ref kt) = tgt.killtarget {
-                        events.push(WorldTriggerEvent::KillTarget {
-                            source: tgt.id,
-                            killtarget: kt.clone(),
-                        });
+                        if !kt.is_empty() {
+                            step_kills.push((tgt.id, kt.clone()));
+                        }
+                    }
+                    if !(skip_target_on_kill && has_kt) {
+                        if let Some(ref t) = tgt.target {
+                            auto_fire_names.push((tgt.id, t.clone()));
+                        }
                     }
                 }
             }
@@ -1558,14 +1647,16 @@ impl TriggerWorld {
                                 damage: *damage,
                                 radius: if *damage > 0.0 { *damage + 40.0 } else { 0.0 },
                             });
-                            if let Some(ref t) = tgt.target {
-                                auto_fire_names.push((tgt.id, t.clone()));
-                            }
+                            let has_kt = tgt.killtarget.as_deref().is_some_and(|s| !s.is_empty());
                             if let Some(ref kt) = tgt.killtarget {
-                                events.push(WorldTriggerEvent::KillTarget {
-                                    source: tgt.id,
-                                    killtarget: kt.clone(),
-                                });
+                                if !kt.is_empty() {
+                                    step_kills.push((tgt.id, kt.clone()));
+                                }
+                            }
+                            if !(skip_target_on_kill && has_kt) {
+                                if let Some(ref t) = tgt.target {
+                                    auto_fire_names.push((tgt.id, t.clone()));
+                                }
                             }
                         }
                     }
@@ -1924,14 +2015,16 @@ impl TriggerWorld {
                         sound: Some("misc/talk.wav"),
                     });
                 }
-                if let Some(ref t) = tr.target {
-                    auto_fire_names.push((tr.id, t.clone()));
-                }
+                let has_kt = tr.killtarget.as_deref().is_some_and(|s| !s.is_empty());
                 if let Some(ref kt) = tr.killtarget {
-                    events.push(WorldTriggerEvent::KillTarget {
-                        source: tr.id,
-                        killtarget: kt.clone(),
-                    });
+                    if !kt.is_empty() {
+                        step_kills.push((tr.id, kt.clone()));
+                    }
+                }
+                if !(skip_target_on_kill && has_kt) {
+                    if let Some(ref t) = tr.target {
+                        auto_fire_names.push((tr.id, t.clone()));
+                    }
                 }
             }
 
@@ -1947,6 +2040,13 @@ impl TriggerWorld {
             }
         }
 
+        for (src, kt) in step_kills {
+            self.remove_by_targetname(&kt);
+            events.push(WorldTriggerEvent::KillTarget {
+                source: src,
+                killtarget: kt,
+            });
+        }
         for (src, target_name) in auto_fire_names {
             events.push(WorldTriggerEvent::FireTarget {
                 source: src,

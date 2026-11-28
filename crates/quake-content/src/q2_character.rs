@@ -1921,6 +1921,7 @@ impl Q2CharacterActor {
             body_origin: inputs.body_origin,
             velocity: inputs.body_velocity,
             ducked: inputs.ducked,
+            grounded: inputs.grounded,
             contents: inputs.contents,
             recoil: inputs.recoil,
             view_height: self.view_height,

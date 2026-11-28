@@ -324,9 +324,16 @@ fn lightning_damage(
         Some(inflictor) => inflictor,
         None => return Err("Lightning damage requires worldspawn".to_string()),
     };
+    let raw_delta = vsub(end, start);
+    let delta_len = vlen(raw_delta);
+    let delta = if delta_len == 0.0 {
+        [0.0, 0.0, 0.0]
+    } else {
+        vscale(raw_delta, f(1.0 / delta_len))
+    };
     let side = [
-        f(-(end[1] - start[1]) * LIGHTNING_SIDE),
-        f(-(end[1] - start[1]) * LIGHTNING_SIDE),
+        f(-delta[1] * LIGHTNING_SIDE),
+        f(-delta[1] * LIGHTNING_SIDE),
         0.0,
     ];
     let mut hit: Vec<u64> = Vec::new();

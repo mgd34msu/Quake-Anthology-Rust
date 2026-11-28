@@ -148,13 +148,89 @@ pub const WORLD_LIGHTSTYLES: [&str; 12] = [
     "abcdefghijklmnopqrrqponmlkjihgfedcba",
 ];
 
+/// Rerelease worldspawn lightstyle patterns (15, styles 0..14, adding N64 12..14 per `g_spawn.cpp:1701-1709`).
+pub const RERELEASE_WORLD_LIGHTSTYLES: [&str; 15] = [
+    "m",
+    "mmnmmommommnonmmonqnmmo",
+    "abcdefghijklmnopqrstuvwxyzyxwvutsrqponmlkjihgfedcba",
+    "mmmmmaaaaammmmmaaaaaabcdefgabcdefg",
+    "mamamamamama",
+    "jklmnopqrstuvwxyzyxwvutsrqponmlkj",
+    "nmonqnmomnmomomno",
+    "mmmaaaabcdefgmmmmaaaammmaamm",
+    "mmmaaammmaaammmabcdefaaaammmmabcdefmmmaaaa",
+    "aaaaaaaazzzzzzzz",
+    "mmamammmmammamamaaamammma",
+    "abcdefghijklmnopqrrqponmlkjihgfedcba",
+    "zzazazzzzazzazazaaazazzza",
+    "abcdefghijklmnopqrstuvwxyz",
+    "abcdefghijklmnopqrstuvwxyzyxwvutsrqponmlkjihgfedcba",
+];
+
+/// Edition-selected worldspawn lightstyles (`0..12` Classic, `0..15` Rerelease).
+pub fn world_lightstyles(rerelease: bool) -> &'static [&'static str] {
+    if rerelease {
+        &RERELEASE_WORLD_LIGHTSTYLES
+    } else {
+        &WORLD_LIGHTSTYLES
+    }
+}
+
+/// Switchable `light` spawnflags (`g_misc.cpp`).
+pub const SPAWNFLAG_LIGHT_START_OFF: i32 = 1;
+pub const SPAWNFLAG_LIGHT_ALLOW_IN_DM: i32 = 2;
+
 /// Light pattern: flag 1 gives "a", else "m".
 pub fn light_pattern(spawnflags: i32) -> &'static str {
-    if spawnflags & 1 != 0 {
+    if spawnflags & SPAWNFLAG_LIGHT_START_OFF != 0 {
         "a"
     } else {
         "m"
     }
+}
+
+/// Resolve a custom `style_on` / `style_off` value (`g_misc.cpp:675-683`).
+/// Empty/missing falls back to `default_pattern`; numeric strings starting with
+/// `'0'..='9'` index into the worldspawn lightstyle table via `atoi` prefix.
+pub fn resolve_light_style<'a>(
+    raw: Option<&'a str>,
+    default_pattern: &'a str,
+    rerelease: bool,
+) -> &'a str {
+    let Some(value) = raw.filter(|s| !s.is_empty()) else {
+        return default_pattern;
+    };
+    if value.as_bytes()[0].is_ascii_digit() {
+        let digits_len = value.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if let Ok(index) = value[..digits_len].parse::<usize>() {
+            return world_lightstyles(rerelease)
+                .get(index)
+                .copied()
+                .unwrap_or("");
+        }
+    }
+    value
+}
+
+/// Resolve `(style_on, style_off, initial_pattern)` for a switchable `light` (`style >= 32`, `g_misc.cpp:671-688`).
+pub fn switchable_light_patterns<'a>(
+    spawnflags: i32,
+    style_on: Option<&'a str>,
+    style_off: Option<&'a str>,
+    rerelease: bool,
+) -> (&'a str, &'a str, &'a str) {
+    if !rerelease {
+        let initial = light_pattern(spawnflags);
+        return ("m", "a", initial);
+    }
+    let on = resolve_light_style(style_on, "m", true);
+    let off = resolve_light_style(style_off, "a", true);
+    let initial = if (spawnflags & SPAWNFLAG_LIGHT_START_OFF) != 0 {
+        off
+    } else {
+        on
+    };
+    (on, off, initial)
 }
 
 /// Target delay schedule delay: max(0, wait).
@@ -311,6 +387,19 @@ pub const WORLDSPAWN_BODYQUE_COUNT: usize = 8;
 /// `light` spawn: styled light keeps the entity; otherwise removed.
 pub fn light_kept(targetname_empty: bool, deathmatch: bool) -> bool {
     !targetname_empty && !deathmatch
+}
+
+/// Rerelease `SP_light` retention check (`g_misc.cpp:665`):
+/// keeps the entity when `targetname` is present and either not deathmatch or
+/// `SPAWNFLAG_LIGHT_ALLOW_IN_DM` is set, OR when dynamic shadow-light `radius != 0`.
+pub fn light_kept_rerelease(
+    targetname_empty: bool,
+    deathmatch: bool,
+    spawnflags: i32,
+    has_dynamic_radius: bool,
+) -> bool {
+    (!targetname_empty && (!deathmatch || (spawnflags & SPAWNFLAG_LIGHT_ALLOW_IN_DM) != 0))
+        || has_dynamic_radius
 }
 
 /// `trigger_always` delay floor: `max(delay, 0.2)`.

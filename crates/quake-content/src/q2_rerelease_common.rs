@@ -6,8 +6,8 @@
 pub const CHAINFIST_SPEED: f64 = 550.0;
 /// Melee mode for 256/512/768/1024.
 pub const MELEE_MODES: [i32; 4] = [256, 512, 768, 1024];
-/// Chainfist means of death.
-pub const CHAINFIST_MEANS: i32 = 20;
+/// Chainfist means of death (`MOD_CHAINFIST = 40`).
+pub const CHAINFIST_MEANS: i32 = 40;
 
 /// Chainfist allow: blocked speed 0.
 pub fn chainfist_allow(blocked: bool) -> bool {

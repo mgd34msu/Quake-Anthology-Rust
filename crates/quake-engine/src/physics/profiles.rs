@@ -479,6 +479,41 @@ impl MoveProfile {
             )
         }
     }
+
+    /// Q2 Rerelease water crouch speed clamp (`p_move.cpp:828-832`):
+    /// `true` on `q2_rerelease` (`CrouchGate::GroundOrDryAir`), clamping `wish_speed`
+    /// to `duck_speed` (`100.0`) when `state.crouched` in `water_move`.
+    #[inline]
+    pub const fn crouch_clamps_water_speed(&self) -> bool {
+        matches!(self.crouch_gate, CrouchGate::GroundOrDryAir)
+    }
+
+    /// Q2 Rerelease / N64 airborne-only water sink (`p_move.cpp:805`):
+    /// `true` on `q2_rerelease` and `q2_n64`, applying `-60` water sink only when `!state.on_ground`.
+    #[inline]
+    pub const fn water_sink_only_airborne(&self) -> bool {
+        matches!(self.ladder_mode, LadderMode::KexRerelease { .. })
+    }
+
+    /// Q2 Rerelease ramp trick-jump window (`p_move.cpp:1023-1047, 1701`):
+    /// `true` on `q2_rerelease` (`64 ms` `PMF_TIME_TRICK`), `false` on `q2_classic` and `q2_n64`.
+    #[inline]
+    pub const fn ramp_trick_jump(&self) -> bool {
+        self.trick_jump_ms > 0
+    }
+
+    /// Q2 Rerelease crouched-only land lockout (`p_move.cpp:1039-1044`):
+    /// `true` on `q2_rerelease` (`require_crouch: true`), `false` on `q2_n64` (`require_crouch: false`).
+    #[inline]
+    pub const fn land_lockout_only_crouched(&self) -> bool {
+        matches!(
+            self.land_lockout,
+            LandLockoutRule::AlwaysMs {
+                require_crouch: true,
+                ..
+            }
+        )
+    }
 }
 
 impl BallisticProfile {

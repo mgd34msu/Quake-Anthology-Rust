@@ -545,7 +545,7 @@ impl LiveAudioHost {
             allow_hardware: interactive,
             hardware_active: factory.opened_hardware,
             active_music_track: None,
-            allow_rerelease_music_fallback: true,
+            allow_rerelease_music_fallback: false,
             last_music_key: None,
         };
         host.sync_realtime_dsp_state();
@@ -1622,11 +1622,10 @@ mod tests {
     fn menu_music_respects_anthology_default_and_strict_classic_opt_out() {
         let mut host = LiveAudioHost::open(false);
         assert!(!host.geometry_occlusion);
-        assert!(host.allow_rerelease_music_fallback);
+        assert!(!host.allow_rerelease_music_fallback);
         host.start_menu_music(None, "q1-classic-id1", "0");
         assert!(host.active_music_track.is_none());
 
-        host.allow_rerelease_music_fallback = false;
         host.start_menu_music(None, "q1-classic-id1", "auto");
         assert!(host.active_music_track.is_none());
         host.start_menu_music(None, "q2-classic-baseq2", "auto");
@@ -1739,8 +1738,10 @@ mod tests {
                 availability: quake_content::catalog_index::SyncAvailability::Installed,
                 loose_root: Some(tmp_dir.to_string_lossy().into_owned()),
                 user_root: None,
+                addon_root: None,
                 archives: Vec::new(),
                 user_archives: Vec::new(),
+                addon_archives: Vec::new(),
                 maps: Vec::new(),
                 diagnostics: Vec::new(),
             }],

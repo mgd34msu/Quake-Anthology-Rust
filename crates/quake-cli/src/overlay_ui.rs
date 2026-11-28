@@ -1145,6 +1145,7 @@ pub struct ExtendedHudState {
     pub owned_weapons_mask: u32,
     pub weapon_names: Vec<String>,
     pub weapon_ammo: Vec<Option<i32>>,
+    pub weapon_max_ammo: Vec<Option<i32>>,
     pub damage_indicators: Vec<(f32, f32)>, // (relative angle deg, alpha)
     pub captions: Vec<(String, f32)>,       // (subtitle text, alpha)
     pub scoreboard_open: bool,
@@ -1172,7 +1173,10 @@ pub struct ExtendedHudState {
     pub q2_silencer_shots: i32,
     /// `CONFIG_HEALTH_BAR_NAME` + up to 2 boss health bars (`0.0..=1.0`) for `target_healthbar`.
     pub q2_health_bar_name: Option<String>,
+    pub q2_health_bar_names: [Option<String>; 2],
     pub q2_health_bars: [Option<f32>; 2],
+    /// Q2 Rerelease drowning dark screen edge vignette intensity (`0.0..=0.75`, `rerelease/p_view.cpp:656-666`).
+    pub q2_drowning_vignette: f32,
     /// `CONFIG_STORY` centered narrative text overlay.
     pub q2_story_text: Option<String>,
     /// 19-row Q2 `CG_DrawInventory` overlay state.
@@ -1269,6 +1273,7 @@ impl Default for ExtendedHudState {
             owned_weapons_mask: 0x03,
             weapon_names: Vec::new(),
             weapon_ammo: Vec::new(),
+            weapon_max_ammo: Vec::new(),
             damage_indicators: Vec::new(),
             captions: Vec::new(),
             scoreboard_open: false,
@@ -1293,7 +1298,9 @@ impl Default for ExtendedHudState {
             q2_rebreather_timer: 0.0,
             q2_silencer_shots: 0,
             q2_health_bar_name: None,
+            q2_health_bar_names: [None, None],
             q2_health_bars: [None, None],
+            q2_drowning_vignette: 0.0,
             q2_story_text: None,
             q2_inventory_open: false,
             q2_inventory_items: Vec::new(),
@@ -2150,6 +2157,25 @@ impl OverlayUiState {
                     }
                 }
             } else {
+                if self.ext_hud.is_rerelease
+                    && self.ext_hud.map_family == GameFamily::Q2
+                    && self.ext_hud.q2_drowning_vignette > 0.01
+                {
+                    let da = self.ext_hud.q2_drowning_vignette.clamp(0.0, 0.75);
+                    let band_w = (w * 0.14).max(24.0);
+                    let band_h = (h * 0.14).max(20.0);
+                    let edge_col = [0.06, 0.07, 0.16, da * 0.55];
+                    ui.fill_rect(0.0, 0.0, w, band_h, edge_col);
+                    ui.fill_rect(0.0, h - band_h, w, band_h, edge_col);
+                    ui.fill_rect(0.0, band_h, band_w, (h - 2.0 * band_h).max(0.0), edge_col);
+                    ui.fill_rect(
+                        w - band_w,
+                        band_h,
+                        band_w,
+                        (h - 2.0 * band_h).max(0.0),
+                        edge_col,
+                    );
+                }
                 if hud.damage_flash > 0.01 {
                     let col =
                         apply_colorblind_tint([0.85, 0.08, 0.05, hud.damage_flash * 0.38], cb);
@@ -3577,26 +3603,34 @@ impl OverlayUiState {
             let bar_w = (w * 0.5).clamp(160.0, 480.0);
             let bar_h = (6.0 * s).clamp(5.0, 16.0);
             let x = (w - bar_w) * 0.5;
-            if let Some(name) = self.ext_hud.q2_health_bar_name.as_deref() {
-                let px = (12.0 * s).clamp(11.0, 22.0);
-                let tw = OverlayBuilder::measure_text(title_font.or(body_font), px, name);
-                Self::draw_hud_text_helper(
-                    ui,
-                    body_font,
-                    title_font,
-                    hud,
-                    (w - tw) * 0.5,
-                    y,
-                    px,
-                    [1.0, 0.94, 0.84, 1.0],
-                    name,
-                );
-                y += px * 1.4;
-            }
-            for pct_opt in self.ext_hud.q2_health_bars {
+            let px = (12.0 * s).clamp(11.0, 22.0);
+            for (bar_idx, pct_opt) in self.ext_hud.q2_health_bars.iter().copied().enumerate() {
                 let Some(pct) = pct_opt else {
                     continue;
                 };
+                let bar_name =
+                    self.ext_hud.q2_health_bar_names[bar_idx]
+                        .as_deref()
+                        .or(if bar_idx == 0 {
+                            self.ext_hud.q2_health_bar_name.as_deref()
+                        } else {
+                            None
+                        });
+                if let Some(name) = bar_name.filter(|n| !n.is_empty()) {
+                    let tw = OverlayBuilder::measure_text(title_font.or(body_font), px, name);
+                    Self::draw_hud_text_helper(
+                        ui,
+                        body_font,
+                        title_font,
+                        hud,
+                        (w - tw) * 0.5,
+                        y,
+                        px,
+                        [1.0, 0.94, 0.84, 1.0],
+                        name,
+                    );
+                    y += px * 1.4;
+                }
                 let frac = pct.clamp(0.0, 1.0);
                 ui.fill_rect(
                     x - 1.0,
@@ -4830,14 +4864,8 @@ impl OverlayUiState {
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| format!("Slot {}", i + 1));
-            let ammo_suffix = self
-                .ext_hud
-                .weapon_ammo
-                .get(i)
-                .copied()
-                .flatten()
-                .map(|a| format!(" [{a}]"))
-                .unwrap_or_default();
+            let ammo_opt = self.ext_hud.weapon_ammo.get(i).copied().flatten();
+            let ammo_suffix = ammo_opt.map(|a| format!(" [{a}]")).unwrap_or_default();
             let lbl = format!("{}. {name}{ammo_suffix}", i + 1);
             let tc = if is_sel {
                 [1.0, 0.94, 0.74, 1.0]
@@ -4846,15 +4874,44 @@ impl OverlayUiState {
             } else {
                 [0.45, 0.47, 0.50, 0.70]
             };
-            ui.draw_text(
-                body_font,
-                nx + 6.0,
-                ny + (node_h - lpx) * 0.45,
-                lpx,
-                tc,
-                true,
-                &lbl,
-            );
+            let text_y_offset = if ammo_opt.is_some() {
+                (node_h - lpx) * 0.30
+            } else {
+                (node_h - lpx) * 0.45
+            };
+            ui.draw_text(body_font, nx + 6.0, ny + text_y_offset, lpx, tc, true, &lbl);
+            if let Some(ammo_val) = ammo_opt {
+                let max_ammo = self
+                    .ext_hud
+                    .weapon_max_ammo
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(100)
+                    .max(1);
+                let frac = (ammo_val.max(0) as f32 / max_ammo as f32).clamp(0.0, 1.0);
+                let bar_w = (node_w - 12.0).max(8.0);
+                let bar_h = (3.5 * scale).clamp(2.5, 5.5);
+                let bx = nx + 6.0;
+                let by = ny + node_h - bar_h - 3.5;
+                ui.fill_rect(bx, by, bar_w, bar_h, [0.14, 0.16, 0.20, 0.88]);
+                if frac > 0.0 {
+                    let fill_col = if ammo_val <= 0 || frac <= 0.20 {
+                        apply_colorblind_tint(
+                            [0.94, 0.22, 0.18, 0.96],
+                            &self.ext_hud.colorblind_mode,
+                        )
+                    } else if is_sel {
+                        accent
+                    } else {
+                        apply_colorblind_tint(
+                            [0.36, 0.82, 0.96, 0.92],
+                            &self.ext_hud.colorblind_mode,
+                        )
+                    };
+                    ui.fill_rect(bx, by, bar_w * frac, bar_h, fill_col);
+                }
+            }
         }
     }
 
@@ -5727,8 +5784,11 @@ mod tests {
         ui_q2.ext_hud.q2_ctf_id_view = Some("Bitterman".into());
         ui_q2.ext_hud.q2_ctf_match_clock = Some("14:32".into());
         ui_q2.ext_hud.q2_ir_timer = 15.0;
+        ui_q2.ext_hud.is_rerelease = true;
+        ui_q2.ext_hud.q2_drowning_vignette = 0.55;
         ui_q2.ext_hud.q2_health_bar_name = Some("Makron".into());
-        ui_q2.ext_hud.q2_health_bars = [Some(0.75), None];
+        ui_q2.ext_hud.q2_health_bar_names = [Some("Makron".into()), Some("Jorg".into())];
+        ui_q2.ext_hud.q2_health_bars = [Some(0.75), Some(0.40)];
         ui_q2.ext_hud.q2_story_text = Some("Infiltrate the Stroggos stronghold.".into());
         ui_q2.ext_hud.q2_inventory_open = true;
         ui_q2.ext_hud.q2_inventory_items =

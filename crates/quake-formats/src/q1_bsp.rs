@@ -429,6 +429,16 @@ fn require_acyclic(
 
 /// `readQ1Bsp` (header, directory, lumps, assembly, validation).
 pub fn read_q1_bsp(data: &[u8], source: &str) -> Result<Q1Map, String> {
+    read_q1_bsp_with_sidecars(data, source, None, None)
+}
+
+/// `readQ1Bsp` with optional `.lit` colored-lightmap and `.ent` entity sidecars.
+pub fn read_q1_bsp_with_sidecars(
+    data: &[u8],
+    source: &str,
+    lit: Option<&[u8]>,
+    ent_override: Option<&str>,
+) -> Result<Q1Map, String> {
     if data.len() < 4 {
         return Err(format!("{source}: truncated header"));
     }
@@ -483,12 +493,13 @@ pub fn read_q1_bsp(data: &[u8], source: &str) -> Result<Q1Map, String> {
         }
         out
     };
+    let is_quake64 = version == Q1_QUAKE64_VERSION;
     let texture_data = read_textures(
         &mut BinaryReader::with_source(lump("textures")?, source),
-        false,
+        is_quake64,
     )?;
     let mut faces = read_faces(&mut LumpReader::new(lump("faces")?), layout);
-    if version == Q1_QUAKE64_VERSION {
+    if is_quake64 {
         for face in &mut faces {
             if let Some(offset) = face.lighting_offset {
                 if offset % 2 != 0 {
@@ -505,7 +516,13 @@ pub fn read_q1_bsp(data: &[u8], source: &str) -> Result<Q1Map, String> {
         vertices.len(),
         faces.iter().map(|face| face.edges.count as usize).sum(),
     )?;
-    let entities = lump("entities")?.to_vec();
+    let entities = match ent_override {
+        Some(ent_str) if !ent_str.trim().is_empty() => {
+            crate::entities::parse_q1_entities(ent_str)?;
+            ent_str.as_bytes().to_vec()
+        }
+        _ => lump("entities")?.to_vec(),
+    };
     let surface_edges: Vec<i32> = {
         let mut reader = LumpReader::new(lump("surfaceEdges")?);
         let mut out = Vec::new();
@@ -536,12 +553,21 @@ pub fn read_q1_bsp(data: &[u8], source: &str) -> Result<Q1Map, String> {
     let texture_info = read_texture_info(&mut LumpReader::new(lump("textureInfo")?));
     let visibility = lump("visibility")?.to_vec();
     let stored_lighting = lump("lighting")?.to_vec();
-    let monochrome_lighting = stored_lighting.clone();
+    let monochrome_lighting = if is_quake64 {
+        Vec::new()
+    } else {
+        stored_lighting.clone()
+    };
+    let packed_lighting = if is_quake64 {
+        Some(stored_lighting.as_slice())
+    } else {
+        None
+    };
     let lighting = select_lighting(
         &monochrome_lighting,
         bspx_metadata.rgb_lighting.as_deref(),
-        None,
-        None,
+        lit,
+        packed_lighting,
     )?;
     // Exercise the extension readers so corrupt data fails at load.
     let _decoupled = read_decoupled_lightmaps(bspx_data(&bspx, "DECOUPLED_LM"), faces.len())?;
@@ -837,5 +863,101 @@ pub fn decode_q1_world_full(
     data: &[u8],
     source: &str,
 ) -> Result<quake_contracts::scene::Q1WorldGeometryFull, String> {
-    Ok(adapt_q1_bsp_full(&read_q1_bsp(data, source)?))
+    decode_q1_world_full_with_sidecars(data, source, None, None)
+}
+
+/// `decodeQ1World` full shape with optional `.lit` colored-lightmap and `.ent`
+/// entity sidecars (used by Q1 Rerelease colored lightmaps and CTF `.ent` files).
+pub fn decode_q1_world_full_with_sidecars(
+    data: &[u8],
+    source: &str,
+    lit: Option<&[u8]>,
+    ent_override: Option<&str>,
+) -> Result<quake_contracts::scene::Q1WorldGeometryFull, String> {
+    let map = read_q1_bsp_with_sidecars(data, source, lit, ent_override)?;
+    let mut world = adapt_q1_bsp_full(&map);
+    if let Some(ent_str) = ent_override {
+        if !ent_str.trim().is_empty() {
+            world.entities = ent_str.to_string();
+        }
+    }
+    Ok(world)
+}
+
+#[cfg(test)]
+mod sidecar_tests {
+    use super::*;
+
+    fn build_minimal_q1_bsp(entities: &[u8], lighting: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 124];
+        out[0..4].copy_from_slice(&Q1_BSP_VERSION.to_le_bytes());
+
+        // Minimal valid leaf (28 bytes: contents=-1, vis=-1, mins[3], maxs[3], first_mark=0, num_mark=0, ambient[4])
+        let mut leaves = vec![0u8; 28];
+        leaves[0..4].copy_from_slice(&(-1i32).to_le_bytes());
+        leaves[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+
+        // Minimal valid model (64 bytes: mins[3], maxs[3], origin[3], headnodes=[-1, -1, -1, -1], visleafs=0, firstface=0, numfaces=0)
+        let mut models = vec![0u8; 64];
+        for i in 0..4 {
+            let start = 36 + i * 4;
+            models[start..start + 4].copy_from_slice(&(-1i32).to_le_bytes());
+        }
+
+        let lumps: [&[u8]; 15] = [
+            entities,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            lighting,
+            &[],
+            &leaves,
+            &[],
+            &[],
+            &[],
+            &models,
+        ];
+        for (index, lump_bytes) in lumps.iter().enumerate() {
+            let offset = out.len() as i32;
+            let length = lump_bytes.len() as i32;
+            let dir = 4 + index * 8;
+            out[dir..dir + 4].copy_from_slice(&offset.to_le_bytes());
+            out[dir + 4..dir + 8].copy_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(lump_bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn decode_q1_world_full_with_sidecars_applies_lit_and_ent_override() {
+        let base_ent = b"{\n\"classname\" \"worldspawn\"\n\"message\" \"Old\"\n}\n\0";
+        let mono = [128u8, 64u8];
+        let bsp = build_minimal_q1_bsp(base_ent, &mono);
+
+        let mut lit = Vec::from(&b"QLIT"[..]);
+        lit.extend_from_slice(&1i32.to_le_bytes());
+        lit.extend_from_slice(&[255, 10, 20, 30, 40, 50]);
+
+        let override_ent = "{\n\"classname\" \"worldspawn\"\n\"message\" \"CTF Sidecar\"\n}\n";
+        let decoded = decode_q1_world_full_with_sidecars(
+            &bsp,
+            "maps/e1m1.bsp",
+            Some(&lit),
+            Some(override_ent),
+        )
+        .expect("sidecar decode");
+
+        assert_eq!(decoded.entities, override_ent);
+        assert_eq!(
+            decoded.lighting,
+            quake_contracts::scene::BspLighting::Rgb8 {
+                source: "lit".to_string(),
+                samples: vec![255, 10, 20, 30, 40, 50],
+            }
+        );
+    }
 }

@@ -44,7 +44,7 @@ pub const XATRIX_WEAPONS: &[WeaponFrames] = &[
         pauses: &[29, 34, 39, 48],
         fires: &[12],
         repeating: false,
-        no_haste: false,
+        no_haste: true,
     },
     WeaponFrames {
         name: "ionripper",
@@ -105,7 +105,7 @@ pub const ROGUE_WEAPONS: &[WeaponFrames] = &[
         pauses: &[21],
         fires: &[2],
         repeating: false,
-        no_haste: false,
+        no_haste: true,
     },
     WeaponFrames {
         name: "proxlauncher",

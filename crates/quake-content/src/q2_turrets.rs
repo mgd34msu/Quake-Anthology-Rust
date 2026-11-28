@@ -493,21 +493,28 @@ use crate::q2_foundation::Q2MonsterDefinition;
 /// health 50 + 50 combat armor, gib -100, mass 250, scale 3.5, ±12 bounds,
 /// `turret_move_stand`, `blind_fire`).
 pub fn rogue_turret_definition() -> Q2MonsterDefinition {
+    rogue_turret_definition_for_edition(true)
+}
+
+/// Edition-selected Rogue `monster_turret` definition row:
+/// Classic Rogue (`rerelease == false`, `rogue/m_turret.c`): `240` HP, `0` armor, scale `1.0`.
+/// Rerelease (`rerelease == true`, `m_rogue_turret.cpp`): `50` HP + `50` combat armor, scale `3.5`.
+pub fn rogue_turret_definition_for_edition(rerelease: bool) -> Q2MonsterDefinition {
     use crate::q2_missionpack_live_ai::TURRET_BOUNDS;
     use crate::q2_missionpack_support::{
-        TURRET_CLASSNAME, TURRET_GIB, TURRET_HEALTH, TURRET_INITIAL_MOVE, TURRET_KIND, TURRET_MASS,
-        TURRET_MODEL, TURRET_SCALE,
+        turret_health_for_edition, turret_scale_for_edition, TURRET_CLASSNAME, TURRET_GIB,
+        TURRET_INITIAL_MOVE, TURRET_KIND, TURRET_MASS, TURRET_MODEL,
     };
     Q2MonsterDefinition {
         classname: TURRET_CLASSNAME,
         kind: TURRET_KIND,
         model: TURRET_MODEL,
-        health: TURRET_HEALTH,
+        health: turret_health_for_edition(rerelease),
         gib_health: TURRET_GIB,
         mass: TURRET_MASS,
         bounds_min: TURRET_BOUNDS.0,
         bounds_max: TURRET_BOUNDS.1,
-        scale: TURRET_SCALE,
+        scale: turret_scale_for_edition(rerelease),
         initial_move: TURRET_INITIAL_MOVE,
         has_melee: false,
         has_ranged: true,

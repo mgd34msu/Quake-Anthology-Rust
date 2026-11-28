@@ -457,20 +457,37 @@ fn split_anim_frame_key(name: &str) -> (String, Option<u32>) {
 }
 
 /// Parse Quake 1 / Quake 2 Rerelease KEX localization files (`localization/loc_english.txt`,
-/// `localization/loc_english_mod.txt`) of the form `key = "value"`.
+/// `localization/loc_english_mod.txt`) of the form `key = "value"` or `key <platform> = "value"`.
 fn parse_kex_localization_text(text: &str, out: &mut HashMap<String, String>) {
     for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("//") {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
             continue;
         }
         let Some((lhs, rhs)) = line.split_once('=') else {
             continue;
         };
-        let key = lhs.trim().trim_start_matches('$').to_ascii_lowercase();
+        let lhs_trim = lhs.trim();
+        let (base_lhs, platform_tag) = match lhs_trim.find('<') {
+            Some(lt_idx) => {
+                let tag = lhs_trim[lt_idx + 1..]
+                    .split('>')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                (lhs_trim[..lt_idx].trim(), Some(tag))
+            }
+            None => (lhs_trim, None),
+        };
+        let key = base_lhs.trim_start_matches('$').trim().to_ascii_lowercase();
         if key.is_empty() {
             continue;
         }
+        let is_pc_or_default = matches!(
+            platform_tag.as_deref(),
+            None | Some("") | Some("pc") | Some("default") | Some("win") | Some("linux")
+        );
         let val_raw = rhs.trim();
         let val = if let Some(rest) = val_raw.strip_prefix('"') {
             // Scan until unescaped closing quote.
@@ -497,7 +514,12 @@ fn parse_kex_localization_text(text: &str, out: &mut HashMap<String, String>) {
             val_raw.split("//").next().unwrap_or("").trim().to_string()
         };
         if !val.is_empty() {
-            out.insert(key, val);
+            if is_pc_or_default {
+                out.insert(key, val);
+            } else {
+                // Non-PC platform tags (e.g. `<switch>`, `<ps4>`, `<xbox>`) never clobber an existing PC key.
+                out.entry(key).or_insert(val);
+            }
         }
     }
 }
@@ -508,37 +530,110 @@ fn load_kex_localization(reader: &CatalogSceneAssetReader) -> HashMap<String, St
         "localization/loc_english.txt",
         "localization/loc_english_mod.txt",
     ] {
-        if let Ok(Some(asset)) = reader.read(path) {
-            let text = String::from_utf8_lossy(&asset.bytes);
+        for bytes in reader.read_all_layered(path) {
+            let text = String::from_utf8_lossy(&bytes);
             parse_kex_localization_text(&text, &mut table);
         }
     }
     table
 }
 
+fn substitute_kex_args(template: &str, args: &[String]) -> String {
+    if args.is_empty() || !template.contains('{') {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut chars = template.chars().peekable();
+    let mut seq_idx = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            let mut inside = String::new();
+            let mut closed = false;
+            while let Some(&nc) = chars.peek() {
+                chars.next();
+                if nc == '}' {
+                    closed = true;
+                    break;
+                }
+                inside.push(nc);
+            }
+            if closed {
+                if inside.is_empty() {
+                    if let Some(arg) = args.get(seq_idx) {
+                        out.push_str(arg);
+                    }
+                    seq_idx += 1;
+                    continue;
+                } else if let Ok(idx) = inside.trim().parse::<usize>() {
+                    if let Some(arg) = args.get(idx) {
+                        out.push_str(arg);
+                    }
+                    continue;
+                }
+                out.push('{');
+                out.push_str(&inside);
+                out.push('}');
+            } else {
+                out.push('{');
+                out.push_str(&inside);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn localize_kex_text(table: &HashMap<String, String>, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if table.is_empty() || !trimmed.contains('$') {
+    if table.is_empty() || raw.is_empty() {
         return raw.to_string();
     }
-    if let Some(key) = trimmed.strip_prefix('$') {
-        if key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-        {
-            if let Some(found) = table.get(&key.to_ascii_lowercase()) {
-                return found.clone();
+    if let Some(qlk) = quake_core::localization_key::decode_localization_key(raw) {
+        let lookup = qlk.key.trim().trim_start_matches('$').to_ascii_lowercase();
+        let loc_args: Vec<String> = qlk
+            .args
+            .iter()
+            .map(|a| localize_kex_text(table, a))
+            .collect();
+        if let Some(tmpl) = table.get(&lookup) {
+            return localize_kex_text(table, &substitute_kex_args(tmpl, &loc_args));
+        }
+        return substitute_kex_args(&qlk.key, &loc_args);
+    }
+    let cleaned = raw.trim_start_matches('\x1c');
+    let trimmed = cleaned.trim();
+    if !trimmed.contains('$') && raw.len() == cleaned.len() {
+        return raw.to_string();
+    }
+    // KEX `\x1c` / `$key\targ0\targ1` tab-delimited format string.
+    if trimmed.starts_with('$') || raw.starts_with('\x1c') {
+        let mut parts = trimmed.split('\t');
+        if let Some(first) = parts.next() {
+            let rest_args: Vec<String> = parts.map(|a| localize_kex_text(table, a)).collect();
+            let key_clean = first.trim().trim_start_matches('$').to_ascii_lowercase();
+            if key_clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            {
+                if let Some(found) = table.get(&key_clean) {
+                    let subbed = substitute_kex_args(found, &rest_args);
+                    return if subbed.contains('$') && subbed != raw {
+                        localize_kex_text(table, &subbed)
+                    } else {
+                        subbed
+                    };
+                }
             }
         }
     }
-    // Replace any `$TOKEN` identifiers line-by-line / inline.
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
+    // Replace any `$TOKEN` identifiers inline (allowing `.` inside tokens).
+    let mut out = String::with_capacity(cleaned.len());
+    let mut chars = cleaned.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '$' {
             let mut token = String::new();
             while let Some(&next) = chars.peek() {
-                if next.is_ascii_alphanumeric() || next == '_' {
+                if next.is_ascii_alphanumeric() || next == '_' || next == '.' {
                     token.push(next);
                     chars.next();
                 } else {
@@ -546,9 +641,18 @@ fn localize_kex_text(table: &HashMap<String, String>, raw: &str) -> String {
                 }
             }
             if !token.is_empty() {
-                if let Some(found) = table.get(&token.to_ascii_lowercase()) {
+                let lower = token.to_ascii_lowercase();
+                if let Some(found) = table.get(&lower) {
                     out.push_str(found);
                     continue;
+                }
+                let trimmed_dot = token.trim_end_matches('.');
+                if trimmed_dot.len() < token.len() && !trimmed_dot.is_empty() {
+                    if let Some(found) = table.get(&trimmed_dot.to_ascii_lowercase()) {
+                        out.push_str(found);
+                        out.push_str(&token[trimmed_dot.len()..]);
+                        continue;
+                    }
                 }
             }
             out.push('$');
@@ -2388,6 +2492,7 @@ fn visibility_point_area(world: &VisibilityWorld, point: Vec3) -> i64 {
 
 struct LoadedLevel {
     product: String,
+    weapons_product: String,
     map_product: String,
     enemy_product: String,
     monster_overrides: HashMap<String, String>,
@@ -2460,6 +2565,7 @@ struct LoadedLevel {
     immortal: bool,
     selected_inv_idx: usize,
     pending_intermission_map: Option<String>,
+    pending_intermission_spawn_target: Option<String>,
     intermission_timer: f32,
     /// Q1 BSP leaf ambient sound levels (`NUM_AMBIENTS = 4`: water, sky, slime, lava) + tree for point-in-leaf lookup.
     q1_leaf_ambients: Vec<[u8; 4]>,
@@ -2494,32 +2600,6 @@ fn product_family(product: &str) -> GameFamily {
         GameFamily::Q2
     } else {
         GameFamily::Q3
-    }
-}
-
-fn parse_movement_spec(
-    spec: Option<&str>,
-    default_family: GameFamily,
-) -> (GameFamily, bool, String) {
-    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-        let label = match default_family {
-            GameFamily::Q1 => "Q1",
-            GameFamily::Q2 => "Q2",
-            GameFamily::Q3 => "Q3",
-        };
-        return (default_family, false, label.to_string());
-    };
-    let lower = raw.to_ascii_lowercase();
-    if lower == "qw" || lower.contains("quakeworld") {
-        (GameFamily::Q1, true, "QW".to_string())
-    } else if lower.starts_with("q1") {
-        (GameFamily::Q1, false, "Q1".to_string())
-    } else if lower.starts_with("q2") {
-        (GameFamily::Q2, false, "Q2".to_string())
-    } else if lower.starts_with("q3") {
-        (GameFamily::Q3, false, "Q3".to_string())
-    } else {
-        (default_family, false, raw.to_ascii_uppercase())
     }
 }
 
@@ -4180,9 +4260,10 @@ fn transition_level_full(
     input: &mut PlayerInputState,
     sim: &mut quake_app::simulation_runtime::SharedSimulation,
 ) -> Result<(), String> {
-    let loaded = load_level_with_catalog_full(
+    transition_level_full_ext(
         catalog,
         product,
+        None,
         map_product,
         enemy_product,
         monster_overrides,
@@ -4190,6 +4271,54 @@ fn transition_level_full(
         character_model,
         movement_spec,
         map,
+        None,
+        mode,
+        rules,
+        skill,
+        root_images,
+        display,
+        audio,
+        level,
+        input,
+        sim,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition_level_full_ext(
+    catalog: &quake_content::catalog_index::SyncInstalledCatalog,
+    product: &str,
+    weapons_product: Option<&str>,
+    map_product: Option<&str>,
+    enemy_product: Option<&str>,
+    monster_overrides: &HashMap<String, String>,
+    character_product: Option<&str>,
+    character_model: Option<&str>,
+    movement_spec: Option<&str>,
+    map: &str,
+    spawn_target: Option<&str>,
+    mode: &str,
+    rules: &str,
+    skill: i32,
+    root_images: &Rc<SceneImageRegistry>,
+    display: &mut DisplaySession,
+    audio: &mut LiveAudioHost,
+    level: &mut Option<LoadedLevel>,
+    input: &mut PlayerInputState,
+    sim: &mut quake_app::simulation_runtime::SharedSimulation,
+) -> Result<(), String> {
+    let loaded = load_level_with_catalog_full(
+        catalog,
+        product,
+        weapons_product,
+        map_product,
+        enemy_product,
+        monster_overrides,
+        character_product,
+        character_model,
+        movement_spec,
+        map,
+        spawn_target,
         mode,
         rules,
         skill,
@@ -4225,10 +4354,26 @@ fn transition_level_full(
     Ok(())
 }
 
+fn catalog_product_uses_rerelease_dir(
+    catalog: &quake_content::catalog_index::SyncInstalledCatalog,
+    product_id: &str,
+) -> bool {
+    product_id.contains("rerelease")
+        || catalog
+            .products
+            .iter()
+            .find(|p| p.expectation_id == product_id || p.id == product_id)
+            .is_some_and(|p| {
+                p.edition == "rerelease"
+                    || p.content_directory.split('/').nth(1) == Some("rerelease")
+            })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_level_with_catalog_full(
     catalog: &quake_content::catalog_index::SyncInstalledCatalog,
     product: &str,
+    weapons_product: Option<&str>,
     map_product: Option<&str>,
     enemy_product: Option<&str>,
     monster_overrides: &HashMap<String, String>,
@@ -4236,42 +4381,95 @@ fn load_level_with_catalog_full(
     character_model: Option<&str>,
     movement_spec: Option<&str>,
     map: &str,
+    spawn_target: Option<&str>,
     mode: &str,
     rules: &str,
     skill: i32,
     root_images: &Rc<SceneImageRegistry>,
     sim: &mut quake_app::simulation_runtime::SharedSimulation,
 ) -> Result<LoadedLevel, String> {
+    let weapons_product_id = weapons_product
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(product);
     let map_product_id = map_product.unwrap_or(product);
     let enemy_product_id = enemy_product.unwrap_or(map_product_id);
     let character_product_id = character_product.unwrap_or(product);
+    let (clean_map_arg, inline_spawn_target) = match map.split_once('$') {
+        Some((m, tgt)) => (m, Some(tgt.trim()).filter(|s| !s.is_empty())),
+        None => (map, None),
+    };
+    let effective_spawn_target = spawn_target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(inline_spawn_target);
     let map_reader_scene = CatalogSceneAssetReader::from_catalog(catalog, map_product_id)?;
     let map_reader = CatalogSceneAssetReader::from_catalog(catalog, map_product_id)?;
     let enemy_reader = CatalogSceneAssetReader::from_catalog(catalog, enemy_product_id)?;
-    let weapon_reader = CatalogSceneAssetReader::from_catalog(catalog, product)?;
+    let weapon_reader = CatalogSceneAssetReader::from_catalog(catalog, weapons_product_id)?;
     let char_reader = CatalogSceneAssetReader::from_catalog(catalog, character_product_id)?;
-    let normalized_map = resolve_playable_map(&map_reader_scene, map_product_id, map)?;
+    let normalized_map = resolve_playable_map(&map_reader_scene, map_product_id, clean_map_arg)?;
     let asset = map_reader_scene
         .read(&normalized_map)?
         .ok_or_else(|| format!("Map not found for rendering: {normalized_map}"))?;
     let kind = quake_formats::classify_bsp(&asset.bytes)
         .map_err(|error| format!("Map BSP {normalized_map}: {error}"))?;
+    let is_rerelease_map = map_product_id.contains("rerelease");
     let (world, map_family) = match kind {
-        quake_formats::BspKind::Q1 => (
-            DecodedWorld::Q1(quake_formats::q1_bsp::decode_q1_world_full(
-                &asset.bytes,
-                &normalized_map,
-            )?),
-            GameFamily::Q1,
-        ),
-        quake_formats::BspKind::Q2 => (
-            DecodedWorld::Q2(quake_formats::q2_map::decode_q2_world_full(
-                &asset.bytes,
-                &normalized_map,
-                None,
-            )?),
-            GameFamily::Q2,
-        ),
+        quake_formats::BspKind::Q1 => {
+            let stem = normalized_map
+                .strip_prefix("maps/")
+                .unwrap_or(&normalized_map)
+                .strip_suffix(".bsp")
+                .unwrap_or(&normalized_map);
+            let (lit_bytes, ent_override) = if is_rerelease_map {
+                let lit = map_reader_scene
+                    .read(&format!("maps/{stem}.lit"))
+                    .ok()
+                    .flatten()
+                    .map(|a| a.bytes);
+                let ent = map_reader_scene
+                    .read(&format!("maps/{stem}.ent"))
+                    .ok()
+                    .flatten()
+                    .map(|a| String::from_utf8_lossy(&a.bytes).into_owned());
+                (lit, ent)
+            } else {
+                (None, None)
+            };
+            (
+                DecodedWorld::Q1(quake_formats::q1_bsp::decode_q1_world_full_with_sidecars(
+                    &asset.bytes,
+                    &normalized_map,
+                    lit_bytes.as_deref(),
+                    ent_override.as_deref(),
+                )?),
+                GameFamily::Q1,
+            )
+        }
+        quake_formats::BspKind::Q2 => {
+            let mat_cb = |tex_name: &str| -> Option<Vec<u8>> {
+                let clean = tex_name
+                    .trim_start_matches('/')
+                    .trim_start_matches("textures/")
+                    .trim_end_matches(".mat");
+                map_reader_scene
+                    .read(&format!("textures/{clean}.mat"))
+                    .ok()
+                    .flatten()
+                    .map(|a| a.bytes)
+            };
+            let decoded_q2 = if is_rerelease_map {
+                quake_formats::q2_map::decode_q2_world_full(
+                    &asset.bytes,
+                    &normalized_map,
+                    Some(&mat_cb),
+                )?
+            } else {
+                quake_formats::q2_map::decode_q2_world_full(&asset.bytes, &normalized_map, None)?
+            };
+            (DecodedWorld::Q2(decoded_q2), GameFamily::Q2)
+        }
         quake_formats::BspKind::Q3 => {
             let parsed = quake_formats::q3_bsp::parse_q3_bsp(&asset.bytes, &normalized_map)
                 .map_err(|error| error.to_string())?;
@@ -4282,7 +4480,7 @@ fn load_level_with_catalog_full(
         }
     };
     let enemy_family = product_family(enemy_product_id);
-    let weapon_family = product_family(product);
+    let weapon_family = product_family(weapons_product_id);
     let char_family = product_family(character_product_id);
     let resolved_char_model = character_model
         .map(str::trim)
@@ -4293,16 +4491,14 @@ fn load_level_with_catalog_full(
             GameFamily::Q2 => "male".to_string(),
             GameFamily::Q3 => "sarge".to_string(),
         });
-    let (move_family, move_qw, movement_label) = parse_movement_spec(
-        movement_spec.or_else(|| {
-            if product.contains("quakeworld") {
-                Some("qw")
-            } else {
-                None
-            }
-        }),
-        weapon_family,
+    let move_variant = crate::player_controller::MoveVariant::from_spec_and_context(
+        movement_spec,
+        product,
+        &normalized_map,
+        mode,
     );
+    let move_qw = move_variant.is_quakeworld();
+    let movement_label = move_variant.label().to_ascii_uppercase();
 
     // Keep SharedSimulation synchronized with the newly loaded map when compatible.
     let sim_matches_level = if map_family == GameFamily::Q1 {
@@ -4318,7 +4514,10 @@ fn load_level_with_catalog_full(
         DecodedWorld::Q2(g) => g.entities.as_str(),
         DecodedWorld::Q3(g) => g.entities.as_str(),
     };
-    let spawn = find_spawn_point_for_mode(entities_text, mode)
+    let spawn = effective_spawn_target
+        .and_then(|tgt| LevelGameplay::find_player_spawn_for_target(entities_text, Some(tgt)))
+        .or_else(|| find_spawn_point_for_mode(entities_text, mode))
+        .or_else(|| LevelGameplay::find_player_spawn_for_target(entities_text, None))
         .or_else(|| {
             if sim_matches_level && mode == "singleplayer" {
                 player_sim_camera(sim)
@@ -4385,7 +4584,7 @@ fn load_level_with_catalog_full(
     // Build SamplerWorld ONCE per level load and reuse it when mixing games.
     let (sampler_world, map_kind) = build_sampler_world(&world);
     let is_enemy_mixed = enemy_product_id != map_product_id || enemy_family != map_family;
-    let is_weapon_mixed = product != map_product_id || weapon_family != map_family;
+    let is_weapon_mixed = weapons_product_id != map_product_id || weapon_family != map_family;
     let enemy_sampler = if is_enemy_mixed {
         Some(sampler_world.clone())
     } else {
@@ -4443,7 +4642,7 @@ fn load_level_with_catalog_full(
     // When mixing weapons across games (e.g. Q2 weapons on Q1/Q3 map), build a dedicated
     // weapon model renderer using the weapon product's palette, texture loader, and Q3 shaders!
     let weapon_model_renderer = if let Some(w_sampler) = weapon_sampler {
-        let w_reader_scene = CatalogSceneAssetReader::from_catalog(catalog, product)?;
+        let w_reader_scene = CatalogSceneAssetReader::from_catalog(catalog, weapons_product_id)?;
         let w_palette = w_reader_scene.palette(weapon_family)?;
         let w_loader = Rc::new(SceneTextureLoader::new(
             level_images.clone(),
@@ -4476,7 +4675,8 @@ fn load_level_with_catalog_full(
     } else {
         Vec::new()
     };
-    let mut player = PlayerController::with_movement(move_family, move_qw, spawn.0, spawn.1);
+    let mut player = PlayerController::with_variant(move_variant, spawn.0, spawn.1);
+    player.is_deathmatch = mode == "deathmatch" || mode.starts_with("ctf");
     let mut gameplay = LevelGameplay::from_decoded_mixed_full(
         &world,
         map_family,
@@ -4484,7 +4684,7 @@ fn load_level_with_catalog_full(
         enemy_product_id,
         monster_overrides,
         weapon_family,
-        product,
+        weapons_product_id,
         char_family,
         &arena_bots,
         mode,
@@ -4492,6 +4692,7 @@ fn load_level_with_catalog_full(
         spawn,
     );
     gameplay.set_match_rules(rules);
+    gameplay.apply_map_context(map_product_id, &normalized_map);
     // Load real compiled Q3 `.aas` or Q1/Q2 Rerelease KEX `.nav` via `quake-bots` when present!
     let nav_stem = normalized_map
         .trim_start_matches("maps/")
@@ -4526,9 +4727,35 @@ fn load_level_with_catalog_full(
     );
 
     let mut localization = load_kex_localization(&map_reader);
-    if product != map_product_id {
+    if weapons_product_id != map_product_id {
         for (k, v) in load_kex_localization(&weapon_reader) {
             localization.entry(k).or_insert(v);
+        }
+    }
+    if product != map_product_id && product != weapons_product_id {
+        if let Ok(prod_reader) = CatalogSceneAssetReader::from_catalog(catalog, product) {
+            for (k, v) in load_kex_localization(&prod_reader) {
+                localization.entry(k).or_insert(v);
+            }
+        }
+    }
+    // Ensure synthetic classic campaigns backed by `rerelease/` directories (`q1-classic-dopa`,
+    // `q1-classic-mg1`, `q1-classic-mg3`, `q2-classic-mg2`, `q2-classic-n64`) always merge the
+    // base Rerelease localization table so `$map_*` BSP messages never render raw `$...` tokens!
+    if catalog_product_uses_rerelease_dir(catalog, map_product_id)
+        || catalog_product_uses_rerelease_dir(catalog, product)
+    {
+        let fallback_rr = match map_family {
+            GameFamily::Q1 => Some("q1-rerelease-id1"),
+            GameFamily::Q2 => Some("q2-rerelease-baseq2"),
+            GameFamily::Q3 => None,
+        };
+        if let Some(rr_id) = fallback_rr {
+            if let Ok(rr_reader) = CatalogSceneAssetReader::from_catalog(catalog, rr_id) {
+                for (k, v) in load_kex_localization(&rr_reader) {
+                    localization.entry(k).or_insert(v);
+                }
+            }
         }
     }
 
@@ -4571,7 +4798,7 @@ fn load_level_with_catalog_full(
         ),
         _ => (Vec::new(), Vec::new(), Vec::new()),
     };
-    let is_rerelease_prod = product.contains("rerelease") || map_product_id.contains("rerelease");
+    let is_rerelease_prod = gameplay.title_preset.rules.rerelease_features;
     let seat_fam = match map_family {
         GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
         GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
@@ -4586,6 +4813,7 @@ fn load_level_with_catalog_full(
 
     Ok(LoadedLevel {
         product: product.to_string(),
+        weapons_product: weapons_product_id.to_string(),
         map_product: map_product_id.to_string(),
         enemy_product: enemy_product_id.to_string(),
         monster_overrides: monster_overrides.clone(),
@@ -4654,6 +4882,7 @@ fn load_level_with_catalog_full(
         immortal: false,
         selected_inv_idx: 0,
         pending_intermission_map: None,
+        pending_intermission_spawn_target: None,
         intermission_timer: 0.0,
         q1_leaf_ambients,
         q1_bsp_planes,
@@ -6764,11 +6993,37 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             }
         }
         was_sim_paused = sim_paused;
+        let wheel_slowmo = !sim_paused
+            && ui.ext_hud.weapon_wheel_open
+            && network.is_none()
+            && level.as_ref().is_some_and(|l| {
+                l.gameplay.title_preset.rules.rerelease_features && l.mode == "singleplayer"
+            });
+        // Q2 Rerelease SP weapon wheel time-scale (`rerelease/g_main.cpp:1185-1193`: `0.1x` slowmo).
+        let sim_frame_dt = if wheel_slowmo {
+            frame_dt * 0.1
+        } else {
+            frame_dt
+        };
         if !sim_paused {
-            sim_time += f64::from(frame_dt);
+            sim_time += f64::from(sim_frame_dt);
         }
         if ui.status_timer > 0.0 {
             ui.status_timer = (ui.status_timer - frame_dt).max(0.0);
+        }
+        if ui.ext_hud.centerprint_text.is_some() && !sim_paused {
+            ui.ext_hud.centerprint_elapsed += frame_dt;
+            let instant = ui.ext_hud.centerprint_instant
+                || quake_core::seats_fx_hud::centerprint_is_instant(ui.ext_hud.is_rerelease);
+            if crate::overlay_ui::q2_typewriter_visible_chars(
+                ui.ext_hud.centerprint_text.as_deref().unwrap_or(""),
+                ui.ext_hud.centerprint_elapsed,
+                instant,
+            )
+            .is_none()
+            {
+                ui.ext_hud.centerprint_text = None;
+            }
         }
 
         // Poll background UDP server browser packets while menu is open.
@@ -6877,7 +7132,11 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         if let Some(net) = network.as_mut() {
             let map_name = level.as_ref().map(|l| l.map.as_str()).unwrap_or("none");
             for msg in net.pump("Quake Anthology", map_name, 1) {
-                ui.push_console(msg);
+                let localized_msg = match level.as_ref() {
+                    Some(lvl) => localize_kex_text(&lvl.localization, &msg),
+                    None => msg,
+                };
+                ui.push_console(localized_msg);
             }
             if let Some(lvl) = &level {
                 net.broadcast_player_state(
@@ -6895,7 +7154,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             sim.tick(1)?;
             let _ = sim.take_owned_events();
         } else if !sim_paused {
-            sim_accum = (sim_accum + frame_dt).min(SIM_DT * 4.0);
+            sim_accum = (sim_accum + sim_frame_dt).min(SIM_DT * 4.0);
             while sim_accum >= SIM_DT {
                 sim.tick(1)?;
                 let _ = sim.take_owned_events();
@@ -6908,6 +7167,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         let t_gp0 = Instant::now();
         struct LevelChangeRequest {
             product: String,
+            weapons_product: String,
             map_product: String,
             enemy_product: String,
             monster_overrides: HashMap<String, String>,
@@ -6916,6 +7176,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             movement: String,
             from_map: String,
             next_map: String,
+            spawn_target: Option<String>,
             mode: String,
             rules: String,
             skill: i32,
@@ -7177,17 +7438,17 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     input_state.mouse_dy *= zoom_scale;
                 }
                 lvl.player.apply_mouse_look(&mut input_state);
-                let tick_dt = PlayerController::authentic_tick_dt(lvl.player.spec.family);
+                let tick_dt = lvl.player.active_tick_dt();
                 let mut step_dt_list: [f32; 8] = [0.0; 8];
                 let mut step_dt_len = 0usize;
                 if fixed_step {
-                    step_dt_list[0] = frame_dt;
+                    step_dt_list[0] = sim_frame_dt;
                     step_dt_len = 1;
                 } else {
-                    // Strict authentic fixed-tick simulation (72 Hz Q1, 60 Hz Q2, 125 Hz Q3).
+                    // Strict authentic fixed-tick simulation (72 Hz Q1, 10 Hz Q2 Classic, 40 Hz Q2 Rerelease/N64, 125 Hz Q3).
                     // Edge-latched `attack_pressed`/`jump_pressed` stay armed in `input_state`
                     // until the next fixed tick runs — eliminating variable-dt jump/gravity jitter!
-                    physics_accum = (physics_accum + frame_dt).min(0.05);
+                    physics_accum = (physics_accum + sim_frame_dt).min(0.25);
                     while physics_accum >= tick_dt && step_dt_len < step_dt_list.len() {
                         step_dt_list[step_dt_len] = tick_dt;
                         step_dt_len += 1;
@@ -7323,7 +7584,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     lvl.collider
                         .set_dynamic_aabbs(lvl.gameplay.solid_mover_aabbs());
                     if lvl.weapon_family == GameFamily::Q2 {
-                        let specs = weapon_specs_for_product(&lvl.product, GameFamily::Q2);
+                        let specs = weapon_specs_for_product(&lvl.weapons_product, GameFamily::Q2);
                         let wslot = lvl.player.active_weapon_slot % specs.len();
                         let wmodel = specs[wslot].model;
                         lvl.player.q2_frame_driven_switch =
@@ -7335,8 +7596,16 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     }
                     let (fired, jumped, footstep) =
                         lvl.player.step(sub_dt, &mut input_state, &lvl.collider);
+                    if let Some(cp_raw) = lvl.player.pending_centerprint.take() {
+                        let cp_loc = localize_kex_text(&lvl.localization, &cp_raw);
+                        ui.ext_hud.centerprint_text = Some(cp_loc);
+                        ui.ext_hud.centerprint_elapsed = 0.0;
+                        ui.ext_hud.centerprint_instant =
+                            !lvl.gameplay.title_preset.rules.rerelease_features;
+                    }
                     if fired {
-                        let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                        let specs =
+                            weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                         let wslot = lvl.player.active_weapon_slot % specs.len();
                         let wname = specs[wslot].name;
                         if lvl.gameplay.fire_weapon(&mut lvl.player, &lvl.collider) {
@@ -7693,7 +7962,8 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
 
                     // Authentic Q2 & Q3 idle weapon hum loops (`p_view.cpp:1049`, `cg_weapons.c`).
                     {
-                        let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                        let specs =
+                            weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                         let wname = specs[lvl.player.active_weapon_slot % specs.len()].name;
                         let hum_snd = match (lvl.weapon_family, wname) {
                             (GameFamily::Q2, "RAILGUN") => Some("weapons/rg_hum.wav"),
@@ -7733,7 +8003,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             lvl.q2_weapon_state.latched_attack = true;
                             input_state.attack_pressed = false;
                         }
-                        let specs = weapon_specs_for_product(&lvl.product, GameFamily::Q2);
+                        let specs = weapon_specs_for_product(&lvl.weapons_product, GameFamily::Q2);
                         let mut wslot = lvl.player.active_weapon_slot % specs.len();
                         let mut wmodel = specs[wslot].model;
                         if lvl.q2_weapon_model != wmodel {
@@ -7876,12 +8146,20 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                                 attack: input_state.attack,
                                 change_requested: want_change,
                             };
-                            let eff = quake_content::q2_weapon_frames::step_q2_classic_frame(
-                                &mut lvl.q2_weapon_state,
-                                def,
-                                &inp,
-                                &mut hooks,
-                            );
+                            let fast_switch = lvl.gameplay.title_preset.rules.rerelease_features
+                                || matches!(
+                                    lvl.player.move_variant,
+                                    crate::player_controller::MoveVariant::Q2Rerelease
+                                        | crate::player_controller::MoveVariant::Q2N64
+                                );
+                            let eff =
+                                quake_content::q2_weapon_frames::step_q2_classic_frame_fast_switch(
+                                    &mut lvl.q2_weapon_state,
+                                    def,
+                                    &inp,
+                                    fast_switch,
+                                    &mut hooks,
+                                );
                             if eff == quake_content::q2_weapon_frames::FrameEffect::ChangedWeapon {
                                 if let Some(next_slot) = lvl.player.pending_weapon_slot.take() {
                                     lvl.player.active_weapon_slot = next_slot;
@@ -8143,6 +8421,8 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 // hold level change while `intermission_active()` is true until 2s SP / 5s DM + confirm!
                 if let Some(next_map) = lvl.gameplay.pending_level_change.take() {
                     pt_saw_level_change = true;
+                    let pending_sp_target =
+                        lvl.gameplay.pending_spawnpoint_target().map(str::to_string);
                     let from_stem = lvl
                         .map
                         .trim_start_matches("maps/")
@@ -8154,17 +8434,20 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             &from_stem,
                             u32::from(lvl.gameplay.sigils),
                         ) {
-                            ui.ext_hud.finale_text = Some((finale.to_string(), 0.0));
+                            ui.ext_hud.finale_text =
+                                Some((localize_kex_text(&lvl.localization, finale), 0.0));
                         }
                     }
                     if lvl.gameplay.intermission_active() && !scripted_demo {
                         lvl.pending_intermission_map = Some(next_map);
+                        lvl.pending_intermission_spawn_target = pending_sp_target;
                         lvl.intermission_timer = 0.0;
                         input_state.attack_pressed = false;
                         input_state.jump_pressed = false;
                     } else {
                         level_change_request = Some(LevelChangeRequest {
                             product: lvl.product.clone(),
+                            weapons_product: lvl.weapons_product.clone(),
                             map_product: lvl.map_product.clone(),
                             enemy_product: lvl.enemy_product.clone(),
                             monster_overrides: lvl.monster_overrides.clone(),
@@ -8173,6 +8456,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             movement: lvl.movement_label.clone(),
                             from_map: lvl.map.clone(),
                             next_map,
+                            spawn_target: pending_sp_target,
                             mode: lvl.mode.clone(),
                             rules: lvl.rules.clone(),
                             skill: lvl.gameplay.skill,
@@ -8212,9 +8496,11 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             input_state.jump_pressed = false;
                             ui.ext_hud.finale_text = None;
                             if let Some(next_map) = lvl.pending_intermission_map.take() {
+                                let sp_target = lvl.pending_intermission_spawn_target.take();
                                 lvl.gameplay.set_intermission(false);
                                 level_change_request = Some(LevelChangeRequest {
                                     product: lvl.product.clone(),
+                                    weapons_product: lvl.weapons_product.clone(),
                                     map_product: lvl.map_product.clone(),
                                     enemy_product: lvl.enemy_product.clone(),
                                     monster_overrides: lvl.monster_overrides.clone(),
@@ -8223,6 +8509,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                                     movement: lvl.movement_label.clone(),
                                     from_map: lvl.map.clone(),
                                     next_map,
+                                    spawn_target: sp_target,
                                     mode: lvl.mode.clone(),
                                     rules: lvl.rules.clone(),
                                     skill: lvl.gameplay.skill,
@@ -8342,6 +8629,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         }
         if let Some(LevelChangeRequest {
             product: prod,
+            weapons_product: weapons_prod,
             map_product: map_prod,
             enemy_product: enemy_prod,
             monster_overrides: m_overrides,
@@ -8350,6 +8638,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             movement: mv,
             from_map: _from_map,
             next_map,
+            spawn_target,
             mode: lvl_mode,
             rules: lvl_rules,
             skill: lvl_skill,
@@ -8368,9 +8657,10 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 &corpus_root,
                 user_root.as_deref(),
             ) {
-                match transition_level_full(
+                match transition_level_full_ext(
                     catalog,
                     &prod,
+                    Some(&weapons_prod),
                     Some(&map_prod),
                     Some(&enemy_prod),
                     &m_overrides,
@@ -8378,6 +8668,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     Some(&char_mod),
                     Some(&mv),
                     &next_map,
+                    spawn_target.as_deref(),
                     &lvl_mode,
                     &lvl_rules,
                     lvl_skill,
@@ -8479,7 +8770,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         let mut view_proj = None;
 
         if let Some(lvl) = level.as_mut() {
-            let tick_dt = PlayerController::authentic_tick_dt(lvl.player.spec.family);
+            let tick_dt = lvl.player.active_tick_dt();
             let render_alpha = if fixed_step || tick_dt <= 0.0 {
                 1.0
             } else {
@@ -8686,7 +8977,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 .gameplay
                 .enemy_render_entities_interpolated(render_alpha);
             let weapon_snaps = lvl.gameplay.weapon_render_entities();
-            let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+            let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
             let weapon_slot = lvl.player.active_weapon_slot % specs.len();
             let weapon_spec = &specs[weapon_slot];
             // MG3 Mjolnir double-hit glow combo (`mg3_weapons.qc:385-395`): swap to `progs/v_hammer_glow.mdl`
@@ -8706,20 +8997,23 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             } else {
                 weapon_spec.model
             };
-            let barrel_spec =
-                weapon_barrel_model_for_product(&lvl.product, lvl.weapon_family, weapon_slot)
-                    .or_else(|| {
-                        if lvl.weapon_family == GameFamily::Q3 && weapon_spec.name == "BFG10K" {
-                            Some(("tag_barrel", "models/weapons2/bfg/bfg_barrel.md3"))
-                        } else {
-                            None
-                        }
-                    });
+            let barrel_spec = weapon_barrel_model_for_product(
+                &lvl.weapons_product,
+                lvl.weapon_family,
+                weapon_slot,
+            )
+            .or_else(|| {
+                if lvl.weapon_family == GameFamily::Q3 && weapon_spec.name == "BFG10K" {
+                    Some(("tag_barrel", "models/weapons2/bfg/bfg_barrel.md3"))
+                } else {
+                    None
+                }
+            });
             let continuous_q3_flash = lvl.weapon_family == GameFamily::Q3
                 && matches!(weapon_spec.name, "LIGHTNING GUN" | "GRAPPLING HOOK")
                 && (input_state.attack || lvl.player.fire_anim_progress().is_some());
             let flash_spec = if lvl.gameplay.muzzle_flash_timer > 0.0 || continuous_q3_flash {
-                weapon_flash_model_for_product(&lvl.product, lvl.weapon_family, weapon_slot)
+                weapon_flash_model_for_product(&lvl.weapons_product, lvl.weapon_family, weapon_slot)
                     .or_else(|| {
                         if lvl.weapon_family == GameFamily::Q3
                             && weapon_spec.name == "GAUNTLET"
@@ -8734,18 +9028,28 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 None
             };
 
-            let is_classic_visual = quake_core::seats_fx_hud::is_classic_product_preset(
+            let is_rerelease_active = lvl.gameplay.title_preset.rules.rerelease_features;
+            let is_classic_edition = quake_core::seats_fx_hud::is_classic_product_preset(
                 &lvl.product,
-                ui.ext_hud.is_rerelease,
-            ) && ui
+                is_rerelease_active,
+            );
+            let modern_preset = !ui
                 .menus
                 .settings
                 .visual_preset
                 .eq_ignore_ascii_case("classic");
-            let load_q2_md5 = !is_classic_visual && ui.menus.settings.q2_md5_load;
-            let use_q2_md5 =
-                !is_classic_visual && ui.menus.settings.q2_md5_load && ui.menus.settings.q2_md5_use;
-            let use_q1_md5 = !is_classic_visual && ui.menus.settings.q1_enhanced_models;
+            let use_q2_md5 = ui.menus.settings.q2_md5_load
+                && if is_classic_edition {
+                    modern_preset && ui.menus.settings.q2_md5_use
+                } else {
+                    ui.menus.settings.q2_md5_use || modern_preset
+                };
+            let load_q2_md5 = use_q2_md5;
+            let use_q1_md5 = if is_classic_edition {
+                modern_preset && ui.menus.settings.q1_enhanced_models
+            } else {
+                ui.menus.settings.q1_enhanced_models || modern_preset
+            };
             let smooth_anim = ui.menus.settings.smooth_anim;
             for snap in &sim_snaps {
                 lvl.map_model_cache
@@ -11385,12 +11689,18 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             };
             display.begin_view(&view_state)?;
         } else {
-            let active_seats = if ui.menus.custom.seats != "1" {
-                ui.menus.custom.seats.parse::<usize>().unwrap_or(seat_count)
-            } else {
-                seat_count
-            }
-            .clamp(1, 4);
+            let active_seats = level
+                .as_ref()
+                .map(|l| l.seat_states.len())
+                .filter(|&n| n > 1)
+                .unwrap_or_else(|| {
+                    if ui.menus.custom.seats != "1" {
+                        ui.menus.custom.seats.parse::<usize>().unwrap_or(seat_count)
+                    } else {
+                        seat_count
+                    }
+                })
+                .clamp(1, 4);
             let seat_rects: Vec<Rect> = match active_seats {
                 2 => {
                     let hh = (display.height / 2) as f64;
@@ -11524,7 +11834,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         // Q1 underwater surface warp runs on 3D `SURF_UNDERWATER` geometry in `scene_world.rs`).
         display.set_underwater_warp(0.0, 0.0);
         if let Some(lvl) = &level {
-            let is_rr = lvl.product.contains("rerelease") || lvl.map_product.contains("rerelease");
+            let is_rr = lvl.gameplay.title_preset.rules.rerelease_features;
             for tint in build_view_blend_batches(
                 lvl.map_family,
                 is_rr,
@@ -11577,19 +11887,24 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         ui.ext_hud.dpi_scale = display.dpi_scale();
         ui.ext_hud.profiler_open = ui.menus.settings.profiler_overlay;
         if let Some(lvl) = &level {
-            let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+            let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
+            let is_rr = lvl.gameplay.title_preset.rules.rerelease_features;
             ui.ext_hud.map_family = lvl.map_family;
             ui.ext_hud.weapon_family = lvl.weapon_family;
-            ui.ext_hud.is_rerelease =
-                lvl.product.contains("rerelease") || lvl.map_product.contains("rerelease");
-            ui.ext_hud.q1_sbar_variant =
-                if lvl.product.contains("hipnotic") || lvl.map_product.contains("hipnotic") {
-                    quake_core::seats_fx_hud::Q1SbarVariant::Hipnotic
-                } else if lvl.product.contains("rogue") || lvl.map_product.contains("rogue") {
-                    quake_core::seats_fx_hud::Q1SbarVariant::Rogue
-                } else {
-                    quake_core::seats_fx_hud::Q1SbarVariant::Standard
-                };
+            ui.ext_hud.is_rerelease = is_rr;
+            ui.ext_hud.q1_sbar_variant = if lvl.product.contains("hipnotic")
+                || lvl.weapons_product.contains("hipnotic")
+                || lvl.map_product.contains("hipnotic")
+            {
+                quake_core::seats_fx_hud::Q1SbarVariant::Hipnotic
+            } else if lvl.product.contains("rogue")
+                || lvl.weapons_product.contains("rogue")
+                || lvl.map_product.contains("rogue")
+            {
+                quake_core::seats_fx_hud::Q1SbarVariant::Rogue
+            } else {
+                quake_core::seats_fx_hud::Q1SbarVariant::Standard
+            };
             ui.ext_hud.match_mode = lvl.mode.clone();
             ui.ext_hud.match_rules = lvl.rules.clone();
             ui.ext_hud.keys_mask = u32::from(lvl.gameplay.key_flags().bits());
@@ -11619,13 +11934,58 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             ui.ext_hud.regen_timer = lvl.gameplay.regen_timer;
             ui.ext_hud.flight_timer = lvl.gameplay.flight_timer;
             ui.ext_hud.air_remaining = lvl.gameplay.air_remaining();
+            ui.ext_hud.q2_drowning_vignette = if is_rr
+                && lvl.map_family == GameFamily::Q2
+                && lvl.player.waterlevel == 3
+                && lvl.gameplay.air_remaining() < 9.0
+            {
+                ((9.0 - lvl.gameplay.air_remaining().max(0.0)) / 9.0).clamp(0.0, 1.0) * 0.75
+            } else {
+                0.0
+            };
             let (r_score, b_score) = lvl.gameplay.ctf_scores();
             ui.ext_hud.red_score = r_score;
             ui.ext_hud.blue_score = b_score;
             ui.ext_hud.carrying_flag = lvl.gameplay.carrying_flag;
             ui.ext_hud.horde_wave = lvl.gameplay.horde_wave();
             ui.ext_hud.damage_indicators = lvl.gameplay.damage_indicators().to_vec();
-            ui.ext_hud.captions = lvl.gameplay.captions().to_vec();
+            ui.ext_hud.captions = lvl
+                .gameplay
+                .captions()
+                .iter()
+                .map(|(txt, alpha)| (localize_kex_text(&lvl.localization, txt), *alpha))
+                .collect();
+            if let Some((poi_lbl, poi_deg)) = lvl
+                .gameplay
+                .active_poi_hud(lvl.player.origin, lvl.player.yaw)
+            {
+                ui.ext_hud.rerelease_poi_label =
+                    Some(localize_kex_text(&lvl.localization, &poi_lbl));
+                ui.ext_hud.rerelease_poi_angle_deg = Some(poi_deg);
+            } else {
+                ui.ext_hud.rerelease_poi_label = None;
+                ui.ext_hud.rerelease_poi_angle_deg = None;
+            }
+            let boss_bars = lvl.gameplay.active_boss_healthbars();
+            ui.ext_hud.q2_health_bar_names = [
+                boss_bars[0]
+                    .as_ref()
+                    .map(|(n, _)| localize_kex_text(&lvl.localization, n)),
+                boss_bars[1]
+                    .as_ref()
+                    .map(|(n, _)| localize_kex_text(&lvl.localization, n)),
+            ];
+            ui.ext_hud.q2_health_bar_name = ui.ext_hud.q2_health_bar_names[0]
+                .clone()
+                .or_else(|| ui.ext_hud.q2_health_bar_names[1].clone());
+            ui.ext_hud.q2_health_bars = [
+                boss_bars[0].as_ref().map(|(_, r)| *r),
+                boss_bars[1].as_ref().map(|(_, r)| *r),
+            ];
+            ui.ext_hud.q2_story_text = lvl
+                .gameplay
+                .active_story_text()
+                .map(|s| localize_kex_text(&lvl.localization, s));
             ui.ext_hud.intermission = if lvl.gameplay.intermission_active() {
                 Some(crate::overlay_ui::IntermissionState {
                     map: lvl.map.clone(),
@@ -11645,8 +12005,39 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             ui.ext_hud.weapon_ammo = (0..specs.len())
                 .map(|slot| lvl.gameplay.current_ammo(slot))
                 .collect();
-            let tick_hz =
-                (1.0 / PlayerController::authentic_tick_dt(lvl.player.spec.family)).round();
+            let cap_mult = lvl.gameplay.ammo_cap_mult.max(1);
+            ui.ext_hud.weapon_max_ammo = specs
+                .iter()
+                .map(|s| {
+                    s.ammo_pool.map(|p| {
+                        use crate::gameplay::AmmoPool;
+                        let base_cap = match p {
+                            AmmoPool::Q1Shells | AmmoPool::Q1Rockets | AmmoPool::Q1Cells => 100,
+                            AmmoPool::Q1Nails | AmmoPool::Q1LavaNails => 200,
+                            AmmoPool::Q1MultiRockets | AmmoPool::Q1Plasma => 100,
+                            AmmoPool::Q2Bullets | AmmoPool::Q2Cells | AmmoPool::Q2Flechettes => 200,
+                            AmmoPool::Q2Shells => 100,
+                            AmmoPool::Q2Grenades
+                            | AmmoPool::Q2Rockets
+                            | AmmoPool::Q2Slugs
+                            | AmmoPool::Q2MagSlugs
+                            | AmmoPool::Q2Prox
+                            | AmmoPool::Q2Tesla => 50,
+                            AmmoPool::Q2Trap | AmmoPool::Q2Nuke => 5,
+                            AmmoPool::Q2Disruptor => {
+                                if is_rr {
+                                    12
+                                } else {
+                                    100
+                                }
+                            }
+                            _ => 200,
+                        };
+                        base_cap * cap_mult
+                    })
+                })
+                .collect();
+            let tick_hz = (1.0 / lvl.player.active_tick_dt()).round();
             ui.ext_hud.profiler = crate::overlay_ui::ProfilerStats {
                 fps: fps_smooth,
                 frame_ms: frame_dt * 1000.0,
@@ -11704,7 +12095,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             );
             let hud = match &level {
                 Some(lvl) => {
-                    let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                    let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                     let wslot = lvl.player.active_weapon_slot % specs.len();
                     let wname = specs[wslot].name;
                     HudStats {
@@ -11790,12 +12181,18 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     god: false,
                 },
             };
-            let active_seats = if ui.menus.custom.seats != "1" {
-                ui.menus.custom.seats.parse::<usize>().unwrap_or(seat_count)
-            } else {
-                seat_count
-            }
-            .clamp(1, 4);
+            let active_seats = level
+                .as_ref()
+                .map(|l| l.seat_states.len())
+                .filter(|&n| n > 1)
+                .unwrap_or_else(|| {
+                    if ui.menus.custom.seats != "1" {
+                        ui.menus.custom.seats.parse::<usize>().unwrap_or(seat_count)
+                    } else {
+                        seat_count
+                    }
+                })
+                .clamp(1, 4);
             if hud.in_game && !ui.is_menu() && !ui.is_console() && active_seats > 1 {
                 let viewports = quake_core::seats_fx_hud::compute_split_viewports(
                     active_seats,
@@ -12064,6 +12461,7 @@ fn apply_menu_effects(
             MenuEffect::RestartLevel => {
                 if let Some((
                     prod,
+                    weapons_prod,
                     map_prod,
                     enemy_prod,
                     m_overrides,
@@ -12077,6 +12475,7 @@ fn apply_menu_effects(
                 )) = level.as_ref().map(|l| {
                     (
                         l.product.clone(),
+                        l.weapons_product.clone(),
                         l.map_product.clone(),
                         l.enemy_product.clone(),
                         l.monster_overrides.clone(),
@@ -12095,9 +12494,10 @@ fn apply_menu_effects(
                         corpus_root,
                         user_root,
                     ) {
-                        Ok(catalog) => transition_level_full(
+                        Ok(catalog) => transition_level_full_ext(
                             catalog,
                             &prod,
+                            Some(&weapons_prod),
                             Some(&map_prod),
                             Some(&enemy_prod),
                             &m_overrides,
@@ -12105,6 +12505,7 @@ fn apply_menu_effects(
                             Some(&char_mod),
                             Some(&mv),
                             &map_name,
+                            None,
                             &lvl_mode,
                             &lvl_rules,
                             lvl_skill,
@@ -12135,6 +12536,7 @@ fn apply_menu_effects(
             }
             MenuEffect::LaunchGame {
                 product,
+                weapons_product,
                 map_product,
                 enemy_product,
                 monster_overrides,
@@ -12145,6 +12547,8 @@ fn apply_menu_effects(
                 mode,
                 rules,
                 skill,
+                grapple,
+                seats: launch_seats,
                 title,
                 hosting_kind,
                 hosting_port,
@@ -12173,9 +12577,10 @@ fn apply_menu_effects(
                     corpus_root,
                     user_root,
                 ) {
-                    Ok(catalog) => transition_level_full(
+                    Ok(catalog) => transition_level_full_ext(
                         catalog,
                         &product,
+                        weapons_product.as_deref(),
                         map_product.as_deref(),
                         enemy_product.as_deref(),
                         &monster_overrides,
@@ -12183,6 +12588,7 @@ fn apply_menu_effects(
                         character_model.as_deref(),
                         movement_spec.as_deref(),
                         &map,
+                        None,
                         &mode,
                         &rules,
                         skill,
@@ -12199,9 +12605,37 @@ fn apply_menu_effects(
                     Ok(()) => {
                         if let Some(lvl) = level.as_mut() {
                             apply_settings_to_player(&ui.menus.settings, &mut lvl.player);
+                            let clamped_seats = launch_seats.clamp(1, 4);
+                            let seat_fam = match lvl.map_family {
+                                GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
+                                GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
+                                GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
+                            };
+                            lvl.seat_states = (0..clamped_seats)
+                                .map(|idx| {
+                                    quake_core::seats_fx_hud::SeatRuntimeState::new(
+                                        idx,
+                                        seat_fam,
+                                        lvl.player.move_variant.is_quakeworld(),
+                                        lvl.gameplay.title_preset.rules.rerelease_features,
+                                    )
+                                })
+                                .collect();
+                            if grapple {
+                                let specs = weapon_specs_for_product(
+                                    &lvl.weapons_product,
+                                    lvl.weapon_family,
+                                );
+                                if let Some(hslot) = specs
+                                    .iter()
+                                    .position(|s| s.name.eq_ignore_ascii_case("GRAPPLING HOOK"))
+                                {
+                                    lvl.gameplay.owned_weapons |= 1u32 << hslot;
+                                }
+                            }
                             ui.push_console(format!(
-                                "Loaded {} ({}) enemies={} mode={mode} skill={skill} ({title})",
-                                lvl.product, lvl.map, lvl.enemy_product
+                                "Loaded {} [weapons={}] ({}) enemies={} mode={mode} skill={skill} ({title})",
+                                lvl.product, lvl.weapons_product, lvl.map, lvl.enemy_product
                             ));
                         }
                         ui.menus.controller.close_all();
@@ -12743,8 +13177,10 @@ fn handle_sdl_event(
                         }
                         "next-weapon" if down && !repeat => {
                             if let Some(lvl) = level.as_mut() {
-                                let specs =
-                                    weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                                let specs = weapon_specs_for_product(
+                                    &lvl.weapons_product,
+                                    lvl.weapon_family,
+                                );
                                 let next = lvl
                                     .gameplay
                                     .cycle_owned_weapon(lvl.player.active_weapon_slot, 1);
@@ -12768,8 +13204,10 @@ fn handle_sdl_event(
                         }
                         "previous-weapon" if down && !repeat => {
                             if let Some(lvl) = level.as_mut() {
-                                let specs =
-                                    weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                                let specs = weapon_specs_for_product(
+                                    &lvl.weapons_product,
+                                    lvl.weapon_family,
+                                );
                                 let prev = lvl
                                     .gameplay
                                     .cycle_owned_weapon(lvl.player.active_weapon_slot, -1);
@@ -12814,7 +13252,8 @@ fn handle_sdl_event(
                 SCANCODE_PAGEDOWN => input.look_down = down,
                 SCANCODE_1..=SCANCODE_0 if down && !repeat => {
                     if let Some(lvl) = level.as_mut() {
-                        let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                        let specs =
+                            weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                         let mut slot = (scancode - SCANCODE_1) as usize;
                         // Q1 CTF (`weapons.qc:1036`): pressing `1` toggles between Axe and Grappling Hook.
                         if slot == 0 && lvl.weapon_family == GameFamily::Q1 {
@@ -12835,7 +13274,7 @@ fn handle_sdl_event(
                             } else if lvl.weapon_family == GameFamily::Q1
                                 && !has_ammo_for_weapon_slot(
                                     &lvl.gameplay,
-                                    &lvl.product,
+                                    &lvl.weapons_product,
                                     lvl.weapon_family,
                                     slot,
                                 )
@@ -12934,7 +13373,7 @@ fn handle_sdl_event(
                                 && (lvl.weapon_family != GameFamily::Q1
                                     || has_ammo_for_weapon_slot(
                                         &lvl.gameplay,
-                                        &lvl.product,
+                                        &lvl.weapons_product,
                                         lvl.weapon_family,
                                         sel,
                                     ));
@@ -13057,7 +13496,7 @@ fn handle_sdl_event(
         SdlEvent::MouseWheel { y, .. } if y != 0 => {
             if ui.is_gameplay() {
                 if let Some(lvl) = level.as_mut() {
-                    let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                    let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                     let delta = if y > 0 { 1 } else { -1 };
                     let next = lvl
                         .gameplay
@@ -13244,7 +13683,8 @@ fn execute_console_command(
                         ui.push_console(format!("Armor: {}", lvl.gameplay.armor));
                     }
                     Some("weapons") => {
-                        let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                        let specs =
+                            weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                         for slot in 0..specs.len().min(32) {
                             lvl.gameplay.owned_weapons |= 1u32 << slot;
                         }
@@ -13258,7 +13698,8 @@ fn execute_console_command(
                         ui.push_console("Filled all ammo pools");
                     }
                     Some(_) => {
-                        let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                        let specs =
+                            weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                         let needle = arg_lower
                             .trim_start_matches("weapon_")
                             .trim_start_matches("item_")
@@ -13373,7 +13814,7 @@ fn execute_console_command(
                 parts.get(1).and_then(|s| s.parse::<usize>().ok()),
                 level.as_mut(),
             ) {
-                let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                 // Q1 CTF (`weapons.qc:1036,1116`): impulse 22 = Hook, impulse 31 = Axe,
                 // impulse 1 toggles Axe/Hook.
                 let slot_opt = if num == 22 && lvl.weapon_family == GameFamily::Q1 {
@@ -13400,7 +13841,7 @@ fn execute_console_command(
                             && (!lvl.gameplay.owns_weapon(slot)
                                 || !has_ammo_for_weapon_slot(
                                     &lvl.gameplay,
-                                    &lvl.product,
+                                    &lvl.weapons_product,
                                     lvl.weapon_family,
                                     slot,
                                 ))
@@ -13472,7 +13913,7 @@ fn execute_console_command(
         "use" | "use_only" => {
             if let Some(lvl) = level.as_mut() {
                 let target = parts[1..].join(" ").to_ascii_lowercase();
-                let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                 if let Some((slot, spec)) = specs.iter().enumerate().find(|(_, s)| {
                     let sn = s.name.to_ascii_lowercase();
                     sn == target || sn.contains(&target)
@@ -13480,7 +13921,7 @@ fn execute_console_command(
                     if lvl.gameplay.owns_weapon(slot)
                         && has_ammo_for_weapon_slot(
                             &lvl.gameplay,
-                            &lvl.product,
+                            &lvl.weapons_product,
                             lvl.weapon_family,
                             slot,
                         )
@@ -13515,7 +13956,7 @@ fn execute_console_command(
         "drop" => {
             if let Some(lvl) = level.as_mut() {
                 let target = parts[1..].join(" ").to_ascii_lowercase();
-                let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                 if let Some((slot, spec)) = specs.iter().enumerate().find(|(_, s)| {
                     let sn = s.name.to_ascii_lowercase();
                     sn == target || sn.contains(&target)
@@ -13538,7 +13979,7 @@ fn execute_console_command(
         "weaplast" | "lastweap" => {
             if let Some(lvl) = level.as_mut() {
                 let prev = lvl.last_weapon_slot;
-                let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                 if prev < specs.len()
                     && lvl.gameplay.owns_weapon(prev)
                     && prev != lvl.player.active_weapon_slot
@@ -13551,7 +13992,7 @@ fn execute_console_command(
         }
         "inven" => {
             if let Some(lvl) = level.as_ref() {
-                let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                 ui.ext_hud.q2_inventory_items = specs
                     .iter()
                     .enumerate()
@@ -13579,7 +14020,7 @@ fn execute_console_command(
         }
         "invnext" => {
             if let Some(lvl) = level.as_mut() {
-                let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                 lvl.selected_inv_idx = (lvl.selected_inv_idx + 1) % specs.len().max(1);
                 ui.ext_hud.q2_inventory_selected = lvl
                     .selected_inv_idx
@@ -13592,7 +14033,7 @@ fn execute_console_command(
         }
         "invprev" => {
             if let Some(lvl) = level.as_mut() {
-                let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                 let len = specs.len().max(1);
                 lvl.selected_inv_idx = (lvl.selected_inv_idx + len - 1) % len;
                 ui.ext_hud.q2_inventory_selected = lvl
@@ -13606,7 +14047,7 @@ fn execute_console_command(
         }
         "invuse" => {
             if let Some(lvl) = level.as_mut() {
-                let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                 let idx = lvl.selected_inv_idx % specs.len().max(1);
                 if lvl.gameplay.owns_weapon(idx) {
                     lvl.last_weapon_slot = lvl.player.active_weapon_slot;
@@ -13618,7 +14059,7 @@ fn execute_console_command(
         }
         "invdrop" => {
             if let Some(lvl) = level.as_mut() {
-                let specs = weapon_specs_for_product(&lvl.product, lvl.weapon_family);
+                let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
                 let idx = lvl.selected_inv_idx % specs.len().max(1);
                 if idx > 0 && lvl.gameplay.owns_weapon(idx) {
                     lvl.gameplay.owned_weapons &= !(1u32 << idx);
@@ -13838,6 +14279,7 @@ fn execute_console_command(
                         .map(|p| p.id.clone())
                 })
                 .unwrap_or_else(|| "q1-classic-id1".to_string());
+            let target_weapons_product = level.as_ref().map(|l| l.weapons_product.clone());
             let target_map_product = level.as_ref().map(|l| l.map_product.clone());
             let target_enemy_product = level.as_ref().map(|l| l.enemy_product.clone());
             let target_overrides = level
@@ -13858,9 +14300,10 @@ fn execute_console_command(
             let target_skill = level.as_ref().map(|l| l.gameplay.skill).unwrap_or(1);
             let res = match ensure_catalog(owned_catalog, preloaded_catalog, corpus_root, user_root)
             {
-                Ok(catalog) => transition_level_full(
+                Ok(catalog) => transition_level_full_ext(
                     catalog,
                     &target_product,
+                    target_weapons_product.as_deref(),
                     target_map_product.as_deref(),
                     target_enemy_product.as_deref(),
                     &target_overrides,
@@ -13868,6 +14311,7 @@ fn execute_console_command(
                     target_char_mod.as_deref(),
                     target_movement.as_deref(),
                     map_arg,
+                    None,
                     &target_mode,
                     &target_rules,
                     target_skill,
@@ -13930,6 +14374,7 @@ fn execute_console_command(
                 .as_ref()
                 .map(|l| l.product.clone())
                 .unwrap_or_else(|| "q1-classic-id1".to_string());
+            let cur_weapons_prod = level.as_ref().map(|l| l.weapons_product.clone());
             let cur_enemy_prod = level.as_ref().map(|l| l.enemy_product.clone());
             let cur_overrides = level
                 .as_ref()
@@ -13953,9 +14398,10 @@ fn execute_console_command(
                 .unwrap_or_else(|| default_map_for_product(map_prod_arg));
             let res = match ensure_catalog(owned_catalog, preloaded_catalog, corpus_root, user_root)
             {
-                Ok(catalog) => transition_level_full(
+                Ok(catalog) => transition_level_full_ext(
                     catalog,
                     &cur_prod,
+                    cur_weapons_prod.as_deref(),
                     Some(map_prod_arg),
                     cur_enemy_prod.as_deref(),
                     &cur_overrides,
@@ -13963,6 +14409,7 @@ fn execute_console_command(
                     cur_char_mod.as_deref(),
                     cur_move.as_deref(),
                     &map_arg,
+                    None,
                     &cur_mode,
                     &cur_rules,
                     cur_skill,
@@ -13981,9 +14428,9 @@ fn execute_console_command(
                         apply_settings_to_player(&ui.menus.settings, &mut lvl.player);
                         ui.push_console(format!(
                             "Mixed {} weapons on {} ({})",
-                            lvl.product, lvl.map_product, lvl.map
+                            lvl.weapons_product, lvl.map_product, lvl.map
                         ));
-                        ui.show_banner(format!("MIX: {} on {}", lvl.product, lvl.map));
+                        ui.show_banner(format!("MIX: {} on {}", lvl.weapons_product, lvl.map));
                     }
                     ui.set_mode(UiMode::Gameplay, true);
                 }
@@ -14001,6 +14448,10 @@ fn execute_console_command(
                 "q3" => "q3-baseq3",
                 _ => arg,
             };
+            let cur_prod = level
+                .as_ref()
+                .map(|l| l.product.clone())
+                .unwrap_or_else(|| weapon_prod.to_string());
             let cur_map_prod = level
                 .as_ref()
                 .map(|l| l.map_product.clone())
@@ -14028,9 +14479,10 @@ fn execute_console_command(
             let cur_skill = level.as_ref().map(|l| l.gameplay.skill).unwrap_or(1);
             let res = match ensure_catalog(owned_catalog, preloaded_catalog, corpus_root, user_root)
             {
-                Ok(catalog) => transition_level_full(
+                Ok(catalog) => transition_level_full_ext(
                     catalog,
-                    weapon_prod,
+                    &cur_prod,
+                    Some(weapon_prod),
                     Some(&cur_map_prod),
                     cur_enemy_prod.as_deref(),
                     &cur_overrides,
@@ -14038,6 +14490,7 @@ fn execute_console_command(
                     cur_char_mod.as_deref(),
                     cur_move.as_deref(),
                     &cur_map,
+                    None,
                     &cur_mode,
                     &cur_rules,
                     cur_skill,
@@ -14054,8 +14507,11 @@ fn execute_console_command(
                 Ok(()) => {
                     if let Some(lvl) = level.as_mut() {
                         apply_settings_to_player(&ui.menus.settings, &mut lvl.player);
-                        ui.push_console(format!("Equipped {} arsenal on {}", lvl.product, lvl.map));
-                        ui.show_banner(format!("ARSENAL: {}", lvl.product));
+                        ui.push_console(format!(
+                            "Equipped {} arsenal on {}",
+                            lvl.weapons_product, lvl.map
+                        ));
+                        ui.show_banner(format!("ARSENAL: {}", lvl.weapons_product));
                     }
                     ui.set_mode(UiMode::Gameplay, true);
                 }
@@ -14077,6 +14533,7 @@ fn execute_console_command(
                 .as_ref()
                 .map(|l| l.product.clone())
                 .unwrap_or_else(|| "q1-classic-id1".to_string());
+            let cur_weapons_prod = level.as_ref().map(|l| l.weapons_product.clone());
             let cur_map_prod = level
                 .as_ref()
                 .map(|l| l.map_product.clone())
@@ -14103,9 +14560,10 @@ fn execute_console_command(
             let cur_skill = level.as_ref().map(|l| l.gameplay.skill).unwrap_or(1);
             let res = match ensure_catalog(owned_catalog, preloaded_catalog, corpus_root, user_root)
             {
-                Ok(catalog) => transition_level_full(
+                Ok(catalog) => transition_level_full_ext(
                     catalog,
                     &cur_prod,
+                    cur_weapons_prod.as_deref(),
                     Some(&cur_map_prod),
                     Some(enemy_prod),
                     &cur_overrides,
@@ -14113,6 +14571,7 @@ fn execute_console_command(
                     cur_char_mod.as_deref(),
                     cur_move.as_deref(),
                     &cur_map,
+                    None,
                     &cur_mode,
                     &cur_rules,
                     cur_skill,
@@ -14142,13 +14601,19 @@ fn execute_console_command(
         }
         "movement" => {
             if let (Some(&arg), Some(lvl)) = (parts.get(1), level.as_mut()) {
-                let (fam, qw, label) = parse_movement_spec(Some(arg), lvl.weapon_family);
-                lvl.player.spec = crate::player_controller::PlayerHullSpec::for_movement(fam, qw);
+                let variant = crate::player_controller::MoveVariant::from_spec_and_context(
+                    Some(arg),
+                    &lvl.product,
+                    &lvl.map,
+                    &lvl.mode,
+                );
+                lvl.player.set_move_variant(variant);
+                let label = variant.label().to_ascii_uppercase();
                 lvl.movement_label = label.clone();
                 ui.push_console(format!("Movement physics set to {label}"));
                 ui.show_banner(format!("MOVEMENT: {label}"));
             } else {
-                ui.push_console("Usage: movement <q1|q2|q3|qw>");
+                ui.push_console("Usage: movement <q1|qw|q2|q2-rerelease|q2-n64|q3>");
             }
         }
         "preset" => {
@@ -15219,5 +15684,47 @@ mod model_anim_tests {
             &dummy_white,
         );
         assert_eq!(q2_blends.len(), 1);
+    }
+
+    #[test]
+    fn kex_localization_merges_platform_keys_qlk_and_format_args() {
+        let mut table = HashMap::new();
+        parse_kex_localization_text(
+            r#"
+            // Base stub vs override + platform qualifiers
+            m_logging_in_multi = "Logging into PC multiplayer"
+            m_logging_in_multi <switch> = "Logging into Nintendo Online"
+            g_n64_crouching = "Crouching is disabled in Quake II 64."
+            m_item.pickup = "Picked up {0} ({1} ammo)"
+            m_seq_fmt = "Door {} requires {}"
+            item_key = "Silver Key"
+            "#,
+            &mut table,
+        );
+        assert_eq!(
+            table.get("m_logging_in_multi").map(String::as_str),
+            Some("Logging into PC multiplayer"),
+            "non-PC <switch> qualifier must not overwrite PC entry"
+        );
+        assert_eq!(
+            localize_kex_text(&table, "$g_n64_crouching"),
+            "Crouching is disabled in Quake II 64."
+        );
+        assert_eq!(
+            localize_kex_text(&table, "\x1c$m_item.pickup\t$item_key\t25"),
+            "Picked up Silver Key (25 ammo)"
+        );
+        let qlk = quake_core::localization_key::encode_localization_key(
+            "$m_seq_fmt",
+            &["North", "$item_key"],
+        );
+        assert_eq!(
+            localize_kex_text(&table, &qlk),
+            "Door North requires Silver Key"
+        );
+        assert_eq!(
+            localize_kex_text(&table, "Found $item_key."),
+            "Found Silver Key."
+        );
     }
 }

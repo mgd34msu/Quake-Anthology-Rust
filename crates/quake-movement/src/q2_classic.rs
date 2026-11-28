@@ -244,7 +244,7 @@ impl<'n, 't> ClassicMove<'n, 't> {
                 [self.pm.maxs[0], self.pm.maxs[1], 32.0],
                 self.pml.origin,
             );
-            if !trace.all_solid && !trace.start_solid {
+            if !trace.all_solid {
                 self.pm.state.pm_flags &= !PMF_DUCKED;
             }
         }

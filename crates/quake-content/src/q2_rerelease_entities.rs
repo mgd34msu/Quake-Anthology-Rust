@@ -200,6 +200,7 @@ pub const RERELEASE_ENTITY_CLASSNAMES: &[&str] = &[
     "misc_hologram",
     "misc_lavaball",
     "misc_player_mannequin",
+    "misc_model",
 ];
 
 /// Deathmatch-removed entity classnames (`Q2RereleaseEntities::spawn`).
@@ -230,6 +231,12 @@ pub fn rerelease_entity_spawn(classname: &str, deathmatch: bool) -> bool {
 /// Whether the spawn is removed instead of created (deathmatch removals).
 pub fn rerelease_entity_removed(classname: &str, deathmatch: bool) -> bool {
     deathmatch && DEATHMATCH_REMOVED.contains(&classname)
+}
+
+/// `SP_misc_model` (`g_misc.cpp:2533-2537` / `g_spawn.cpp:2376`):
+/// static decorative model bound from `ent->model` and linked into the world.
+pub fn misc_model_spawn(model: Option<&str>) -> Option<&str> {
+    model.filter(|m| !m.is_empty())
 }
 
 /// Think callback names for rerelease entities (world-text driven).

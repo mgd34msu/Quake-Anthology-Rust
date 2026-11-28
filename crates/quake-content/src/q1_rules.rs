@@ -1165,8 +1165,6 @@ pub fn q1_obituary_full(input: &ObituaryInput) -> ObituaryLive {
                 vec![victim.name.clone()],
             );
         }
-    }
-    if let Some(att) = attacker {
         if !att.kill_string.is_empty() {
             return mk(
                 Some(att.kill_string.clone()),
@@ -1177,6 +1175,54 @@ pub fn q1_obituary_full(input: &ObituaryInput) -> ObituaryLive {
                 None,
                 vec![victim.name.clone()],
             );
+        }
+        if !classic {
+            if att.is_monster {
+                let variant = att.aflag != 0.0;
+                if let Some(key) = mg_monster_key(&att.classname, variant) {
+                    let what = CTF_LOG_MONSTERS
+                        .iter()
+                        .find(|(k, _)| *k == att.classname.as_str())
+                        .map(|(_, v)| (*v).to_string())
+                        .unwrap_or_else(|| "died".to_string());
+                    return mk(
+                        Some(key.to_string()),
+                        Some(victim.token),
+                        -1,
+                        what,
+                        None,
+                        None,
+                        vec![victim.name.clone()],
+                    );
+                }
+            }
+            let rerelease_hazard = mg_hazard_key(&att.classname)
+                .map(|k| {
+                    let what = match att.classname.as_str() {
+                        "explo_box" => "explosion",
+                        "trap_shooter" | "trap_spikeshooter" => "spiked",
+                        "fireball" => "fireball",
+                        "trigger_changelevel" => "noexit",
+                        _ => "died",
+                    };
+                    (k, what)
+                })
+                .or(match att.classname.as_str() {
+                    "misc_explobox" | "misc_explobox2" => Some(("$qc_ks_blew_up", "explosion")),
+                    "misc_fireball" => Some(("$qc_ks_lavaball", "fireball")),
+                    _ => None,
+                });
+            if let Some((key, what)) = rerelease_hazard {
+                return mk(
+                    Some(key.to_string()),
+                    Some(victim.token),
+                    -1,
+                    what.to_string(),
+                    None,
+                    None,
+                    vec![victim.name.clone()],
+                );
+            }
         }
     }
     let key = if input.death_type == "falling" {

@@ -45,6 +45,9 @@ pub const GLADB_MASS: f64 = 350.0;
 pub const GLADB_CLASSNAME: &str = "monster_gladb";
 pub const GLADB_ARMOR_CELLS: f64 = 250.0;
 pub const GLADB_ARMOR_TYPE: f64 = 2.0;
+/// Rerelease gladiator bounds (`rerelease/m_gladiator.cpp`: `{-32, -32, -24}..{32, 32, 42}`).
+pub const GLADIATOR_RR_BOUNDS_MIN: [f64; 3] = [-32.0, -32.0, -24.0];
+pub const GLADIATOR_RR_BOUNDS_MAX: [f64; 3] = [32.0, 32.0, 42.0];
 
 /// Arachnid species stats.
 pub const ARACHNID_HEALTH: f64 = 1000.0;
@@ -499,6 +502,42 @@ pub fn create_rerelease_supertank_definitions(is_n64: bool) -> Vec<Q2MonsterDefi
     supertank_definitions()
 }
 
+/// Rerelease gladiator definition row (`maxs.z = 42.0` per `rerelease/m_gladiator.cpp`).
+pub fn gladiator_definition() -> Q2MonsterDefinition {
+    Q2MonsterDefinition {
+        classname: GLADIATOR_CLASSNAME,
+        kind: GLADIATOR_KIND,
+        model: GLADIATOR_MODEL,
+        health: GLADIATOR_HEALTH,
+        gib_health: GLADIATOR_GIB,
+        mass: GLADIATOR_MASS,
+        bounds_min: GLADIATOR_RR_BOUNDS_MIN,
+        bounds_max: GLADIATOR_RR_BOUNDS_MAX,
+        scale: GLADIATOR_SCALE,
+        initial_move: GLADIATOR_INITIAL_MOVE,
+        has_melee: true,
+        has_ranged: true,
+        blind_fire: false,
+        skin: 0,
+        count: 0,
+        expansion: Some("rerelease"),
+    }
+}
+
+/// Rerelease gladb definition row (`monster_gladb`, shares Rerelease gladiator `42.0` top bound).
+pub fn gladb_definition() -> Q2MonsterDefinition {
+    let mut def = gladiator_definition();
+    def.classname = GLADB_CLASSNAME;
+    def.health = GLADB_HEALTH;
+    def.mass = GLADB_MASS;
+    def
+}
+
+/// Both Rerelease gladiator definitions (`gladiator`, `gladb`).
+pub fn gladiator_definitions() -> Vec<Q2MonsterDefinition> {
+    vec![gladiator_definition(), gladb_definition()]
+}
+
 /// Think callback names for the host scheduler.
 pub fn think_callbacks() -> Vec<&'static str> {
     SUPERTANK_THINK.to_vec()
@@ -653,8 +692,8 @@ pub fn execute_supertank_die(
         let m = director.get(actor)?;
         (host.health(actor), m.gib_health, m.spawnflags, m.dead)
     };
-    let should_gib = health <= gib_health;
-    if (spawnflags & (1 << 16)) != 0 {
+    let should_gib = health < gib_health;
+    if (spawnflags & 16) != 0 {
         if should_gib {
             if let Some(m) = director.get_mut(actor) {
                 m.dead = true;
@@ -826,7 +865,7 @@ pub fn execute_gladiator_die(
         let m = director.get(actor)?;
         (host.health(actor), m.gib_health, m.dead)
     };
-    let should_gib = health <= gib_health;
+    let should_gib = health < gib_health;
     if dead && !should_gib {
         return None;
     }
@@ -911,7 +950,7 @@ pub fn execute_arachnid_die(
         let m = director.get(actor)?;
         (host.health(actor), m.gib_health, m.dead)
     };
-    let should_gib = health <= gib_health;
+    let should_gib = health < gib_health;
     if dead && !should_gib {
         return None;
     }
@@ -1524,7 +1563,7 @@ pub fn execute_supertank_dead(
         Some(m) => m.spawnflags,
         None => return false,
     };
-    if (spawnflags & (1 << 16)) == 0 {
+    if (spawnflags & 16) == 0 {
         execute_supertank_gib(director, actor, host);
         return true;
     }
@@ -1577,7 +1616,7 @@ pub fn execute_supertank_boss_explode(
     host: &mut dyn Q2MonsterHost,
 ) -> Option<BossExplodePlan> {
     let spawnflags = director.get(actor)?.spawnflags;
-    if (spawnflags & (1 << 16)) != 0 {
+    if (spawnflags & 16) != 0 {
         return None;
     }
     Some(BossExplodePlan {

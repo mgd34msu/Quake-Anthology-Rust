@@ -144,7 +144,7 @@ impl AmmoCapModifier {
         m
     }
 
-    /// Classic Q2 + Xatrix + Rogue `Pickup_Pack` (`g_items.c:260-335`).
+    /// Classic Q2 + Xatrix + Rogue `Pickup_Pack` (`g_items.c:260-335`, `original/rogue/g_items.c:365`).
     pub fn ammo_pack_classic() -> Self {
         Self {
             name: "Ammo Pack",
@@ -168,7 +168,7 @@ impl AmmoCapModifier {
                 (ammo_pools::SLUGS, 10),
                 (ammo_pools::MAG_SLUGS, 10),
                 (ammo_pools::FLECHETTES, 50),
-                (ammo_pools::DISRUPTOR, 3),
+                (ammo_pools::DISRUPTOR, 15),
             ],
         }
     }
@@ -181,6 +181,11 @@ impl AmmoCapModifier {
                 *cap = 300;
             } else if *pool == ammo_pools::DISRUPTOR {
                 *cap = 30;
+            }
+        }
+        for (pool, grant) in &mut m.grants {
+            if *pool == ammo_pools::DISRUPTOR {
+                *grant = 3;
             }
         }
         m
@@ -289,13 +294,13 @@ impl AmmoBank {
     }
 
     /// Initializes standard base caps across all built-in pools (`classic_rogue` selects
-    /// `50` Tesla / `100` Disruptor vs Rerelease `5` Tesla / `15` Disruptor).
+    /// `50` Tesla / `100` Disruptor vs Rerelease `5` Tesla / `12` Disruptor; default `ROCKETS` `50`).
     pub fn with_default_caps(classic_rogue: bool) -> Self {
         let mut bank = Self::new();
         let defaults = [
             (ammo_pools::SHELLS, 100),
             (ammo_pools::NAILS, 200),
-            (ammo_pools::ROCKETS, 100),
+            (ammo_pools::ROCKETS, 50),
             (ammo_pools::CELLS, 200),
             (ammo_pools::LAVA_NAILS, 200),
             (ammo_pools::MULTI_ROCKETS, 100),
@@ -308,7 +313,7 @@ impl AmmoBank {
             (ammo_pools::FLECHETTES, 200),
             (ammo_pools::TESLA, if classic_rogue { 50 } else { 5 }),
             (ammo_pools::PROX, 50),
-            (ammo_pools::DISRUPTOR, if classic_rogue { 100 } else { 15 }),
+            (ammo_pools::DISRUPTOR, if classic_rogue { 100 } else { 12 }),
             (ammo_pools::LIGHTNING, 200),
             (ammo_pools::BFG, 200),
             (ammo_pools::BELT, 200),
@@ -496,6 +501,10 @@ pub struct ActiveArmorLayer {
     pub shutoff_sound: Option<&'static str>,
     /// Optional sound played when this layer absorbs a hit (`"shield/hit.wav"`).
     pub hit_sound: Option<&'static str>,
+    /// Q2 Power Screen/Shield `DAMAGE_ENERGY` penalty (`0.5x` effective cell capacity `max(1, save / 2)` & `2x` cell drain).
+    pub power_armor_energy_penalty: bool,
+    /// Q2 Rerelease Power Screen/Shield `save = max(1, ...)` + `max(damage_per_cell, power_used)` cell floor (`g_combat.cpp:224-252`).
+    pub rerelease_min_cell_floor: bool,
 }
 
 impl ActiveArmorLayer {
@@ -525,6 +534,8 @@ impl ActiveArmorLayer {
             max_points: Some(100.0),
             shutoff_sound: None,
             hit_sound: None,
+            power_armor_energy_penalty: false,
+            rerelease_min_cell_floor: false,
         }
     }
 
@@ -572,6 +583,8 @@ impl ActiveArmorLayer {
             max_points: Some(50.0),
             shutoff_sound: None,
             hit_sound: None,
+            power_armor_energy_penalty: false,
+            rerelease_min_cell_floor: false,
         }
     }
 
@@ -619,7 +632,16 @@ impl ActiveArmorLayer {
             max_points: None,
             shutoff_sound: Some("misc/power2.wav"),
             hit_sound: None,
+            power_armor_energy_penalty: true,
+            rerelease_min_cell_floor: false,
         }
+    }
+
+    /// Q2 Rerelease Power Screen (`save = max(1, damage / 3)` + `max(damage_per_cell, power_used)` cell floor).
+    pub const fn q2_power_screen_rerelease() -> Self {
+        let mut l = Self::q2_power_screen();
+        l.rerelease_min_cell_floor = true;
+        l
     }
 
     /// Q2 Power Shield: 360° coverage, `save_ratio = 2/3` (`0.666...`), `0.5` cells/dmg
@@ -648,7 +670,22 @@ impl ActiveArmorLayer {
             max_points: None,
             shutoff_sound: Some("misc/power2.wav"),
             hit_sound: None,
+            power_armor_energy_penalty: true,
+            rerelease_min_cell_floor: false,
         }
+    }
+
+    /// Q2 Rerelease Power Shield (`save = max(1, (2 * damage) / 3)` + `max(damage_per_cell, power_used)` cell floor).
+    pub const fn q2_power_shield_rerelease(one_to_one_cells: bool) -> Self {
+        let mut l = Self::q2_power_shield(one_to_one_cells);
+        l.rerelease_min_cell_floor = true;
+        l
+    }
+
+    /// Builder toggle for Rerelease minimum cell floor (`g_combat.cpp:224-252`).
+    pub const fn with_rerelease_min_cell_floor(mut self, enabled: bool) -> Self {
+        self.rerelease_min_cell_floor = enabled;
+        self
     }
 
     /// Q1 Rogue 30s timed Power Shield (`shield.qc:54-110`): frontal ±90° (`dot > 0.0`),
@@ -677,6 +714,8 @@ impl ActiveArmorLayer {
             max_points: None,
             shutoff_sound: Some("shield/fadeout.wav"),
             hit_sound: Some("shield/hit.wav"),
+            power_armor_energy_penalty: false,
+            rerelease_min_cell_floor: false,
         }
     }
 
@@ -707,6 +746,8 @@ impl ActiveArmorLayer {
             max_points: Some(200.0),
             shutoff_sound: None,
             hit_sound: None,
+            power_armor_energy_penalty: false,
+            rerelease_min_cell_floor: false,
         }
     }
 }
@@ -851,6 +892,31 @@ impl ArmorStack {
         ammo: &mut AmmoBank,
         victim_is_invuln: bool,
     ) -> ArmorAbsorptionResult {
+        self.absorb_damage(
+            damage,
+            dflags,
+            to_attacker_3d,
+            victim_forward_3d,
+            ammo,
+            victim_is_invuln,
+            false,
+        )
+    }
+
+    /// Evaluates every enabled armor layer in stack order against `damage`, supporting
+    /// Q2 Power Screen/Shield `DAMAGE_ENERGY` `0.5x` capacity / `2x` cell drain and
+    /// Q2 Rerelease `save = max(1, ...)` + `max(damage_per_cell, power_used)` cell floor (`rerelease/g_combat.cpp:207-265`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn absorb_damage(
+        &mut self,
+        damage: f32,
+        dflags: DamageFlags,
+        to_attacker_3d: Option<Vec3>,
+        victim_forward_3d: Vec3,
+        ammo: &mut AmmoBank,
+        victim_is_invuln: bool,
+        rerelease_min_cell_floor: bool,
+    ) -> ArmorAbsorptionResult {
         let mut out = ArmorAbsorptionResult {
             remaining_damage: damage.max(0.0),
             ..ArmorAbsorptionResult::default()
@@ -900,11 +966,12 @@ impl ArmorStack {
                 continue;
             }
 
-            let raw_save = match layer.rounding {
+            let use_min_floor = rerelease_min_cell_floor || layer.rerelease_min_cell_floor;
+            let mut raw_save = match layer.rounding {
                 ArmorRounding::Ceil => (out.remaining_damage * ratio).ceil(),
                 ArmorRounding::FloorInt => {
                     let dmg_int = out.remaining_damage.floor() as i32;
-                    // Exact integer division matching Q2 `g_combat.c:228,234`.
+                    // Exact integer division matching Q2 `g_combat.c:228,234` / `g_combat.cpp:210,219`.
                     if (ratio - (1.0 / 3.0)).abs() < 1e-4 {
                         (dmg_int / 3) as f32
                     } else if (ratio - (2.0 / 3.0)).abs() < 1e-4 {
@@ -914,6 +981,9 @@ impl ArmorStack {
                     }
                 }
             };
+            if use_min_floor && layer.resource_pool.is_some() && out.remaining_damage >= 1.0 {
+                raw_save = raw_save.max(1.0);
+            }
             let desired_save = if let Some(max_a) = layer.spec.max_absorb {
                 raw_save.min(max_a)
             } else {
@@ -929,22 +999,36 @@ impl ArmorStack {
                 if available_cells == 0 {
                     continue;
                 }
-                let mut cost_per_point = layer.spec.resource_cost_per_point.max(0.0);
-                if no_reg_armor {
-                    // Rogue ETF drains 2x power-armor cells.
-                    cost_per_point *= 2.0;
-                }
-                let max_savable = if cost_per_point > 0.0 {
-                    ((available_cells as f32) / cost_per_point).floor()
+                let cost_per_point = layer.spec.resource_cost_per_point.max(0.0);
+                let energy_penalized = (is_energy && layer.power_armor_energy_penalty)
+                    || (no_reg_armor && !use_min_floor);
+
+                let (max_savable, damage_per_cell) = if cost_per_point > 0.0 {
+                    let dpc = (1.0 / cost_per_point).round().max(1.0) as i32;
+                    let mut cap = (available_cells as i32).saturating_mul(dpc);
+                    if energy_penalized {
+                        cap = (cap / 2).max(1);
+                    }
+                    (cap as f32, dpc)
                 } else {
-                    desired_save
+                    (desired_save, 0)
                 };
+
                 let actual_save = desired_save.min(max_savable).min(out.remaining_damage);
                 if actual_save <= 0.0 {
                     continue;
                 }
-                let cells_used = if cost_per_point > 0.0 {
-                    (actual_save * cost_per_point).floor() as u32
+                let cells_used = if cost_per_point > 0.0 && damage_per_cell > 0 {
+                    let save_int = actual_save.floor() as i32;
+                    let mut power_used = if energy_penalized {
+                        (save_int / damage_per_cell) * 2
+                    } else {
+                        save_int / damage_per_cell
+                    };
+                    if use_min_floor {
+                        power_used = power_used.max(1).max(damage_per_cell);
+                    }
+                    (power_used.max(0) as u32).min(available_cells)
                 } else {
                     0
                 };

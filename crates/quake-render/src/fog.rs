@@ -131,7 +131,8 @@ impl Q1FogState {
 }
 
 /// One worldspawn parser shared by simulation retention and seat
-/// initialization (`q1WorldFog` in `materials/legacy-fog.ts`).
+/// initialization (`q1WorldFog` in `materials/legacy-fog.ts`), extended
+/// with Rerelease DOPA / MG1 `"fog_info_entity"` / `"info_fog"` support.
 pub fn q1_world_fog(entities: &str) -> Result<Q1FogTransition, String> {
     let mut state = Q1FogState::new();
     let parsed = parse_q1_entities(entities)?;
@@ -139,16 +140,21 @@ pub fn q1_world_fog(entities: &str) -> Result<Q1FogTransition, String> {
         return Ok(state.capture());
     };
     let world: &Q1Entity = world;
+    let mut has_direct_fog = false;
+    let mut fog_info_target: Option<String> = None;
     for property in &world.properties {
-        if property
-            .key
-            .strip_prefix('_')
-            .unwrap_or(&property.key)
-            .trim_end()
-            != "fog"
-        {
+        let trimmed_key = property.key.trim_end();
+        if trimmed_key.eq_ignore_ascii_case("fog_info_entity") {
+            let target = property.value.trim();
+            if !target.is_empty() {
+                fog_info_target = Some(target.to_string());
+            }
             continue;
         }
+        if trimmed_key.strip_prefix('_').unwrap_or(trimmed_key) != "fog" {
+            continue;
+        }
+        has_direct_fog = true;
         let mut defaults = [0.0f64, 0.3, 0.3, 0.3];
         for (index, token) in property.value.split_whitespace().take(4).enumerate() {
             match token.parse::<f64>() {
@@ -168,6 +174,75 @@ pub fn q1_world_fog(entities: &str) -> Result<Q1FogTransition, String> {
             0.0,
             0.0,
         );
+    }
+    if fog_info_target.is_some() || !has_direct_fog {
+        fn prop_val<'a>(ent: &'a Q1Entity, name: &str) -> Option<&'a str> {
+            ent.properties
+                .iter()
+                .rev()
+                .find(|p| p.key.trim_end().eq_ignore_ascii_case(name))
+                .map(|p| p.value.as_str())
+        }
+        fn is_info_fog(ent: &Q1Entity) -> bool {
+            prop_val(ent, "classname")
+                .map(|v| v.trim() == "info_fog")
+                .unwrap_or(false)
+        }
+        let info_fog = match fog_info_target.as_deref() {
+            Some(target) => parsed
+                .iter()
+                .skip(1)
+                .find(|ent| {
+                    is_info_fog(ent)
+                        && prop_val(ent, "targetname")
+                            .map(|v| v.trim() == target)
+                            .unwrap_or(false)
+                })
+                .or_else(|| {
+                    if !has_direct_fog {
+                        parsed.iter().skip(1).find(|ent| is_info_fog(ent))
+                    } else {
+                        None
+                    }
+                }),
+            None => parsed.iter().skip(1).find(|ent| is_info_fog(ent)),
+        };
+        if let Some(ent) = info_fog {
+            let density = match prop_val(ent, "fog_density") {
+                Some(raw) => match raw.trim().parse::<f64>() {
+                    Ok(value) if value.is_finite() && value != 0.0 => value,
+                    Ok(0.0) => 0.05,
+                    _ => 0.05,
+                },
+                None => 0.05,
+            };
+            let mut rgb = [0.3f64, 0.3, 0.3];
+            if let Some(raw_color) = prop_val(ent, "fog_color") {
+                for (index, token) in raw_color.split_whitespace().take(3).enumerate() {
+                    match token.parse::<f64>() {
+                        Ok(value) if value.is_finite() => rgb[index] = value,
+                        _ => break,
+                    }
+                }
+                if rgb[0] > 1.0 || rgb[1] > 1.0 || rgb[2] > 1.0 {
+                    rgb[0] /= 255.0;
+                    rgb[1] /= 255.0;
+                    rgb[2] /= 255.0;
+                }
+            }
+            state.update(
+                &Q1Fog {
+                    density,
+                    color: Vec3f64 {
+                        x: rgb[0],
+                        y: rgb[1],
+                        z: rgb[2],
+                    },
+                },
+                0.0,
+                0.0,
+            );
+        }
     }
     Ok(state.capture())
 }
@@ -292,4 +367,46 @@ pub fn q1_fog_color(color: Vec3f64, fog: &Q1Fog, depth: f64) -> Vec3f64 {
         fog.color,
         global_fog_amount(fog.density / 64.0, depth),
     )
+}
+
+#[cfg(test)]
+mod rerelease_fog_tests {
+    use super::*;
+
+    #[test]
+    fn q1_world_fog_resolves_rerelease_info_fog_and_normalizes_byte_rgb() {
+        let entities = r#"
+{
+"classname" "worldspawn"
+"fog_info_entity" "dopa_fog"
+}
+{
+"classname" "info_fog"
+"targetname" "dopa_fog"
+"fog_density" "0.08"
+"fog_color" "65 130 255"
+}
+"#;
+        let fog = q1_world_fog(entities).expect("valid entities").target;
+        assert!((fog.density - 0.08).abs() < 1e-9);
+        assert!((fog.color.x - 65.0 / 255.0).abs() < 1e-9);
+        assert!((fog.color.y - 130.0 / 255.0).abs() < 1e-9);
+        assert!((fog.color.z - 1.0).abs() < 1e-9);
+
+        let unit_entities = r#"
+{
+"classname" "worldspawn"
+}
+{
+"classname" "info_fog"
+"fog_density" "0.12"
+"fog_color" "0.25 0.5 0.75"
+}
+"#;
+        let unit_fog = q1_world_fog(unit_entities).expect("valid entities").target;
+        assert!((unit_fog.density - 0.12).abs() < 1e-9);
+        assert!((unit_fog.color.x - 0.25).abs() < 1e-9);
+        assert!((unit_fog.color.y - 0.5).abs() < 1e-9);
+        assert!((unit_fog.color.z - 0.75).abs() < 1e-9);
+    }
 }

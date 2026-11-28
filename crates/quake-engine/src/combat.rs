@@ -160,12 +160,15 @@ pub struct ViewKickState {
 
 /// Shared surprise-bonus tracker across multi-pellet volleys (e.g. 20-pellet SSG).
 ///
-/// Once the first pellet strikes an unalerted monster and triggers the `2x` bonus,
-/// `consumed` becomes `true` so remaining pellets in the same volley deal normal `1x`.
+/// In Classic Q2, once the first pellet strikes an unalerted monster and triggers the `2x` bonus,
+/// `consumed` becomes `true` so remaining pellets deal normal `1x`. In Q2 Rerelease (`g_combat.cpp:609-614`),
+/// `same_tick_surprise_bonus` sets `target.surprise_time = Some(ctx.time_secs)` so all pellets on the same
+/// tick receive the `2x` bonus.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurpriseBonusState {
     pub multiplier: f32,
     pub consumed: bool,
+    pub same_tick_surprise_bonus: bool,
 }
 
 impl SurpriseBonusState {
@@ -173,6 +176,15 @@ impl SurpriseBonusState {
         Self {
             multiplier: 2.0,
             consumed: false,
+            same_tick_surprise_bonus: false,
+        }
+    }
+
+    pub const fn q2_rerelease_double() -> Self {
+        Self {
+            multiplier: 2.0,
+            consumed: false,
+            same_tick_surprise_bonus: true,
         }
     }
 }
@@ -199,6 +211,8 @@ pub struct CombatActor {
     /// Explosion damage multiplier (`0.5` for Q1 Shambler, `1.0` normal).
     pub explosion_damage_scale: f32,
     pub is_unalerted_monster: bool,
+    /// Q2 Rerelease `monsterinfo.surprise_time` (`g_combat.cpp:610-613`) granting `2x` to all hits on the same tick.
+    pub surprise_time: Option<f32>,
     pub can_take_knockback: bool,
     pub takedamage: bool,
     pub god_mode: bool,
@@ -229,6 +243,7 @@ impl CombatActor {
             zombie_one_hit_gib_threshold: None,
             explosion_damage_scale: 1.0,
             is_unalerted_monster: false,
+            surprise_time: None,
             can_take_knockback: true,
             takedamage: true,
             god_mode: false,
@@ -298,6 +313,12 @@ pub struct DamageContext {
     pub is_lava_or_slime: bool,
     pub is_prox_mine: bool,
     pub is_juiced: bool,
+    /// Q2 Rerelease same-tick `surprise_time` (`g_combat.cpp:609-614`).
+    pub same_tick_surprise_bonus: bool,
+    /// Classic Q1 `teamplay == 1` self-damage health immunity (`progs106/combat.qc:164`).
+    pub teamplay1_blocks_self_damage: bool,
+    /// Q2 Rerelease Power Armor minimum cell floor (`rerelease/g_combat.cpp:224-252`).
+    pub power_armor_min_cell_floor: bool,
 }
 
 impl DamageContext {
@@ -333,6 +354,9 @@ impl DamageContext {
             is_lava_or_slime: false,
             is_prox_mine: false,
             is_juiced: false,
+            same_tick_surprise_bonus: false,
+            teamplay1_blocks_self_damage: false,
+            power_armor_min_cell_floor: false,
         }
     }
 }
@@ -452,19 +476,36 @@ pub fn evaluate_damage(target: &mut CombatActor, ctx: &mut DamageContext) -> Dam
         damage *= ctx.attacker_damage_mult;
     }
 
-    // Single-pellet `2x` surprise bonus on unalerted monsters (`g_combat.c:422`).
-    // Never applies to `DAMAGE_RADIUS`, and consumed on the very first pellet!
+    // Unalerted monster `2x` surprise bonus (`g_combat.c:422` single-pellet vs `g_combat.cpp:609-614` same-tick `surprise_time`).
+    // Never applies to `DAMAGE_RADIUS`.
+    let allow_same_tick = ctx.same_tick_surprise_bonus
+        || ctx
+            .surprise_bonus
+            .is_some_and(|sb| sb.same_tick_surprise_bonus);
+    let same_tick_active = allow_same_tick
+        && target
+            .surprise_time
+            .is_some_and(|t| (t - ctx.time_secs).abs() < 1e-6);
     if !ctx.spec.flags.contains(DamageFlags::RADIUS)
-        && target.is_unalerted_monster
+        && (target.is_unalerted_monster || same_tick_active)
         && target.health > 0.0
     {
         if let Some(ref mut sb) = ctx.surprise_bonus {
-            if !sb.consumed {
+            if !sb.consumed || allow_same_tick {
                 damage *= sb.multiplier;
                 sb.consumed = true;
                 target.is_unalerted_monster = false;
+                if allow_same_tick {
+                    target.surprise_time = Some(ctx.time_secs);
+                }
                 out.surprise_triggered = true;
             }
+        } else if same_tick_active || (ctx.same_tick_surprise_bonus && target.is_unalerted_monster)
+        {
+            damage *= 2.0;
+            target.is_unalerted_monster = false;
+            target.surprise_time = Some(ctx.time_secs);
+            out.surprise_triggered = true;
         }
     }
 
@@ -597,13 +638,14 @@ pub fn evaluate_damage(target: &mut CombatActor, ctx: &mut DamageContext) -> Dam
 
     // Run ordered ArmorStack absorption.
     // Note: Pentagram (`has_pentagram`) ALWAYS runs armor absorption first (`combat.qc:121-161`)!
-    let armor_res = target.inventory.armor.absorb(
+    let armor_res = target.inventory.armor.absorb_damage(
         damage,
         ctx.spec.flags,
         to_attacker_3d,
         normalize3_or_zero(target.forward),
         &mut target.inventory.ammo,
         has_q2_invuln || has_god,
+        ctx.power_armor_min_cell_floor,
     );
     out.armor_saved = armor_res.total_saved;
     out.sounds.extend(armor_res.sounds);
@@ -633,6 +675,18 @@ pub fn evaluate_damage(target: &mut CombatActor, ctx: &mut DamageContext) -> Dam
 
     if has_q2_invuln || has_god {
         out.blocked_by_invuln = true;
+        out.applied = true;
+        return out;
+    }
+
+    // Classic Q1 `teamplay == 1` self-damage avoidance (`progs106/combat.qc:164`):
+    // blocks health damage to self (after armor & knockback) when `targ.team > 0 && targ.team == attacker.team`!
+    if !no_prot
+        && ctx.teamplay1_blocks_self_damage
+        && is_self
+        && target.is_client
+        && target.team != Some(0)
+    {
         out.applied = true;
         return out;
     }
@@ -754,6 +808,8 @@ pub struct SplashEvalParams {
     pub attacker_has_vampire: bool,
     pub is_lightning_discharge: bool,
     pub is_prox_mine: bool,
+    pub teamplay1_blocks_self_damage: bool,
+    pub power_armor_min_cell_floor: bool,
 }
 
 impl SplashEvalParams {
@@ -776,6 +832,8 @@ impl SplashEvalParams {
             attacker_has_vampire: false,
             is_lightning_discharge: false,
             is_prox_mine: false,
+            teamplay1_blocks_self_damage: false,
+            power_armor_min_cell_floor: false,
         }
     }
 
@@ -798,6 +856,8 @@ impl SplashEvalParams {
             attacker_has_vampire: false,
             is_lightning_discharge: false,
             is_prox_mine: false,
+            teamplay1_blocks_self_damage: false,
+            power_armor_min_cell_floor: false,
         }
     }
 
@@ -820,6 +880,8 @@ impl SplashEvalParams {
             attacker_has_vampire: false,
             is_lightning_discharge: false,
             is_prox_mine: false,
+            teamplay1_blocks_self_damage: false,
+            power_armor_min_cell_floor: false,
         }
     }
 
@@ -842,6 +904,8 @@ impl SplashEvalParams {
             attacker_has_vampire: false,
             is_lightning_discharge: false,
             is_prox_mine: false,
+            teamplay1_blocks_self_damage: false,
+            power_armor_min_cell_floor: false,
         }
     }
 }
@@ -1007,6 +1071,9 @@ pub fn evaluate_splash(
             is_lava_or_slime: false,
             is_prox_mine: params.is_prox_mine,
             is_juiced: false,
+            same_tick_surprise_bonus: false,
+            teamplay1_blocks_self_damage: params.teamplay1_blocks_self_damage,
+            power_armor_min_cell_floor: params.power_armor_min_cell_floor,
         };
 
         let outcome = evaluate_damage(target, &mut dctx);

@@ -766,7 +766,7 @@ pub fn chase_yaw_candidates(
         } else if y == 90 {
             135
         } else {
-            215
+            225
         };
         if diagonal != turnaround {
             candidates.push(diagonal);

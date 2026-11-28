@@ -1727,10 +1727,337 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     bounces: false,
                 }),
             },
+        ],
+        // Q2 Rerelease CTF / LMCTF: unified 19-weapon Rerelease roster + Grapple (20 weapons).
+        GameFamily::Q2 if is_q2_unified && (lower.contains("ctf") || lower.contains("lmctf")) => &[
+            WeaponSpec {
+                name: "BLASTER",
+                model: "models/weapons/v_blast/tris.md2",
+                fire_sound: "weapons/blastf1a.wav",
+                damage: 15,
+                cooldown: 0.50,
+                ammo_cost: 0,
+                ammo_pool: None,
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/objects/laser/tris.md2",
+                    speed: 1500.0,
+                    splash_radius: 0.0,
+                    hit_sound: "weapons/lashit.wav",
+                    light_color: [1.0, 0.85, 0.25],
+                    light_radius: 140.0,
+                    bounces: false,
+                }),
+            },
+            WeaponSpec {
+                name: "CHAINFIST",
+                model: "models/weapons/v_chainf/tris.md2",
+                fire_sound: "weapons/sawidle.wav",
+                damage: 15,
+                cooldown: 0.10,
+                ammo_cost: 0,
+                ammo_pool: None,
+                melee_range: Some(48.0),
+                projectile: None,
+            },
+            WeaponSpec {
+                name: "SHOTGUN",
+                model: "models/weapons/v_shotg/tris.md2",
+                fire_sound: "weapons/shotgf1b.wav",
+                damage: 48,
+                cooldown: 1.20,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Shells),
+                melee_range: None,
+                projectile: None,
+            },
+            WeaponSpec {
+                name: "SUPER SHOTGUN",
+                model: "models/weapons/v_shotg2/tris.md2",
+                fire_sound: "weapons/sshotf1b.wav",
+                damage: 120,
+                cooldown: 1.20,
+                ammo_cost: 2,
+                ammo_pool: Some(AmmoPool::Q2Shells),
+                melee_range: None,
+                projectile: None,
+            },
+            WeaponSpec {
+                name: "MACHINEGUN",
+                model: "models/weapons/v_machn/tris.md2",
+                fire_sound: "weapons/machgf1b.wav",
+                damage: 8,
+                cooldown: 0.10,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Bullets),
+                melee_range: None,
+                projectile: None,
+            },
+            WeaponSpec {
+                name: "ETF RIFLE",
+                model: "models/weapons/v_etf_rifle/tris.md2",
+                fire_sound: "weapons/nail1.wav",
+                damage: 10,
+                cooldown: 0.10,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Flechettes),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/proj/flechette/tris.md2",
+                    speed: 1150.0,
+                    splash_radius: 0.0,
+                    hit_sound: "weapons/lashit.wav",
+                    light_color: [1.0, 0.78, 0.28],
+                    light_radius: 80.0,
+                    bounces: false,
+                }),
+            },
+            WeaponSpec {
+                name: "CHAINGUN",
+                model: "models/weapons/v_chain/tris.md2",
+                fire_sound: "weapons/machgf2b.wav",
+                damage: 8,
+                cooldown: 0.10,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Bullets),
+                melee_range: None,
+                projectile: None,
+            },
+            WeaponSpec {
+                name: "HAND GRENADE",
+                model: "models/weapons/v_handgr/tris.md2",
+                fire_sound: "weapons/hgrent1a.wav",
+                damage: 125,
+                cooldown: 1.00,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Grenades),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/objects/grenade2/tris.md2",
+                    speed: 600.0,
+                    splash_radius: 165.0,
+                    hit_sound: "weapons/grenlx1a.wav",
+                    light_color: [1.0, 0.58, 0.18],
+                    light_radius: 0.0,
+                    bounces: true,
+                }),
+            },
+            WeaponSpec {
+                name: "GRENADE LAUNCHER",
+                model: "models/weapons/v_launch/tris.md2",
+                fire_sound: "weapons/grenlf1a.wav",
+                damage: 120,
+                cooldown: 1.20,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Grenades),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/objects/grenade/tris.md2",
+                    speed: 600.0,
+                    splash_radius: 160.0,
+                    hit_sound: "weapons/grenlx1a.wav",
+                    light_color: [1.0, 0.58, 0.18],
+                    light_radius: 0.0,
+                    bounces: true,
+                }),
+            },
+            WeaponSpec {
+                name: "PROX LAUNCHER",
+                model: "models/weapons/v_plaunch/tris.md2",
+                fire_sound: "weapons/grenlf1a.wav",
+                damage: 90,
+                cooldown: 1.00,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Prox),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/weapons/g_prox/tris.md2",
+                    speed: 600.0,
+                    splash_radius: 192.0,
+                    hit_sound: "weapons/grenlx1a.wav",
+                    light_color: [0.35, 1.0, 0.45],
+                    light_radius: 160.0,
+                    bounces: true,
+                }),
+            },
+            WeaponSpec {
+                name: "ROCKET LAUNCHER",
+                model: "models/weapons/v_rocket/tris.md2",
+                fire_sound: "weapons/rocklf1a.wav",
+                damage: 110,
+                cooldown: 0.90,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Rockets),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/objects/rocket/tris.md2",
+                    speed: 650.0,
+                    splash_radius: 120.0,
+                    hit_sound: "weapons/rocklx1a.wav",
+                    light_color: [1.0, 0.5, 0.15],
+                    light_radius: 230.0,
+                    bounces: false,
+                }),
+            },
+            WeaponSpec {
+                name: "HYPERBLASTER",
+                model: "models/weapons/v_hyperb/tris.md2",
+                fire_sound: "weapons/hyprbf1a.wav",
+                damage: 20,
+                cooldown: 0.10,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Cells),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/objects/laser/tris.md2",
+                    speed: 1500.0,
+                    splash_radius: 0.0,
+                    hit_sound: "weapons/lashit.wav",
+                    light_color: [1.0, 1.0, 0.0],
+                    light_radius: 150.0,
+                    bounces: false,
+                }),
+            },
+            WeaponSpec {
+                name: "ION RIPPER",
+                model: "models/weapons/v_boomer/tris.md2",
+                fire_sound: "weapons/rippfire.wav",
+                damage: 50,
+                cooldown: 0.30,
+                ammo_cost: 2,
+                ammo_pool: Some(AmmoPool::Q2Cells),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/objects/boomrang/tris.md2",
+                    speed: 500.0,
+                    splash_radius: 0.0,
+                    hit_sound: "weapons/lashit.wav",
+                    light_color: [0.25, 1.0, 0.35],
+                    light_radius: 150.0,
+                    bounces: true,
+                }),
+            },
+            WeaponSpec {
+                name: "PLASMA BEAM",
+                model: "models/weapons/v_beamer/tris.md2",
+                fire_sound: "weapons/bfg__l1a.wav",
+                damage: 15,
+                cooldown: 0.10,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Cells),
+                melee_range: Some(8192.0),
+                projectile: None,
+            },
+            WeaponSpec {
+                name: "RAILGUN",
+                model: "models/weapons/v_rail/tris.md2",
+                fire_sound: "weapons/railgf1a.wav",
+                damage: 100,
+                cooldown: 1.60,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Slugs),
+                melee_range: None,
+                projectile: None,
+            },
+            WeaponSpec {
+                name: "PHALANX",
+                model: "models/weapons/v_shotx/tris.md2",
+                fire_sound: "weapons/plasshot.wav",
+                damage: 75,
+                cooldown: 1.60,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2MagSlugs),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "sprites/s_photon.sp2",
+                    speed: 725.0,
+                    splash_radius: 120.0,
+                    hit_sound: "weapons/rocklx1a.wav",
+                    light_color: [0.35, 0.8, 1.0],
+                    light_radius: 240.0,
+                    bounces: false,
+                }),
+            },
+            WeaponSpec {
+                name: "BFG10K",
+                model: "models/weapons/v_bfg/tris.md2",
+                fire_sound: "weapons/bfg__f1y.wav",
+                damage: 200,
+                cooldown: 2.50,
+                ammo_cost: 50,
+                ammo_pool: Some(AmmoPool::Q2Cells),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "sprites/s_bfg1.sp2",
+                    speed: 400.0,
+                    splash_radius: 1000.0,
+                    hit_sound: "weapons/bfg__x1b.wav",
+                    light_color: [0.22, 1.0, 0.32],
+                    light_radius: 320.0,
+                    bounces: false,
+                }),
+            },
+            WeaponSpec {
+                name: "DISRUPTOR",
+                model: "models/weapons/v_dist/tris.md2",
+                fire_sound: "weapons/disint2.wav",
+                damage: 120,
+                cooldown: 0.60,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Disruptor),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/proj/disintegrator/tris.md2",
+                    speed: 1000.0,
+                    splash_radius: 0.0,
+                    hit_sound: "weapons/disrupt.wav",
+                    light_color: [0.65, 0.25, 1.0],
+                    light_radius: 200.0,
+                    bounces: false,
+                }),
+            },
+            WeaponSpec {
+                name: "TESLA",
+                model: "models/weapons/v_tesla/tris.md2",
+                fire_sound: "weapons/hgrent1a.wav",
+                damage: 3,
+                cooldown: 1.00,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Tesla),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/weapons/g_tesla/tris.md2",
+                    speed: 600.0,
+                    splash_radius: 128.0,
+                    hit_sound: "weapons/teslaopen.wav",
+                    light_color: [0.35, 0.85, 1.0],
+                    light_radius: 160.0,
+                    bounces: true,
+                }),
+            },
+            WeaponSpec {
+                name: "TRAP",
+                model: "models/weapons/v_trap/tris.md2",
+                fire_sound: "weapons/hgrent1a.wav",
+                damage: 150,
+                cooldown: 1.00,
+                ammo_cost: 1,
+                ammo_pool: Some(AmmoPool::Q2Trap),
+                melee_range: None,
+                projectile: Some(ProjectileSpec {
+                    model: "models/weapons/g_trap/tris.md2",
+                    speed: 500.0,
+                    splash_radius: 160.0,
+                    hit_sound: "weapons/grenlx1a.wav",
+                    light_color: [0.95, 0.4, 0.15],
+                    light_radius: 160.0,
+                    bounces: true,
+                }),
+            },
             WeaponSpec {
                 name: "GRAPPLE",
-                model: "progs/v_star.mdl",
-                fire_sound: "weapons/chain1.wav",
+                model: "models/weapons/grapple/tris.md2",
+                fire_sound: "weapons/grapple/grfire.wav",
                 damage: 10,
                 cooldown: 0.40,
                 ammo_cost: 0,
@@ -1921,7 +2248,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                 melee_range: None,
                 projectile: Some(ProjectileSpec {
                     model: "models/objects/laser/tris.md2",
-                    speed: 1000.0,
+                    speed: 1500.0,
                     splash_radius: 0.0,
                     hit_sound: "weapons/lashit.wav",
                     light_color: [1.0, 1.0, 0.0],
@@ -1954,7 +2281,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                 fire_sound: "weapons/bfg__l1a.wav",
                 damage: 15,
                 cooldown: 0.10,
-                ammo_cost: 2,
+                ammo_cost: 1,
                 ammo_pool: Some(AmmoPool::Q2Cells),
                 melee_range: Some(8192.0),
                 projectile: None,
@@ -1963,7 +2290,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                 name: "RAILGUN",
                 model: "models/weapons/v_rail/tris.md2",
                 fire_sound: "weapons/railgf1a.wav",
-                damage: 150,
+                damage: 100,
                 cooldown: 1.60,
                 ammo_cost: 1,
                 ammo_pool: Some(AmmoPool::Q2Slugs),
@@ -2012,14 +2339,14 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                 name: "DISRUPTOR",
                 model: "models/weapons/v_dist/tris.md2",
                 fire_sound: "weapons/disint2.wav",
-                damage: 135,
+                damage: 120,
                 cooldown: 0.60,
                 ammo_cost: 1,
                 ammo_pool: Some(AmmoPool::Q2Disruptor),
                 melee_range: None,
                 projectile: Some(ProjectileSpec {
                     model: "models/proj/disintegrator/tris.md2",
-                    speed: 800.0,
+                    speed: 1000.0,
                     splash_radius: 0.0,
                     hit_sound: "weapons/disrupt.wav",
                     light_color: [0.65, 0.25, 1.0],
@@ -2530,7 +2857,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                 name: "DISRUPTOR",
                 model: "models/weapons/v_dist/tris.md2",
                 fire_sound: "weapons/disint2.wav",
-                damage: 45,
+                damage: 135,
                 cooldown: 0.60,
                 ammo_cost: 1,
                 ammo_pool: Some(AmmoPool::Q2Disruptor),
@@ -3424,6 +3751,11 @@ enum PickupEffect {
         pools: Vec<AmmoPool>,
         amount: i32,
     },
+    Backpack {
+        pools: Vec<AmmoPool>,
+        amount: i32,
+        weapon_slot: Option<usize>,
+    },
     Weapon {
         slot: usize,
         ammo_pool: Option<AmmoPool>,
@@ -3607,9 +3939,21 @@ struct WorldEnemy {
     is_infected: bool,
     /// Hipnotic `trap_spike_mine` flying homing mine.
     is_spike_mine: bool,
-    /// Q2 Rogue Disruptor 5-tick DoT state.
+    /// Q2 Rerelease / Classic Disruptor DoT state (`tick_damage` per tick).
     disruptor_dot_ticks: u8,
     disruptor_dot_timer: f32,
+    disruptor_dot_dmg: i32,
+    /// Q2 Rerelease same-tick `surprise_time` (`g_combat.cpp:610-613`).
+    surprise_time: f64,
+    /// Per-species turn speed in deg/sec (`200.0` default; Q2 Turret `45.0` Classic vs `10*skill` Rerelease).
+    yaw_speed: f32,
+    /// Q2 Rerelease regular monster Combat/Body armor (`m_turret.cpp`: 50 Combat Armor `0.60`).
+    monster_armor: i32,
+    monster_armor_ratio: f32,
+    /// Rerelease Berserk jump-slam cooldown (`5.0s`, `m_berserk.cpp`).
+    slam_cooldown: f32,
+    /// Classic Q1 Rotfish lingering solid corpse timer (`progs106/fish.qc`).
+    corpse_solid_timer: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3746,6 +4090,8 @@ type SpikeShooterEntry = (Option<String>, [f32; 3], [f32; 3], i32, f32, f32);
 pub struct LevelGameplay {
     pub title_preset: TitlePreset,
     pub map_family: GameFamily,
+    pub map_product: String,
+    pub is_n64_map: bool,
     pub enemy_family: GameFamily,
     pub enemy_product: String,
     pub weapon_family: GameFamily,
@@ -3809,6 +4155,10 @@ pub struct LevelGameplay {
     player_trail_head: usize,
     /// Last firing weapon was Q1 Lightning Gun (for MG1/MG3 `BOSS_KILLABLE` check).
     last_damage_is_lightning: bool,
+    /// Last firing weapon was Q2 Chainfist (overrides Q2 Nightmare pain immunity, `g_monster.cpp`).
+    last_damage_is_chainfist: bool,
+    /// Q2 Hyperblaster 6-step rotating barrel index (`p_weapon.c:894` / `p_weapon.cpp:1414`).
+    hyperblaster_step: u8,
     pub pending_spawnpoint: Option<String>,
     pub pending_newunit: bool,
     pub keys: u16,
@@ -3893,7 +4243,8 @@ pub struct LevelGameplay {
     target_explosions: Vec<TargetExplosion>,
     pending_delayed_targets: Vec<(f32, String)>,
     pending_delayed_kills: Vec<(f32, String)>,
-    pending_explosions: Vec<(f32, [f32; 3], i32)>,
+    #[allow(clippy::type_complexity)]
+    pending_explosions: Vec<(f32, [f32; 3], i32, Option<usize>, bool)>,
     lasers: Vec<TargetLaser>,
     speakers: Vec<TargetSpeaker>,
     crosslevel_triggers: HashMap<String, u32>,
@@ -3967,12 +4318,17 @@ pub struct LevelGameplay {
     target_temp_entities: HashMap<String, ([f32; 3], i32)>,
     target_earthquakes: HashMap<String, (f32, f32)>,
     target_lightramps: HashMap<String, (usize, String, f32)>,
-    target_pois: HashMap<String, [f32; 3]>,
-    target_healthbars: HashMap<String, String>,
+    target_pois: HashMap<String, ([f32; 3], String)>,
+    target_healthbars: HashMap<String, Vec<(String, String)>>,
+    target_stories: HashMap<String, Option<String>>,
+    #[allow(clippy::type_complexity)]
+    health_relays: Vec<(String, Option<String>, Option<String>, f32, f32, bool)>,
     earthquake_timer: f32,
     lightramp_active: Option<(usize, char, char, f32, f32)>,
-    active_poi: Option<[f32; 3]>,
+    active_poi: Option<([f32; 3], String)>,
     active_healthbar_target: Option<String>,
+    active_healthbars: [Option<(String, String)>; 2],
+    active_story: Option<String>,
     helpmessage1: String,
     helpmessage2: String,
     helpchanged: u32,
@@ -4039,44 +4395,172 @@ pub fn resolve_title_preset(
     enemy_product: &str,
     mode: &str,
 ) -> TitlePreset {
+    resolve_title_preset_with_map_product(
+        map_family,
+        weapon_product,
+        weapon_family,
+        weapon_product,
+        enemy_family,
+        enemy_product,
+        mode,
+    )
+}
+
+/// Resolve a pure-data [`TitlePreset`] with an explicit `map_product` distinct from `weapon_product`,
+/// preserving strict Classic-vs-Rerelease edition isolation and campaign precedence.
+pub fn resolve_title_preset_with_map_product(
+    map_family: GameFamily,
+    map_product: &str,
+    weapon_family: GameFamily,
+    weapon_product: &str,
+    enemy_family: GameFamily,
+    enemy_product: &str,
+    mode: &str,
+) -> TitlePreset {
     let pick_for = |fam: GameFamily, prod: &str, mode_str: &str| -> TitlePreset {
         let p = prod.trim().to_ascii_lowercase();
         let m = mode_str.trim().to_ascii_lowercase();
+        let explicit_classic = p.starts_with("q1-classic-")
+            || p.starts_with("q2-classic-")
+            || p == "id1"
+            || p == "hipnotic"
+            || p == "rogue"
+            || p == "dopa"
+            || p == "baseq2"
+            || p == "xatrix"
+            || p == "q2_rogue"
+            || p == "q1_ctf"
+            || p == "q2_ctf"
+            || p == "lmctf60";
+        let is_rerelease = !explicit_classic
+            && (p.contains("rerelease") || p == "mg1" || p == "mg3" || p == "mg2" || p == "q64");
         match fam {
             GameFamily::Q1 => {
                 if p.contains("mg3") || p.contains("horde") {
-                    TitlePreset::mg3()
-                } else if p.contains("mg1") || p.contains("rerelease") {
-                    TitlePreset::mg1()
-                } else if p.contains("dopa") {
-                    TitlePreset::dopa()
+                    let mut t = TitlePreset::mg3();
+                    t.rules.rerelease_features = is_rerelease;
+                    t.rules.nightmare_hp_cap = is_rerelease.then_some(50);
+                    t
+                } else if p.contains("mg1") {
+                    let mut t = TitlePreset::mg1();
+                    t.rules.rerelease_features = is_rerelease;
+                    t.rules.nightmare_hp_cap = is_rerelease.then_some(50);
+                    t
                 } else if p.contains("hipnotic") {
-                    TitlePreset::hipnotic()
+                    let mut t = TitlePreset::hipnotic();
+                    if is_rerelease {
+                        t.id = "hipnotic_rerelease";
+                        t.rules.rerelease_features = true;
+                        t.rules.nightmare_hp_cap = Some(50);
+                        t.rules.qc_max_builtin = Some(92);
+                    }
+                    t
                 } else if p.contains("rogue") {
-                    TitlePreset::rogue()
+                    let mut t = TitlePreset::rogue();
+                    if is_rerelease {
+                        t.id = "rogue_rerelease";
+                        t.rules.rerelease_features = true;
+                        t.rules.nightmare_hp_cap = Some(50);
+                        t.rules.qc_max_builtin = Some(92);
+                    }
+                    t
+                } else if p.contains("dopa") {
+                    let mut t = TitlePreset::dopa();
+                    if is_rerelease {
+                        t.id = "dopa_rerelease";
+                        t.rules.rerelease_features = true;
+                        t.rules.nightmare_hp_cap = Some(50);
+                        t.rules.qc_max_builtin = Some(92);
+                    }
+                    t
                 } else if p.contains("ctf") || m == "ctf" {
-                    TitlePreset::q1_ctf()
+                    let mut t = TitlePreset::q1_ctf();
+                    if is_rerelease {
+                        t.id = "q1_ctf_rerelease";
+                        t.rules.rerelease_features = true;
+                        t.rules.qc_max_builtin = Some(92);
+                    }
+                    t
                 } else if p.contains("qw") || p.contains("quakeworld") {
                     TitlePreset::qw()
                 } else {
-                    TitlePreset::id1()
+                    let mut t = TitlePreset::id1();
+                    if is_rerelease {
+                        t.id = "q1_rerelease";
+                        t.rules.rerelease_features = true;
+                        t.rules.nightmare_hp_cap = Some(50);
+                        t.rules.qc_max_builtin = Some(92);
+                    }
+                    t
                 }
             }
             GameFamily::Q2 => {
                 if p.contains("q64") || p.contains("n64") {
-                    TitlePreset::q64()
+                    if is_rerelease {
+                        TitlePreset::q64()
+                    } else {
+                        let mut t = TitlePreset::baseq2();
+                        t.id = "q64_classic";
+                        t.movement = TitlePreset::q64().movement;
+                        t.rules.n64_instant_items = true;
+                        t
+                    }
                 } else if p.contains("mg2") {
-                    TitlePreset::mg2()
-                } else if p.contains("rerelease") {
-                    TitlePreset::q2_rerelease()
+                    if is_rerelease {
+                        let mut t = TitlePreset::mg2();
+                        t.rules.sp_machinegun_recoil_climb = false;
+                        t
+                    } else {
+                        TitlePreset::baseq2()
+                    }
                 } else if p.contains("lmctf") || m == "lmctf" {
-                    TitlePreset::lmctf60()
+                    if is_rerelease {
+                        let mut t = TitlePreset::q2_rerelease();
+                        t.id = "lmctf_rerelease";
+                        t.rules.sp_machinegun_recoil_climb = false;
+                        t.rules.grapple_enabled = true;
+                        t.rules.runes_enabled = true;
+                        if !t.weapon_roster.contains(&"grapple") {
+                            t.weapon_roster.push("grapple");
+                        }
+                        t
+                    } else {
+                        TitlePreset::lmctf60()
+                    }
                 } else if p.contains("ctf") || m == "ctf" {
-                    TitlePreset::q2_ctf()
+                    if is_rerelease {
+                        let mut t = TitlePreset::q2_rerelease();
+                        t.id = "q2_ctf_rerelease";
+                        t.rules.sp_machinegun_recoil_climb = false;
+                        t.rules.grapple_enabled = true;
+                        t.rules.runes_enabled = true;
+                        if !t.weapon_roster.contains(&"grapple") {
+                            t.weapon_roster.push("grapple");
+                        }
+                        t
+                    } else {
+                        TitlePreset::q2_ctf()
+                    }
                 } else if p.contains("xatrix") {
-                    TitlePreset::xatrix()
+                    if is_rerelease {
+                        let mut t = TitlePreset::q2_rerelease();
+                        t.rules.sp_machinegun_recoil_climb = false;
+                        t
+                    } else {
+                        TitlePreset::xatrix()
+                    }
                 } else if p.contains("rogue") {
-                    TitlePreset::q2_rogue()
+                    if is_rerelease {
+                        let mut t = TitlePreset::q2_rerelease();
+                        t.rules.sp_machinegun_recoil_climb = false;
+                        t
+                    } else {
+                        TitlePreset::q2_rogue()
+                    }
+                } else if is_rerelease {
+                    let mut t = TitlePreset::q2_rerelease();
+                    t.rules.sp_machinegun_recoil_climb = false;
+                    t
                 } else {
                     TitlePreset::baseq2()
                 }
@@ -4090,7 +4574,12 @@ pub fn resolve_title_preset(
             }
         }
     };
-    let base = pick_for(map_family, weapon_product, mode);
+    let eff_map_prod = if map_product.is_empty() {
+        weapon_product
+    } else {
+        map_product
+    };
+    let base = pick_for(map_family, eff_map_prod, mode);
     let weap_preset = pick_for(weapon_family, weapon_product, mode);
     let enemy_preset = if enemy_product.is_empty() && enemy_family == map_family {
         base.clone()
@@ -4271,9 +4760,9 @@ impl LevelGameplay {
             lightstyle_patterns[i] = (*pat).to_string();
         }
         // Authentic Q2 Rerelease / N64 lightstyles 12..14 (`g_spawn.cpp`) ONLY when the active
-        // `TitlePreset` enables `supported_lightstyles >= 15` (ZERO bleed into Classic Q2 `0..11`!).
+        // `TitlePreset` enables `rerelease_features` & `supported_lightstyles >= 15` (ZERO bleed into Classic `0..11`!).
         // Style 63 is total darkness `"a"` (`world.qc:387`).
-        if title_preset.rules.supported_lightstyles >= 15 {
+        if title_preset.rules.rerelease_features && title_preset.rules.supported_lightstyles >= 15 {
             lightstyle_patterns[12] = "mmamammmmammamamaaamammma".to_string();
             lightstyle_patterns[13] = "abcdefghijklmnopqrrqponmlkjihgfedcba".to_string();
             lightstyle_patterns[14] = "mmnnmmnnnmmnn".to_string();
@@ -4288,8 +4777,18 @@ impl LevelGameplay {
         let mut target_temp_entities: HashMap<String, ([f32; 3], i32)> = HashMap::new();
         let mut target_earthquakes: HashMap<String, (f32, f32)> = HashMap::new();
         let mut target_lightramps: HashMap<String, (usize, String, f32)> = HashMap::new();
-        let mut target_pois: HashMap<String, [f32; 3]> = HashMap::new();
-        let mut target_healthbars: HashMap<String, String> = HashMap::new();
+        let mut target_pois: HashMap<String, ([f32; 3], String)> = HashMap::new();
+        let mut target_healthbars: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut target_stories: HashMap<String, Option<String>> = HashMap::new();
+        #[allow(clippy::type_complexity)]
+        let mut health_relays: Vec<(
+            String,
+            Option<String>,
+            Option<String>,
+            f32,
+            f32,
+            bool,
+        )> = Vec::new();
         let mut total_goals = 0i32;
         let (q2_areas, q2_area_portals) = match world {
             DecodedWorld::Q2(q2) => (
@@ -4812,10 +5311,34 @@ impl LevelGameplay {
                         });
                     }
                     continue;
-                } else if classname == "trigger_relay"
-                    || classname == "trigger_coop_relay"
-                    || classname == "trigger_health_relay"
-                {
+                } else if classname == "trigger_health_relay" {
+                    if let Some(tn) = &targetname {
+                        let delay = quake_formats::q1_entity_value(ent, "delay")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                            .max(0.0);
+                        let killtarget = quake_formats::q1_entity_value(ent, "killtarget")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let raw_speed = quake_formats::q1_entity_value(ent, "speed")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(0.5);
+                        let ratio = if raw_speed > 1.0 {
+                            (raw_speed / 100.0).clamp(0.0, 1.0)
+                        } else {
+                            raw_speed.clamp(0.0, 1.0)
+                        };
+                        health_relays.push((
+                            tn.clone(),
+                            target.clone(),
+                            killtarget,
+                            ratio,
+                            delay,
+                            false,
+                        ));
+                    }
+                    continue;
+                } else if classname == "trigger_relay" || classname == "trigger_coop_relay" {
                     if let Some(tn) = &targetname {
                         let delay = quake_formats::q1_entity_value(ent, "delay")
                             .and_then(|s| s.trim().parse::<f32>().ok())
@@ -5046,12 +5569,32 @@ impl LevelGameplay {
                     continue;
                 } else if classname == "target_poi" {
                     if let Some(tn) = &targetname {
-                        target_pois.insert(tn.clone(), origin);
+                        let lbl = quake_formats::q1_entity_value(ent, "message")
+                            .or_else(|| quake_formats::q1_entity_value(ent, "image"))
+                            .map(|s| s.replace("\\n", "\n").trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "OBJECTIVE".to_string());
+                        target_pois.insert(tn.clone(), (origin, lbl));
                     }
                     continue;
                 } else if classname == "target_healthbar" {
                     if let (Some(tn), Some(tgt)) = (&targetname, &target) {
-                        target_healthbars.insert(tn.clone(), tgt.clone());
+                        let boss_name = quake_formats::q1_entity_value(ent, "message")
+                            .map(|s| s.replace("\\n", "\n").trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| tgt.clone());
+                        target_healthbars
+                            .entry(tn.clone())
+                            .or_default()
+                            .push((tgt.clone(), boss_name));
+                    }
+                    continue;
+                } else if classname == "target_story" {
+                    if let Some(tn) = &targetname {
+                        let msg = quake_formats::q1_entity_value(ent, "message")
+                            .map(|s| s.replace("\\n", "\n").trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        target_stories.insert(tn.clone(), msg);
                     }
                     continue;
                 } else if classname == "trap_spike_mine" {
@@ -5302,9 +5845,7 @@ impl LevelGameplay {
                                         target.clone().map(|tgt| (TriggerKind::OnlyRegistered, tgt))
                                     } else if classname == "trigger_changelevel" {
                                         quake_formats::q1_entity_value(ent, "map")
-                                            .map(|m| {
-                                                m.split('$').next().unwrap_or(m).trim().to_string()
-                                            })
+                                            .map(|m| m.trim().to_string())
                                             .filter(|m| !m.is_empty())
                                             .map(|m| (TriggerKind::ChangeLevel, m))
                                     } else if classname == "trigger_secret" {
@@ -6433,6 +6974,13 @@ impl LevelGameplay {
                         is_spike_mine: false,
                         disruptor_dot_ticks: 0,
                         disruptor_dot_timer: 0.0,
+                        disruptor_dot_dmg: 0,
+                        surprise_time: -1.0,
+                        yaw_speed: 320.0,
+                        monster_armor: 0,
+                        monster_armor_ratio: 0.0,
+                        slam_cooldown: 0.0,
+                        corpse_solid_timer: 0.0,
                     });
                     spawned += 1;
                 }
@@ -6542,6 +7090,14 @@ impl LevelGameplay {
         ] {
             ammo_caps[pool.index()] = ammo_caps[pool.index()].max(pool.max_capacity());
         }
+        if weapon_family == GameFamily::Q2 {
+            ammo_caps[AmmoPool::Q2Rockets.index()] = 50;
+            ammo_caps[AmmoPool::Q2Disruptor.index()] = if title_preset.rules.rerelease_features {
+                12
+            } else {
+                100
+            };
+        }
         let mut engine_modes = ObjectivePipeline::new();
         match mode.to_ascii_lowercase().as_str() {
             "coop" => engine_modes.add(CoopController::default()),
@@ -6596,6 +7152,8 @@ impl LevelGameplay {
         let mut gp = Self {
             title_preset,
             map_family,
+            map_product: String::new(),
+            is_n64_map: false,
             enemy_family,
             enemy_product: enemy_product.to_string(),
             weapon_family,
@@ -6647,6 +7205,8 @@ impl LevelGameplay {
             player_trail_len: 0,
             player_trail_head: 0,
             last_damage_is_lightning: false,
+            last_damage_is_chainfist: false,
+            hyperblaster_step: 0,
             pending_spawnpoint: None,
             pending_newunit: false,
             keys: 0,
@@ -6780,10 +7340,14 @@ impl LevelGameplay {
             target_lightramps,
             target_pois,
             target_healthbars,
+            target_stories,
+            health_relays,
             earthquake_timer: 0.0,
             lightramp_active: None,
             active_poi: None,
             active_healthbar_target: None,
+            active_healthbars: [None, None],
+            active_story: None,
             helpmessage1: String::new(),
             helpmessage2: String::new(),
             helpchanged: 0,
@@ -7304,8 +7868,9 @@ impl LevelGameplay {
     }
 
     /// Apply authentic skill filtering (`NOT_EASY`/`NOT_MEDIUM`/`NOT_HARD` spawnflags).
-    /// Authentic `qsrc` parity: Q1 & Q2 NEVER scale monster HP or damage with skill
-    /// (Q1 Rerelease Nightmare caps player max health at 50; Q2 Easy halves damage to player).
+    /// Authentic `qsrc` parity: Q1 & Q2 NEVER scale standard monster HP or damage with skill
+    /// (Q1 Rerelease Nightmare caps player max health at 50; Q2 Easy halves damage to player;
+    /// Rogue bosses `widow`/`widow2`/`carrier`/`dragon`/`lava_man` scale per authentic `qsrc` rules).
     pub fn apply_skill(&mut self, skill: i32) {
         self.skill = skill;
         let inhibit_bit = match skill {
@@ -7320,17 +7885,514 @@ impl LevelGameplay {
                 }
                 (e.spawnflags & inhibit_bit) == 0 && (e.spawnflags & 2048) == 0
             });
-            self.total_enemies = self
-                .enemies
-                .iter()
-                .filter(|e| !e.explosive && !e.crucified)
-                .count() as i32;
         }
+        self.sync_enemies_with_preset_and_context();
+        self.recompute_total_enemies();
         // Q1 Rerelease Nightmare (`skill >= 3`) caps starting/max non-mega health at 50 (`TitlePreset::rules.nightmare_hp_cap`).
         if skill >= 3 {
             if let Some(cap) = self.title_preset.rules.nightmare_hp_cap {
                 self.health = self.health.min(cap);
             }
+        }
+    }
+
+    /// Update the active [`TitlePreset`], N64 map context (`q64/*`), Nightmare HP cap, ammo caps,
+    /// monster edition variants, and Rerelease-only N64 lightstyles `12..14` for `map_product` & `map_name`.
+    pub fn apply_map_context(&mut self, map_product: &str, map_name: &str) {
+        self.map_product = map_product.to_string();
+        self.title_preset = resolve_title_preset_with_map_product(
+            self.map_family,
+            map_product,
+            self.weapon_family,
+            &self.weapon_product,
+            self.enemy_family,
+            &self.enemy_product,
+            &self.mode,
+        );
+        let mp_low = map_product.to_ascii_lowercase();
+        let mn_low = map_name.to_ascii_lowercase();
+        self.is_n64_map =
+            mn_low.contains("q64/") || mp_low.contains("n64") || mp_low.contains("q64");
+        if self.skill >= 3 {
+            if let Some(cap) = self.title_preset.rules.nightmare_hp_cap {
+                self.health = self.health.min(cap);
+            }
+        }
+        if self.title_preset.rules.rerelease_features {
+            if self.lightstyle_patterns.len() >= 15 {
+                self.lightstyle_patterns[12] = "mmamammmmammamamaaamammma".to_string();
+                self.lightstyle_patterns[13] = "abcdefghijklmnopqrrqponmlkjihgfedcba".to_string();
+                self.lightstyle_patterns[14] = "mmnnmmnnnmmnn".to_string();
+            }
+        } else if self.lightstyle_patterns.len() >= 15 {
+            self.lightstyle_patterns[12] = "m".to_string();
+            self.lightstyle_patterns[13] = "m".to_string();
+            self.lightstyle_patterns[14] = "m".to_string();
+        }
+        if self.weapon_family == GameFamily::Q2 && self.ammo_cap_mult <= 1 {
+            self.ammo_caps[AmmoPool::Q2Rockets.index()] = 50;
+            self.ammo_caps[AmmoPool::Q2Disruptor.index()] =
+                if self.title_preset.rules.rerelease_features {
+                    12
+                } else {
+                    100
+                };
+        }
+        self.sync_enemies_with_preset_and_context();
+        self.recompute_total_enemies();
+    }
+
+    /// Active Point-of-Interest (`target_poi`) HUD compass marker `(label, relative_angle_deg)`.
+    pub fn active_poi_hud(
+        &self,
+        player_pos: [f32; 3],
+        player_yaw_deg: f32,
+    ) -> Option<(String, f32)> {
+        let (poi_pos, label) = self.active_poi.as_ref()?;
+        let dx = poi_pos[0] - player_pos[0];
+        let dy = poi_pos[1] - player_pos[1];
+        let world_yaw = dy.atan2(dx).to_degrees();
+        let rel_angle = (world_yaw - player_yaw_deg + 540.0).rem_euclid(360.0) - 180.0;
+        Some((label.clone(), rel_angle))
+    }
+
+    /// Up to 2 active `target_healthbar` boss bars `(boss_name, hp_fraction_0_to_1)`.
+    pub fn active_boss_healthbars(&self) -> [Option<(String, f32)>; 2] {
+        let resolve_slot = |slot: &Option<(String, String)>| -> Option<(String, f32)> {
+            let (tgt, boss_name) = slot.as_ref()?;
+            let enemy = self
+                .enemies
+                .iter()
+                .find(|e| e.alive && !e.dormant && e.targetname.as_deref() == Some(tgt.as_str()))?;
+            let ratio =
+                (enemy.health.max(0) as f32 / enemy.max_health.max(1) as f32).clamp(0.0, 1.0);
+            Some((boss_name.clone(), ratio))
+        };
+        [
+            resolve_slot(&self.active_healthbars[0]),
+            resolve_slot(&self.active_healthbars[1]),
+        ]
+    }
+
+    /// Active `target_story` narrative overlay text (`None` when cleared/inactive).
+    pub fn active_story_text(&self) -> Option<&str> {
+        self.active_story.as_deref()
+    }
+
+    /// Pending `<spawnpoint>` targetname extracted from `trigger_changelevel` / `target_changelevel`
+    /// `"map" "<map>$<spawnpoint>"` transitions.
+    pub fn pending_spawnpoint_target(&self) -> Option<&str> {
+        self.pending_spawnpoint.as_deref()
+    }
+
+    /// Resolve a player spawn `(origin, yaw_deg)` from `entities_text`, preferring an `info_player_start`
+    /// (or coop/DM start) matching `targetname` when provided (`<map>$<spawnpoint>` hub transitions).
+    pub fn find_player_spawn_for_target(
+        entities_text: &str,
+        targetname: Option<&str>,
+    ) -> Option<([f32; 3], f32)> {
+        let entities = quake_formats::parse_q1_entities(entities_text).ok()?;
+        let is_q3_map = entities.iter().any(|e| {
+            matches!(
+                quake_formats::q1_entity_value(e, "classname"),
+                Some(
+                    "team_CTF_redplayer"
+                        | "team_CTF_blueplayer"
+                        | "team_CTF_redspawn"
+                        | "team_CTF_bluespawn"
+                        | "weapon_plasmagun"
+                        | "weapon_lightning"
+                        | "item_armor_shard"
+                        | "item_armor_combat"
+                        | "item_armor_body"
+                        | "target_push"
+                )
+            )
+        });
+        let z_offset = if is_q3_map { 9.0 } else { 4.0 };
+        let parse_spawn_ent = |ent: &quake_formats::Q1Entity| -> Option<([f32; 3], f32)> {
+            let mut origin = quake_formats::q1_entity_value(ent, "origin").and_then(parse_vec3)?;
+            origin[2] += z_offset;
+            let yaw = quake_formats::q1_entity_value(ent, "angle")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .or_else(|| {
+                    quake_formats::q1_entity_value(ent, "angles")
+                        .and_then(parse_vec3)
+                        .map(|a| a[1])
+                })
+                .unwrap_or(0.0);
+            Some((origin, yaw))
+        };
+        if let Some(wanted) = targetname.map(str::trim).filter(|s| !s.is_empty()) {
+            for cls in [
+                "info_player_start",
+                "info_player_coop",
+                "info_player_deathmatch",
+            ] {
+                for ent in &entities {
+                    if quake_formats::q1_entity_value(ent, "classname") == Some(cls)
+                        && quake_formats::q1_entity_value(ent, "targetname")
+                            .is_some_and(|tn| tn.trim().eq_ignore_ascii_case(wanted))
+                    {
+                        if let Some(sp) = parse_spawn_ent(ent) {
+                            return Some(sp);
+                        }
+                    }
+                }
+            }
+        }
+        crate::player_controller::find_spawn_point(entities_text)
+    }
+
+    /// Spawn a dropped Q1 backpack pickup carrying ammo and an optional weapon slot (`DropBackpack`).
+    pub fn spawn_dropped_backpack(
+        &mut self,
+        origin: [f32; 3],
+        pools: Vec<AmmoPool>,
+        amount: i32,
+        weapon_slot: Option<usize>,
+    ) {
+        self.pickups.push(WorldPickup {
+            origin,
+            model: "progs/backpack.mdl".to_string(),
+            skin: 0,
+            label: "BACKPACK".to_string(),
+            sound: "weapons/lock4.wav".to_string(),
+            effect: PickupEffect::Backpack {
+                pools,
+                amount,
+                weapon_slot,
+            },
+            respawn_timer: 0.0,
+            respawn_delay: 99999.0,
+            phase: self.time as f32,
+            one_shot: true,
+            target: None,
+            killtarget: None,
+            delay: 0.0,
+            message: None,
+        });
+    }
+
+    fn effective_non_mega_hp_cap(&self) -> i32 {
+        if self.skill >= 3 {
+            if let Some(cap) = self.title_preset.rules.nightmare_hp_cap {
+                return cap + self.max_health_bonus;
+            }
+        }
+        100 + self.max_health_bonus
+    }
+
+    /// Clamp player health across Q1 singleplayer/coop level transitions (`client.qc:SetChangeParms`):
+    /// `[25, 50]` when `nightmare_hp_cap == Some(50)`, else `[50, 100]`.
+    pub fn clamp_q1_transition_health(&mut self) {
+        if self.map_family == GameFamily::Q1 && self.mode != "deathmatch" {
+            if self.skill >= 3 && self.title_preset.rules.nightmare_hp_cap == Some(50) {
+                self.health = self.health.clamp(25, 50);
+            } else {
+                self.health = self.health.clamp(50, 100);
+            }
+        }
+    }
+
+    fn is_classic_q1_killtarget_early_return(&self) -> bool {
+        let id = self.title_preset.id;
+        self.map_family == GameFamily::Q1
+            && !self.title_preset.rules.rerelease_features
+            && !id.contains("hipnotic")
+            && !id.contains("rogue")
+    }
+
+    fn is_q1_hipnotic_context(&self) -> bool {
+        self.title_preset.id.contains("hipnotic")
+            || self.enemy_product.to_ascii_lowercase().contains("hipnotic")
+            || self.map_product.to_ascii_lowercase().contains("hipnotic")
+    }
+
+    fn is_q1_rogue_context(&self) -> bool {
+        self.title_preset.id.contains("rogue")
+            || self.enemy_product.to_ascii_lowercase().contains("rogue")
+            || self.map_product.to_ascii_lowercase().contains("rogue")
+    }
+
+    fn q2_wake_reaction_delay(&self) -> f32 {
+        if self.title_preset.rules.rerelease_features {
+            match self.skill {
+                0 => 1.0,
+                1 => 0.8,
+                _ => 0.6,
+            }
+        } else {
+            1.0
+        }
+    }
+
+    fn recompute_total_enemies(&mut self) {
+        let classic_double_fish = self.map_family == GameFamily::Q1
+            && !self.title_preset.rules.rerelease_features
+            && !self.is_q1_hipnotic_context();
+        let mut count = 0i32;
+        for e in &self.enemies {
+            if e.explosive
+                || e.crucified
+                || e.friendly
+                || e.is_bot
+                || e.classname == "monster_decoy"
+                || e.classname == "monster_boss3_stand"
+                || e.classname == "misc_insane"
+                || e.is_spike_mine
+                || (e.classname == "monster_oldone" && (e.spawnflags & 2) != 0)
+            {
+                continue;
+            }
+            if classic_double_fish && e.classname == "monster_fish" {
+                // Authentic `progs106/monsters.qc:195, 232`: `swimmonster_start` increments `total_monsters` twice!
+                count += 2;
+            } else {
+                count += 1;
+            }
+        }
+        self.total_enemies = count;
+    }
+
+    fn sync_enemies_with_preset_and_context(&mut self) {
+        let is_rerelease = self.title_preset.rules.rerelease_features;
+        let is_n64 = self.is_n64_map;
+        let skill = self.skill;
+        let rules = self.title_preset.rules;
+        let map_fam = self.map_family;
+        let enemy_fam = self.enemy_family;
+        for enemy in &mut self.enemies {
+            let eff_fam = if enemy.model_bank == SoundBank::Map {
+                map_fam
+            } else {
+                enemy_fam
+            };
+            Self::apply_enemy_edition_rules(enemy, eff_fam, is_rerelease, is_n64, skill, &rules);
+        }
+    }
+
+    fn apply_enemy_edition_rules(
+        enemy: &mut WorldEnemy,
+        eff_fam: GameFamily,
+        is_rerelease: bool,
+        is_n64: bool,
+        skill: i32,
+        rules: &quake_engine::profiles::TitleRuleset,
+    ) {
+        let set_hp = |e: &mut WorldEnemy, hp: i32| {
+            if e.alive && e.health == e.max_health {
+                e.health = hp;
+            }
+            e.max_health = hp;
+        };
+        match eff_fam {
+            GameFamily::Q1 => match enemy.classname.as_str() {
+                "monster_dragon" => set_hp(enemy, 3000 + 1000 * skill.max(0)),
+                "monster_lava_man" => set_hp(enemy, 1250 + 250 * skill.max(0)),
+                "monster_mummy" => set_hp(enemy, if skill >= 2 { 1000 } else { 500 }),
+                _ => {}
+            },
+            GameFamily::Q2 => match enemy.classname.as_str() {
+                "monster_jorg" => set_hp(enemy, rules.jorg_health),
+                "monster_berserk" => {
+                    enemy.attack_style = if rules.berserk_jump_slam && (enemy.spawnflags & 8) == 0 {
+                        EnemyAttackStyle::Leaper
+                    } else {
+                        EnemyAttackStyle::Melee
+                    };
+                }
+                "monster_brain" => {
+                    enemy.attack_style = if rules.brain_ranged_lasers && (enemy.spawnflags & 8) == 0
+                    {
+                        EnemyAttackStyle::BrainMulti
+                    } else {
+                        EnemyAttackStyle::Melee
+                    };
+                }
+                "monster_soldier_lasergun" => {
+                    enemy.attack_style = if is_rerelease {
+                        EnemyAttackStyle::Laser
+                    } else {
+                        EnemyAttackStyle::Blaster
+                    };
+                }
+                "monster_gladb" => {
+                    if is_rerelease {
+                        enemy.model = "models/monsters/gladiatr/tris.md2".to_string();
+                        enemy.skin = 2;
+                        set_hp(enemy, 250);
+                        enemy.power_armor_type = 2;
+                        enemy.power_armor_power = 250;
+                        enemy.maxs = [32.0, 32.0, 42.0];
+                        enemy.height = 42.0;
+                        enemy.attack_damage = 35;
+                        enemy.attack_style = EnemyAttackStyle::Rocket;
+                    } else {
+                        enemy.model = "models/monsters/gladb/tris.md2".to_string();
+                        enemy.skin = 0;
+                        set_hp(enemy, 800);
+                        enemy.power_armor_type = 2;
+                        enemy.power_armor_power = 400;
+                        enemy.maxs = [32.0, 32.0, 64.0];
+                        enemy.height = 64.0;
+                        enemy.attack_damage = 100;
+                        enemy.attack_style = EnemyAttackStyle::Rocket;
+                    }
+                }
+                "monster_gladiator" => {
+                    enemy.maxs[2] = if is_rerelease { 42.0 } else { 64.0 };
+                    enemy.height = enemy.maxs[2];
+                }
+                "monster_turret" => {
+                    let style = if (enemy.spawnflags & 32) != 0 {
+                        EnemyAttackStyle::Rocket
+                    } else if (enemy.spawnflags & 16) != 0 {
+                        EnemyAttackStyle::HitscanMachinegun
+                    } else {
+                        enemy.attack_style
+                    };
+                    enemy.attack_style = style;
+                    enemy.power_armor_type = 0;
+                    enemy.power_armor_power = 0;
+                    if is_rerelease {
+                        set_hp(enemy, 50);
+                        enemy.monster_armor = 50;
+                        enemy.monster_armor_ratio = 0.60;
+                        enemy.yaw_speed = (10 * skill.max(0)) as f32;
+                        enemy.attack_damage = match style {
+                            EnemyAttackStyle::Rocket => 40,
+                            EnemyAttackStyle::HitscanMachinegun => 2,
+                            _ => 8,
+                        };
+                    } else {
+                        set_hp(enemy, 240);
+                        enemy.monster_armor = 0;
+                        enemy.monster_armor_ratio = 0.0;
+                        enemy.yaw_speed = 45.0;
+                        enemy.attack_damage = match style {
+                            EnemyAttackStyle::Rocket => 50,
+                            EnemyAttackStyle::HitscanMachinegun => 4,
+                            _ => 20,
+                        };
+                    }
+                }
+                "monster_supertank" | "monster_boss5" => {
+                    if enemy.classname == "monster_boss5" || (enemy.spawnflags & 8) != 0 {
+                        enemy.power_armor_type = 2;
+                        enemy.power_armor_power = 400;
+                    } else {
+                        enemy.power_armor_type = 0;
+                        enemy.power_armor_power = 0;
+                    }
+                }
+                "monster_widow" => {
+                    set_hp(enemy, 2000 + 1000 * skill.max(0));
+                    if skill >= 3 {
+                        enemy.power_armor_type = 2;
+                        enemy.power_armor_power = 500;
+                    } else {
+                        enemy.power_armor_type = 0;
+                        enemy.power_armor_power = 0;
+                    }
+                }
+                "monster_widow2" => {
+                    set_hp(enemy, 2800 + 1000 * skill.max(0));
+                    if skill >= 3 {
+                        enemy.power_armor_type = 2;
+                        enemy.power_armor_power = 750;
+                    } else {
+                        enemy.power_armor_type = 0;
+                        enemy.power_armor_power = 0;
+                    }
+                }
+                "monster_carrier" => {
+                    let hp = [2000, 2000, 3000, 4000][skill.clamp(0, 3) as usize];
+                    set_hp(enemy, hp);
+                }
+                "monster_chick_heat" => {
+                    enemy.skin = if is_rerelease { 2 } else { 3 };
+                }
+                "monster_tank" | "monster_tank_commander" | "monster_tank_stand" => {
+                    enemy.maxs[2] = if is_rerelease { 64.0 } else { 72.0 };
+                    enemy.height = enemy.maxs[2];
+                    if enemy.classname == "monster_tank_stand" {
+                        enemy.speed = 0.0;
+                        enemy.attack_style = EnemyAttackStyle::IdleOnly;
+                    } else if is_n64 && (enemy.spawnflags & 8) != 0 {
+                        set_hp(enemy, 1500);
+                        enemy.scale = 1.5;
+                        enemy.skin = 2;
+                    } else if enemy.classname == "monster_tank_commander" {
+                        set_hp(enemy, 1000);
+                        enemy.scale = 1.0;
+                        enemy.skin = 2;
+                    } else {
+                        set_hp(enemy, 750);
+                        enemy.scale = 1.0;
+                        enemy.skin = 0;
+                    }
+                }
+                "monster_mutant" => {
+                    if is_rerelease {
+                        enemy.mins = [-18.0, -18.0, -24.0];
+                        enemy.maxs = [18.0, 18.0, 30.0];
+                        enemy.radius = 18.0;
+                        enemy.height = 30.0;
+                    } else {
+                        enemy.mins = [-32.0, -32.0, -24.0];
+                        enemy.maxs = [32.0, 32.0, 48.0];
+                        enemy.radius = 32.0;
+                        enemy.height = 48.0;
+                    }
+                }
+                "monster_gunner" => {
+                    enemy.maxs[2] = if is_rerelease { 36.0 } else { 32.0 };
+                    enemy.height = enemy.maxs[2];
+                }
+                "monster_flyer" => {
+                    enemy.maxs[2] = if is_rerelease { 16.0 } else { 32.0 };
+                    enemy.height = enemy.maxs[2];
+                }
+                "monster_floater" => {
+                    enemy.maxs[2] = if is_rerelease { 48.0 } else { 32.0 };
+                    enemy.height = enemy.maxs[2];
+                }
+                "monster_flipper" => {
+                    if is_rerelease {
+                        enemy.mins[2] = -8.0;
+                        enemy.maxs[2] = 20.0;
+                        enemy.height = 20.0;
+                    } else {
+                        enemy.mins[2] = 0.0;
+                        enemy.maxs[2] = 32.0;
+                        enemy.height = 32.0;
+                    }
+                }
+                "monster_gekk" => {
+                    if is_rerelease {
+                        enemy.mins = [-18.0, -18.0, -24.0];
+                        enemy.maxs = [18.0, 18.0, 24.0];
+                        enemy.radius = 18.0;
+                        enemy.attack_damage = 7;
+                    } else {
+                        enemy.mins = [-16.0, -16.0, -24.0];
+                        enemy.maxs = [16.0, 16.0, 24.0];
+                        enemy.radius = 16.0;
+                        enemy.attack_damage = 14;
+                    }
+                }
+                "misc_explobox" => set_hp(enemy, rules.explobox_health),
+                "misc_insane" => {
+                    enemy.friendly = true;
+                    enemy.crucified = (enemy.spawnflags & 8) != 0;
+                }
+                "monster_boss3_stand" => {
+                    enemy.attack_style = EnemyAttackStyle::IdleOnly;
+                }
+                _ => {}
+            },
+            GameFamily::Q3 => {}
         }
     }
 
@@ -7558,32 +8620,17 @@ impl LevelGameplay {
                 classify_enemy(&cls, origin, yaw, fam, self.map_family, 0, None)
             {
                 enemy.actor_slot = 10 + self.enemies.len();
-                if fam == GameFamily::Q2 {
-                    match enemy.classname.as_str() {
-                        "monster_jorg" => {
-                            enemy.health = self.title_preset.rules.jorg_health;
-                            enemy.max_health = self.title_preset.rules.jorg_health;
-                        }
-                        "monster_berserk" if !self.title_preset.rules.berserk_jump_slam => {
-                            enemy.attack_style = EnemyAttackStyle::Melee;
-                        }
-                        "monster_brain" if !self.title_preset.rules.brain_ranged_lasers => {
-                            enemy.attack_style = EnemyAttackStyle::Melee;
-                        }
-                        "misc_explobox" => {
-                            enemy.health = self.title_preset.rules.explobox_health;
-                            enemy.max_health = self.title_preset.rules.explobox_health;
-                        }
-                        "misc_insane" => {
-                            enemy.friendly = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if !enemy.explosive && !enemy.friendly && enemy.classname != "monster_boss3_stand" {
-                    self.total_enemies += 1;
-                }
+                let rules = self.title_preset.rules;
+                Self::apply_enemy_edition_rules(
+                    &mut enemy,
+                    fam,
+                    rules.rerelease_features,
+                    self.is_n64_map,
+                    self.skill,
+                    &rules,
+                );
                 self.enemies.push(enemy);
+                self.recompute_total_enemies();
                 return true;
             }
         }
@@ -7810,7 +8857,7 @@ impl LevelGameplay {
         }
     }
 
-    /// Begin cooking a Q2 Hand Grenade or Xatrix `weapon_trap` (`3.2s` fuse via `quake_engine::timeline::ThrowableCookSpec`).
+    /// Begin cooking/holding a Q2 Hand Grenade or `weapon_trap` (`3.2s` Classic cook vs `5.0s` Rerelease hold on Trap).
     pub fn start_cook_throwable(&mut self, is_trap: bool) -> bool {
         let pool = if is_trap {
             AmmoPool::Q2Trap
@@ -7820,7 +8867,13 @@ impl LevelGameplay {
         if self.ammo[pool.index()] <= 0 {
             return false;
         }
-        let spec = TimelineSpec::throw_generic(3.2, 400.0, 800.0, true, None);
+        let is_rerelease = self.title_preset.rules.rerelease_features;
+        let (fuse, min_spd, max_spd, explodes_in_hand) = if is_trap && is_rerelease {
+            (5.0, 300.0, 700.0, false)
+        } else {
+            (3.2, 400.0, 800.0, true)
+        };
+        let spec = TimelineSpec::throw_generic(fuse, min_spd, max_spd, explodes_in_hand, None);
         self.weapon_timeline = TimelineRunner::new_ready(&spec);
         let input = TimelineInput {
             attack_held: true,
@@ -7828,11 +8881,11 @@ impl LevelGameplay {
             ..TimelineInput::default()
         };
         let _ = self.weapon_timeline.step(&spec, &input, 0.05);
-        self.cook_throwable_timer = Some((3.2, is_trap));
+        self.cook_throwable_timer = Some((fuse, is_trap));
         true
     }
 
-    /// Release a currently cooked Q2 Hand Grenade or Xatrix `weapon_trap`, launching with remaining fuse & cooked speed!
+    /// Release a currently cooked/held Q2 Hand Grenade or `weapon_trap`, launching with remaining fuse & speed!
     pub fn release_cook_throwable(&mut self, player: &PlayerController) -> bool {
         let Some((rem_fuse, is_trap)) = self.cook_throwable_timer.take() else {
             return false;
@@ -7846,8 +8899,16 @@ impl LevelGameplay {
             return false;
         }
         self.ammo[pool.index()] -= 1;
-        let cooked = (3.2 - rem_fuse).clamp(0.0, 3.2);
-        let speed = (400.0 + cooked * 200.0).min(800.0);
+        let is_rerelease = self.title_preset.rules.rerelease_features;
+        let (speed, proj_life, trap_hp) = if is_trap && is_rerelease {
+            let held = (5.0 - rem_fuse).clamp(0.0, 5.0);
+            let spd = (300.0 + (held / 2.0).min(1.0) * 400.0).min(700.0);
+            (spd, 30.0, 20)
+        } else {
+            let cooked = (3.2 - rem_fuse).clamp(0.0, 3.2);
+            let spd = (400.0 + cooked * 200.0).min(800.0);
+            (spd, if is_trap { 30.0 } else { rem_fuse.max(0.05) }, 0)
+        };
         let axis = quake_core::math::angles_to_axis(Vec3 {
             x: player.view_pitch(),
             y: player.yaw,
@@ -7885,14 +8946,14 @@ impl LevelGameplay {
             },
             damage: if is_trap { 0 } else { 125 },
             splash_damage: if is_trap { 0 } else { 125 },
-            life: rem_fuse.max(0.05),
+            life: proj_life,
             from_enemy: false,
             owner_enemy: None,
             homing: false,
             smoke_timer: 0.0,
             base_splash_damage: if is_trap { 0 } else { 125 },
             quad_at_fire: if self.quad_timer > 0.0 { 4 } else { 1 },
-            health: 0,
+            health: trap_hp,
             hit_enemies: Vec::new(),
             owner_is_player: true,
             kind,
@@ -9452,7 +10513,22 @@ impl LevelGameplay {
                 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
             GameFamily::Q2 => [
-                200, 100, 50, 50, 200, 50, 50, 5, 200, 50, 50, 10, 50, 0, 0, 0,
+                self.ammo_caps[AmmoPool::Q2Bullets.index()].max(200),
+                self.ammo_caps[AmmoPool::Q2Shells.index()].max(100),
+                self.ammo_caps[AmmoPool::Q2Grenades.index()].max(50),
+                self.ammo_caps[AmmoPool::Q2Rockets.index()].max(50),
+                self.ammo_caps[AmmoPool::Q2Cells.index()].max(200),
+                self.ammo_caps[AmmoPool::Q2Slugs.index()].max(50),
+                self.ammo_caps[AmmoPool::Q2MagSlugs.index()].max(50),
+                self.ammo_caps[AmmoPool::Q2Trap.index()].max(5),
+                self.ammo_caps[AmmoPool::Q2Flechettes.index()].max(200),
+                self.ammo_caps[AmmoPool::Q2Prox.index()].max(50),
+                self.ammo_caps[AmmoPool::Q2Tesla.index()].max(5),
+                self.ammo_caps[AmmoPool::Q2Nuke.index()].max(2),
+                self.ammo_caps[AmmoPool::Q2Disruptor.index()],
+                0,
+                0,
+                0,
             ],
             GameFamily::Q3 => [999; 16],
         };
@@ -9550,11 +10626,10 @@ impl LevelGameplay {
         }
         let r2 = radius * radius;
         let enemy_family = self.enemy_family;
-        let cd_scale = match self.skill {
-            0 => 1.25f32,
-            1 => 1.0,
-            2 => 0.85,
-            _ => 0.65,
+        let wake_delay = if enemy_family == GameFamily::Q2 {
+            self.q2_wake_reaction_delay()
+        } else {
+            1.0
         };
         let mut alert_sounds = Vec::new();
         for enemy in &mut self.enemies {
@@ -9585,7 +10660,7 @@ impl LevelGameplay {
                 enemy.alerted = true;
                 enemy.anim_state = EnemyAnimState::Run;
                 enemy.anim_timer = 0.0;
-                enemy.attack_cooldown = enemy.attack_cooldown.max(1.0 * cd_scale);
+                enemy.attack_cooldown = enemy.attack_cooldown.max(wake_delay);
                 let sounds = monster_sounds(enemy_family, &enemy.classname);
                 if !sounds.sight.is_empty() {
                     alert_sounds.push((enemy.origin, enemy.actor_slot, sounds.sight));
@@ -9610,6 +10685,13 @@ impl LevelGameplay {
         let specs = weapon_specs_for_product(&self.weapon_product, self.weapon_family);
         let slot = player.active_weapon_slot % specs.len();
         let mut spec = specs[slot];
+        if self.weapon_family == GameFamily::Q2 && spec.name == "PLASMA BEAM" {
+            spec.ammo_cost = if self.title_preset.rules.rerelease_features {
+                1
+            } else {
+                2
+            };
+        }
         // Honor live `--weapon-behavior` slot overrides from attached `LiveModSupervisorBridge`!
         if let Some(ov) = self
             .mod_bridge
@@ -9850,12 +10932,16 @@ impl LevelGameplay {
                 "RAILGUN" | "SUPER SHOTGUN" | "PHALANX" => 3.0,
                 "ROCKET LAUNCHER" | "GRENADE LAUNCHER" | "SHOTGUN" => 2.0,
                 "MACHINEGUN" => {
-                    if self.title_preset.rules.sp_machinegun_recoil_climb && !is_dm {
+                    if ((self.title_preset.rules.sp_machinegun_recoil_climb && !is_rerelease)
+                        || self.is_n64_map)
+                        && !is_dm
+                    {
                         self.q2_machinegun_shots =
                             self.q2_machinegun_shots.saturating_add(1).min(9);
                         1.5 * f32::from(self.q2_machinegun_shots)
                     } else {
-                        0.45
+                        self.q2_machinegun_shots = 0;
+                        0.0
                     }
                 }
                 _ => 0.55,
@@ -9997,10 +11083,11 @@ impl LevelGameplay {
                         fire_vol,
                     ));
                 }
+                // Authentic `p_weapon.cpp:1650-1755`: 1 -> 2 -> 3 shots per 0.10s tick (10 -> 20 -> 30 shots/sec)!
                 self.chaingun_spin = self.chaingun_spin.saturating_add(1).min(20);
-                if self.chaingun_spin >= 10 {
+                if self.chaingun_spin >= 3 {
                     q2_chaingun_shots = 3;
-                    if self.chaingun_spin == 10 {
+                    if self.chaingun_spin == 3 {
                         self.pending_sounds.push(GameplaySoundEvent::local(
                             SoundBank::Weapon,
                             "weapons/chngnl1a.wav",
@@ -10008,8 +11095,10 @@ impl LevelGameplay {
                             fire_vol,
                         ));
                     }
-                } else if self.chaingun_spin >= 5 {
+                } else if self.chaingun_spin == 2 {
                     q2_chaingun_shots = 2;
+                } else {
+                    q2_chaingun_shots = 1;
                 }
             } else {
                 // Exact `p_weapon.c:1104-1114`: `chaingun_spin` holds exact 1/2/3 shots for current gunframe!
@@ -10054,8 +11143,10 @@ impl LevelGameplay {
                 fire_vol,
             ));
         }
-        // Alert nearby non-ambush monsters on any non-melee unsilenced gunshot (`PlayerNoise` / `sound_target`).
-        if !silenced && (spec.melee_range.is_none() || spec.name.contains("LIGHTNING")) {
+        // For projectile weapons, emit `PlayerNoise` alert on launch; for instantaneous hitscan
+        // weapons, `PlayerNoise` runs AFTER the hitscan trace (`p_weapon.c:1039` `fire_shotgun` -> `PlayerNoise`)
+        // so Q2's `2x` surprise damage bonus applies to unalerted monsters!
+        if spec.projectile.is_some() && !silenced {
             self.alert_enemies_by_sound(eye, 1024.0, collider);
         }
 
@@ -10251,6 +11342,7 @@ impl LevelGameplay {
                     }
                     "HYPERBLASTER" => {
                         base_damage = quake_content::q2_weapon_fire::hyperblaster_damage(is_dm);
+                        proj.speed = if is_rerelease { 1500.0 } else { 1000.0 };
                         base_splash_damage = 0;
                         proj_life = 2.0;
                     }
@@ -10301,12 +11393,9 @@ impl LevelGameplay {
                         proj_life = 45.0;
                     }
                     "DISRUPTOR" => {
-                        base_damage = if self.title_preset.rules.classic_rogue_weapon_balance {
-                            if is_dm {
-                                30
-                            } else {
-                                45
-                            }
+                        proj.speed = 1000.0;
+                        base_damage = if is_rerelease {
+                            120
                         } else if is_dm {
                             45
                         } else {
@@ -10339,7 +11428,7 @@ impl LevelGameplay {
                         base_splash_damage = 0;
                         proj_kind = ProjectileKind::Q2Tesla {
                             stuck: false,
-                            arm_timer: if is_rerelease { 1.5 } else { 3.0 },
+                            arm_timer: 3.0,
                             zap_timer: 0.1,
                         };
                         proj_life = 30.0;
@@ -10586,10 +11675,13 @@ impl LevelGameplay {
                 }
                 return true;
             }
-            // 3. Q2 Xatrix Phalanx: 2 staggered ±1.5° bolts (70..80 direct, 120 splash on 1st / 30 splash on 2nd)!
+            // 3. Q2 Xatrix Phalanx: dual plasma rockets (`725` + `825` speed, ±1.5° yaw spread;
+            //    `70..80` SP, `40..55` DM in Rerelease vs `70..80` DM in Classic Xatrix; `120` / `30` splash)!
             if self.weapon_family == GameFamily::Q2 && spec.name == "PHALANX" {
-                for (shot_i, (yaw_off, s_dmg)) in
-                    [(-1.5f32, 120i32), (1.5f32, 30i32)].into_iter().enumerate()
+                for (shot_i, (yaw_off, shot_spd, s_dmg)) in
+                    [(-1.5f32, 725.0f32, 120i32), (1.5f32, 825.0f32, 30i32)]
+                        .into_iter()
+                        .enumerate()
                 {
                     let ax = quake_core::math::angles_to_axis(Vec3 {
                         x: aim_pitch,
@@ -10598,7 +11690,14 @@ impl LevelGameplay {
                     });
                     let pdir = [ax.forward.x, ax.forward.y, ax.forward.z];
                     let r01 = self.next_rand_signed() * 0.5 + 0.5;
-                    let direct = (70 + (r01 * 10.0) as i32) * quad_mult;
+                    let base_direct = if is_dm && is_rerelease {
+                        40 + (r01 * 15.0) as i32
+                    } else {
+                        70 + (r01 * 10.0) as i32
+                    };
+                    let direct = base_direct * quad_mult;
+                    let mut shot_proj = proj;
+                    shot_proj.speed = shot_spd;
                     let start = [
                         eye[0] + pdir[0] * (16.0 + shot_i as f32 * 6.0) + right[0] * 3.0
                             - up[0] * 3.0,
@@ -10609,15 +11708,11 @@ impl LevelGameplay {
                     ];
                     self.projectiles.push(ActiveProjectile {
                         origin: start,
-                        velocity: [
-                            pdir[0] * proj.speed,
-                            pdir[1] * proj.speed,
-                            pdir[2] * proj.speed,
-                        ],
+                        velocity: [pdir[0] * shot_spd, pdir[1] * shot_spd, pdir[2] * shot_spd],
                         angles: [aim_pitch, player.yaw + yaw_off, 0.0],
                         avelocity: [0.0; 3],
                         on_ground: false,
-                        spec: proj,
+                        spec: shot_proj,
                         damage: direct,
                         splash_damage: s_dmg * quad_mult,
                         life: 5.0,
@@ -10625,11 +11720,11 @@ impl LevelGameplay {
                         owner_enemy: None,
                         homing: false,
                         smoke_timer: 0.0,
-                        base_splash_damage: 0,
-                        quad_at_fire: 1,
+                        base_splash_damage: s_dmg,
+                        quad_at_fire: quad_mult,
                         health: 0,
                         hit_enemies: Vec::new(),
-                        owner_is_player: false,
+                        owner_is_player: true,
                         kind: ProjectileKind::Standard,
                     });
                 }
@@ -10720,6 +11815,23 @@ impl LevelGameplay {
                     eye[0] + dir[0] * 8.0 + right[0] * 8.0 - up[0] * 8.0,
                     eye[1] + dir[1] * 8.0 + right[1] * 8.0 - up[1] * 8.0,
                     eye[2] + dir[2] * 8.0 + right[2] * 8.0 - up[2] * 8.0,
+                ]
+            } else if self.weapon_family == GameFamily::Q2 && spec.name == "HYPERBLASTER" {
+                // Authentic Q2 Hyperblaster 6-step barrel rotation:
+                // Rerelease `offset = [-4*sin, 4*cos, 0]` (`p_weapon.cpp:1415-1417`) vs
+                // Classic `offset = [-4*sin, 0, 4*cos]` (`p_weapon.c:895-897`)!
+                let rot = (f32::from(self.hyperblaster_step % 6)) * std::f32::consts::TAU / 6.0;
+                self.hyperblaster_step = (self.hyperblaster_step + 1) % 6;
+                let (hb_fwd, hb_right, hb_up) = if is_rerelease {
+                    (24.0 - 4.0 * rot.sin(), 8.0 + 4.0 * rot.cos(), -8.0)
+                } else {
+                    (24.0 - 4.0 * rot.sin(), 8.0, -8.0 + 4.0 * rot.cos())
+                };
+                has_spread = true; // Preserve exact barrel offset trajectory without ray-convergence override!
+                [
+                    eye[0] + dir[0] * hb_fwd + right[0] * hb_right + up[0] * hb_up,
+                    eye[1] + dir[1] * hb_fwd + right[1] * hb_right + up[1] * hb_up,
+                    eye[2] + dir[2] * hb_fwd + right[2] * hb_right + up[2] * hb_up,
                 ]
             } else {
                 [
@@ -10816,6 +11928,18 @@ impl LevelGameplay {
                         5
                     }
                 }
+                ProjectileKind::Q2Tesla { .. } => {
+                    if is_rerelease {
+                        if is_dm {
+                            20
+                        } else {
+                            50
+                        }
+                    } else {
+                        30
+                    }
+                }
+                ProjectileKind::Q2Trap { .. } if is_rerelease => 20,
                 _ => 0,
             };
             self.projectiles.push(ActiveProjectile {
@@ -10907,7 +12031,11 @@ impl LevelGameplay {
             )
         } else if spec.name.contains("RAIL") {
             let dmg = if self.weapon_family == GameFamily::Q2 {
-                quake_content::q2_weapon_fire::railgun_damage(is_rerelease, is_dm).0
+                if is_rerelease || is_dm {
+                    100
+                } else {
+                    150
+                }
             } else {
                 spec.damage
             };
@@ -11354,7 +12482,10 @@ impl LevelGameplay {
                     }
                 }
                 pierced.sort_by(|a, b| a.1.total_cmp(&b.1));
-                if self.weapon_family == GameFamily::Q3 {
+                if self.weapon_family == GameFamily::Q2 && !is_rerelease {
+                    // Authentic Classic Q2 `g_weapon.c:685-735`: single-target non-piercing Railgun!
+                    pierced.truncate(1);
+                } else if self.weapon_family == GameFamily::Q3 {
                     pierced.truncate(4);
                 }
                 for (idx, d) in pierced {
@@ -11403,6 +12534,27 @@ impl LevelGameplay {
             } else {
                 let mut best_idx = None;
                 let mut best_dist = max_dist;
+                // Allow hitscan rays to destroy shootable deployables (`health > 0`: Trap 20 HP, Tesla 50/20/30 HP, Prox 20/5 HP).
+                let mut hit_deployable_idx = None;
+                for (pi, dp) in self.projectiles.iter().enumerate() {
+                    if dp.health <= 0 {
+                        continue;
+                    }
+                    let d_mn = [dp.origin[0] - 8.0, dp.origin[1] - 8.0, dp.origin[2] - 8.0];
+                    let d_mx = [dp.origin[0] + 8.0, dp.origin[1] + 8.0, dp.origin[2] + 8.0];
+                    if let Some(d) = ray_aabb_distance(trace_origin, pdir, d_mn, d_mx) {
+                        if d < best_dist {
+                            best_dist = d;
+                            hit_deployable_idx = Some(pi);
+                        }
+                    }
+                }
+                if let Some(pi) = hit_deployable_idx {
+                    self.projectiles[pi].health -= per_pellet_dmg;
+                    if self.projectiles[pi].health <= 0 {
+                        self.projectiles.swap_remove(pi);
+                    }
+                }
                 for (idx, enemy) in self.enemies.iter().enumerate() {
                     let shootable_corpse =
                         !enemy.alive && !enemy.gibbed && !enemy.explosive && !enemy.is_bot;
@@ -11458,11 +12610,20 @@ impl LevelGameplay {
                         };
                         Some([pdir[0] * push, pdir[1] * push, kb_z])
                     };
-                    // Authentic Q2 single-pellet `2x` unalerted surprise bonus: consumed on FIRST pellet ONLY!
-                    let allow_surprise = surprise_consumed_in_volley.insert(idx);
+                    // Authentic Q2 surprise 2x bonus:
+                    // - Classic Q2 (`g_combat.c:422`): consumed on FIRST pellet ONLY (`surprise_consumed_in_volley`)!
+                    // - Q2 Rerelease (`g_combat.cpp:609-614`): stamps `surprise_time = self.time` and grants `2x`
+                    //   to EVERY pellet of a Shotgun / Super Shotgun blast in the same tick!
+                    let allow_surprise = is_rerelease || surprise_consumed_in_volley.insert(idx);
                     let scaled = if allow_surprise {
                         let s = self.scale_player_damage_for_enemy(idx, per_pellet_dmg);
-                        self.enemies[idx].surprise_bonus_used = true;
+                        if is_rerelease {
+                            if !self.enemies[idx].alerted && self.enemies[idx].health > 0 {
+                                self.enemies[idx].surprise_time = self.time;
+                            }
+                        } else {
+                            self.enemies[idx].surprise_bonus_used = true;
+                        }
                         s
                     } else {
                         self.scale_player_damage_for_enemy_ex(idx, per_pellet_dmg, true)
@@ -11476,7 +12637,10 @@ impl LevelGameplay {
                             entry.1[2] += kb[2];
                         }
                     } else {
+                        self.last_damage_is_chainfist =
+                            self.weapon_family == GameFamily::Q2 && spec.name == "CHAINFIST";
                         self.damage_enemy_from(idx, scaled, kb_opt, None);
+                        self.last_damage_is_chainfist = false;
                         if was_alive && !self.enemies[idx].alive && spec.name == "GAUNTLET" {
                             gauntlet_killed = true;
                         }
@@ -11802,10 +12966,13 @@ impl LevelGameplay {
         // Apply aggregated `ApplyMultiDamage` per enemy (fixes Quad SSG vs Q1 Zombies & shotgun pain flinch!).
         self.last_damage_is_lightning = self.weapon_family == GameFamily::Q1
             && (spec.name == "LIGHTNING GUN" || spec.name == "MJOLNIR");
+        self.last_damage_is_chainfist =
+            self.weapon_family == GameFamily::Q2 && spec.name == "CHAINFIST";
         for (eidx, (total_dmg, total_kb)) in multi_damage {
             self.damage_enemy_from(eidx, total_dmg, Some(total_kb), None);
         }
         self.last_damage_is_lightning = false;
+        self.last_damage_is_chainfist = false;
         // Authentic Q3 Impressive medal (`g_weapon.c:weapon_railgun_fire`):
         // multi-pierce single shot increments streak by `rail_hits` (`>= 2` awards immediately, `REWARD_TIME = 3.0s`)!
         if is_rail && self.weapon_family == GameFamily::Q3 {
@@ -11826,19 +12993,26 @@ impl LevelGameplay {
             }
         }
         for (exp_origin, exp_dmg, exp_target) in destroyed_explosives {
-            self.detonate_world_explosion(exp_origin, exp_dmg, player, collider);
+            self.detonate_world_explosion_from(exp_origin, exp_dmg, None, true, player, collider);
             if let Some(tgt) = exp_target {
                 hit_targets.push(tgt);
             }
         }
+        let classic_kt_early =
+            self.is_classic_q1_killtarget_early_return() && !hit_killtargets.is_empty();
         for kt in hit_killtargets {
             self.kill_target(&kt);
         }
-        for (d, tgt) in hit_delayed_targets {
-            self.pending_delayed_targets.push((d, tgt));
+        if !classic_kt_early {
+            for (d, tgt) in hit_delayed_targets {
+                self.pending_delayed_targets.push((d, tgt));
+            }
+            for tgt in hit_targets {
+                self.activate_target(&tgt);
+            }
         }
-        for tgt in hit_targets {
-            self.activate_target(&tgt);
+        if !silenced && (spec.melee_range.is_none() || spec.name.contains("LIGHTNING")) {
+            self.alert_enemies_by_sound(eye, 1024.0, collider);
         }
         true
     }
@@ -11914,15 +13088,20 @@ impl LevelGameplay {
         if let Some((rem_fuse, is_trap)) = self.cook_throwable_timer.take() {
             let next_rem = rem_fuse - dt;
             if next_rem <= 0.0 {
-                let pool = if is_trap {
-                    AmmoPool::Q2Trap
+                if is_trap && self.title_preset.rules.rerelease_features {
+                    // Authentic Q2 Rerelease Trap (`p_weapon.cpp`): 5.0s hold NEVER explodes in hand!
+                    self.cook_throwable_timer = Some((0.001, true));
                 } else {
-                    AmmoPool::Q2Grenades
-                };
-                if self.ammo[pool.index()] > 0 {
-                    self.ammo[pool.index()] -= 1;
+                    let pool = if is_trap {
+                        AmmoPool::Q2Trap
+                    } else {
+                        AmmoPool::Q2Grenades
+                    };
+                    if self.ammo[pool.index()] > 0 {
+                        self.ammo[pool.index()] -= 1;
+                    }
+                    self.detonate_world_explosion(player.origin, 125, player, collider);
                 }
-                self.detonate_world_explosion(player.origin, 125, player, collider);
             } else {
                 self.cook_throwable_timer = Some((next_rem, is_trap));
             }
@@ -12595,7 +13774,7 @@ impl LevelGameplay {
         });
 
         // Authentic overheal decay (Q3 pauses decay while Regen is active; Q1/Q2 Megahealth 5s/2s grace).
-        let base_hp_cap = 100 + self.max_health_bonus;
+        let base_hp_cap = self.effective_non_mega_hp_cap();
         if self.health > base_hp_cap && self.regen_timer <= 0.0 {
             if self.megahealth_grace > 0.0 {
                 self.megahealth_grace = (self.megahealth_grace - dt).max(0.0);
@@ -12684,18 +13863,27 @@ impl LevelGameplay {
             self.activate_target(&tgt);
         }
 
-        let mut ready_explosions: Vec<([f32; 3], i32)> = Vec::new();
-        self.pending_explosions.retain_mut(|(rem, pos, dmg)| {
-            *rem -= dt;
-            if *rem <= 0.0 {
-                ready_explosions.push((*pos, *dmg));
-                false
-            } else {
-                true
-            }
-        });
-        for (pos, dmg) in ready_explosions {
-            self.detonate_world_explosion(pos, dmg, player, collider);
+        #[allow(clippy::type_complexity)]
+        let mut ready_explosions: Vec<([f32; 3], i32, Option<usize>, bool)> = Vec::new();
+        self.pending_explosions
+            .retain_mut(|(rem, pos, dmg, att_enemy, credit_player)| {
+                *rem -= dt;
+                if *rem <= 0.0 {
+                    ready_explosions.push((*pos, *dmg, *att_enemy, *credit_player));
+                    false
+                } else {
+                    true
+                }
+            });
+        for (pos, dmg, att_enemy, credit_player) in ready_explosions {
+            self.detonate_world_explosion_from(
+                pos,
+                dmg,
+                att_enemy,
+                credit_player,
+                player,
+                collider,
+            );
         }
 
         // Step liquid hazards (lava, slime, underwater drowning / air timer, water splash).
@@ -12769,6 +13957,15 @@ impl LevelGameplay {
                 s.active = false;
             }
         }
+        if let Some((poi_pos, _)) = self.target_pois.remove(target_name) {
+            if self
+                .active_poi
+                .as_ref()
+                .is_some_and(|(ap, _)| *ap == poi_pos)
+            {
+                self.active_poi = None;
+            }
+        }
     }
 
     fn activate_target_depth(&mut self, target_name: &str, depth: usize) {
@@ -12786,6 +13983,7 @@ impl LevelGameplay {
                     self.q2_keys_mask = 0;
                     self.power_cube_count = 0;
                 }
+                self.clamp_q1_transition_health();
                 self.pending_level_change = Some(clean_map);
                 self.pending_spawnpoint = self.hub_persistence.pending_spawnpoint.clone();
                 self.pending_newunit = newunit;
@@ -12895,7 +14093,8 @@ impl LevelGameplay {
                 ParticleKind::Spark,
             );
             if sp_dmg > 0 {
-                self.pending_explosions.push((0.0, sp_orig, sp_dmg));
+                self.pending_explosions
+                    .push((0.0, sp_orig, sp_dmg, None, false));
             }
         }
         if let Some((te_orig, _te_style)) = self.target_temp_entities.get(target_name).copied() {
@@ -12918,11 +14117,30 @@ impl LevelGameplay {
             let c1 = chars.next().unwrap_or('m');
             self.lightramp_active = Some((lr_style, c0, c1, lr_spd, 0.0));
         }
-        if let Some(poi_pos) = self.target_pois.get(target_name).copied() {
-            self.active_poi = Some(poi_pos);
+        if let Some(poi_entry) = self.target_pois.get(target_name).cloned() {
+            self.active_poi = Some(poi_entry);
         }
-        if let Some(hb_tgt) = self.target_healthbars.get(target_name).cloned() {
-            self.active_healthbar_target = Some(hb_tgt);
+        if let Some(hb_list) = self.target_healthbars.get(target_name).cloned() {
+            for (hb_tgt, hb_name) in hb_list {
+                self.active_healthbar_target = Some(hb_tgt.clone());
+                if self.active_healthbars[0]
+                    .as_ref()
+                    .is_none_or(|(t, _)| t == &hb_tgt)
+                {
+                    self.active_healthbars[0] = Some((hb_tgt, hb_name));
+                } else if self.active_healthbars[1]
+                    .as_ref()
+                    .is_none_or(|(t, _)| t == &hb_tgt)
+                {
+                    self.active_healthbars[1] = Some((hb_tgt, hb_name));
+                } else {
+                    self.active_healthbars[0] = self.active_healthbars[1].take();
+                    self.active_healthbars[1] = Some((hb_tgt, hb_name));
+                }
+            }
+        }
+        if let Some(story_opt) = self.target_stories.get(target_name).cloned() {
+            self.active_story = story_opt;
         }
         // Q2 `target_secret` (`g_target.c`): award secret once when triggered!
         if let Some((msg_opt, found)) = self.secret_targets.get_mut(target_name) {
@@ -13285,6 +14503,7 @@ impl LevelGameplay {
         // - If the trigger started disabled (Q2 `TRIGGERED`), enable it on first `use`.
         // - Otherwise fire `multi_trigger()` EVEN WHEN `tr.notouch` is `false` (essential for `e1m2` `*20`
         //   `delay = 4.7 -> t73` and 580+ Q1 timed `trigger_once`/`trigger_multiple` relays across id1/expansions!).
+        let classic_kt_early = self.is_classic_q1_killtarget_early_return();
         for tr in &mut self.triggers {
             if tr.targetname.as_deref() != Some(target_name) {
                 continue;
@@ -13314,6 +14533,7 @@ impl LevelGameplay {
                                 0.75,
                             ));
                         }
+                        let has_kt = tr.killtarget.is_some();
                         if let Some(kt) = &tr.killtarget {
                             if tr.delay > 0.0 {
                                 self.pending_delayed_kills.push((tr.delay, kt.clone()));
@@ -13321,7 +14541,7 @@ impl LevelGameplay {
                                 kill_now.push(kt.clone());
                             }
                         }
-                        if !tr.target.is_empty() {
+                        if !tr.target.is_empty() && !(classic_kt_early && has_kt) {
                             if tr.delay > 0.0 {
                                 self.pending_delayed_targets
                                     .push((tr.delay, tr.target.clone()));
@@ -13360,6 +14580,7 @@ impl LevelGameplay {
                             3,
                             0.85,
                         ));
+                        let has_kt = tr.killtarget.is_some();
                         if let Some(kt) = &tr.killtarget {
                             if tr.delay > 0.0 {
                                 self.pending_delayed_kills.push((tr.delay, kt.clone()));
@@ -13367,7 +14588,7 @@ impl LevelGameplay {
                                 kill_now.push(kt.clone());
                             }
                         }
-                        if !tr.target.is_empty() {
+                        if !tr.target.is_empty() && !(classic_kt_early && has_kt) {
                             if tr.delay > 0.0 {
                                 self.pending_delayed_targets
                                     .push((tr.delay, tr.target.clone()));
@@ -13406,6 +14627,7 @@ impl LevelGameplay {
                 if !c.nomessage {
                     self.pending_banner = Some("Sequence completed!".to_string());
                 }
+                let has_kt = c.killtarget.is_some();
                 if let Some(kt) = &c.killtarget {
                     if c.delay > 0.0 {
                         self.pending_delayed_kills.push((c.delay, kt.clone()));
@@ -13414,10 +14636,12 @@ impl LevelGameplay {
                     }
                 }
                 if let Some(tgt) = &c.target {
-                    if c.delay > 0.0 {
-                        self.pending_delayed_targets.push((c.delay, tgt.clone()));
-                    } else {
-                        forward_now.push(tgt.clone());
+                    if !(classic_kt_early && has_kt) {
+                        if c.delay > 0.0 {
+                            self.pending_delayed_targets.push((c.delay, tgt.clone()));
+                        } else {
+                            forward_now.push(tgt.clone());
+                        }
                     }
                 }
             }
@@ -13440,6 +14664,7 @@ impl LevelGameplay {
                 self.pending_sounds
                     .push(GameplaySoundEvent::local(SoundBank::Map, snd, 0, 0.75));
             }
+            let has_kt = r.killtarget.is_some();
             if let Some(kt) = &r.killtarget {
                 if r.delay > 0.0 {
                     self.pending_delayed_kills.push((r.delay, kt.clone()));
@@ -13448,10 +14673,41 @@ impl LevelGameplay {
                 }
             }
             if let Some(tgt) = &r.target {
-                if r.delay > 0.0 {
-                    self.pending_delayed_targets.push((r.delay, tgt.clone()));
-                } else {
-                    forward_now.push(tgt.clone());
+                if !(classic_kt_early && has_kt) {
+                    if r.delay > 0.0 {
+                        self.pending_delayed_targets.push((r.delay, tgt.clone()));
+                    } else {
+                        forward_now.push(tgt.clone());
+                    }
+                }
+            }
+        }
+        // Evaluate Q2 Rerelease `trigger_health_relay` when triggered via `targetname`!
+        for hr in &mut self.health_relays {
+            if hr.0 != target_name || hr.5 {
+                continue;
+            }
+            let threshold = hr.3;
+            let below = self.enemies.iter().any(|e| {
+                (e.healthtarget.as_deref() == Some(target_name)
+                    || e.death_target.as_deref() == Some(target_name))
+                    && (e.health.max(0) as f32 / e.max_health.max(1) as f32) <= threshold + 1e-5
+            });
+            if below {
+                hr.5 = true;
+                if let Some(kt) = &hr.2 {
+                    if hr.4 > 0.0 {
+                        self.pending_delayed_kills.push((hr.4, kt.clone()));
+                    } else {
+                        kill_now.push(kt.clone());
+                    }
+                }
+                if let Some(tgt) = &hr.1 {
+                    if hr.4 > 0.0 {
+                        self.pending_delayed_targets.push((hr.4, tgt.clone()));
+                    } else {
+                        forward_now.push(tgt.clone());
+                    }
                 }
             }
         }
@@ -13496,7 +14752,8 @@ impl LevelGameplay {
         // Trigger `target_explosion` entities.
         for te in &self.target_explosions {
             if te.targetname == target_name {
-                self.pending_explosions.push((te.delay, te.origin, te.dmg));
+                self.pending_explosions
+                    .push((te.delay, te.origin, te.dmg, None, false));
             }
         }
         // Toggle `target_laser` entities.
@@ -13575,14 +14832,17 @@ impl LevelGameplay {
                         m.center(self.time),
                         secret_door_sound_for(self.map_family, m.sounds),
                     ));
+                    let has_kt = m.killtarget.is_some();
                     if let Some(kt) = &m.killtarget {
                         kill_now.push(kt.clone());
                     }
                     if let Some(tgt) = &m.target {
-                        if m.delay > 0.0 {
-                            self.pending_delayed_targets.push((m.delay, tgt.clone()));
-                        } else {
-                            forward_now.push(tgt.clone());
+                        if !(classic_kt_early && has_kt) {
+                            if m.delay > 0.0 {
+                                self.pending_delayed_targets.push((m.delay, tgt.clone()));
+                            } else {
+                                forward_now.push(tgt.clone());
+                            }
                         }
                     }
                 }
@@ -13598,13 +14858,16 @@ impl LevelGameplay {
                 m.solid = false;
                 if m.dmg > 0 {
                     self.pending_explosions
-                        .push((0.0, m.center(self.time), m.dmg));
+                        .push((0.0, m.center(self.time), m.dmg, None, false));
                 }
+                let has_kt = m.killtarget.is_some();
                 if let Some(kt) = &m.killtarget {
                     kill_now.push(kt.clone());
                 }
                 if let Some(tgt) = &m.target {
-                    forward_now.push(tgt.clone());
+                    if !(classic_kt_early && has_kt) {
+                        forward_now.push(tgt.clone());
+                    }
                 }
                 continue;
             }
@@ -13652,14 +14915,17 @@ impl LevelGameplay {
                         if let Some(g) = m.link_group {
                             linked_to_open.push(g);
                         }
+                        let has_kt = m.killtarget.is_some();
                         if let Some(kt) = &m.killtarget {
                             kill_now.push(kt.clone());
                         }
                         if let Some(tgt) = &m.target {
-                            if m.delay > 0.0 {
-                                self.pending_delayed_targets.push((m.delay, tgt.clone()));
-                            } else {
-                                forward_now.push(tgt.clone());
+                            if !(classic_kt_early && has_kt) {
+                                if m.delay > 0.0 {
+                                    self.pending_delayed_targets.push((m.delay, tgt.clone()));
+                                } else {
+                                    forward_now.push(tgt.clone());
+                                }
                             }
                         }
                     }
@@ -13699,11 +14965,12 @@ impl LevelGameplay {
                     if let Some(g) = m.link_group {
                         linked_to_open.push(g);
                     }
+                    let has_kt = m.killtarget.is_some();
                     if let Some(kt) = &m.killtarget {
                         kill_now.push(kt.clone());
                     }
                     if let Some(tgt) = &m.target {
-                        if tgt != target_name {
+                        if tgt != target_name && !(classic_kt_early && has_kt) {
                             if m.delay > 0.0 {
                                 self.pending_delayed_targets.push((m.delay, tgt.clone()));
                             } else {
@@ -14115,6 +15382,18 @@ impl LevelGameplay {
         player: &mut PlayerController,
         collider: &WorldCollider,
     ) {
+        self.detonate_world_explosion_from(origin, dmg, None, false, player, collider);
+    }
+
+    fn detonate_world_explosion_from(
+        &mut self,
+        origin: [f32; 3],
+        dmg: i32,
+        attacker_enemy: Option<usize>,
+        _credit_player: bool,
+        player: &mut PlayerController,
+        collider: &WorldCollider,
+    ) {
         let radius = (dmg as f32 + 40.0).max(120.0);
         self.lights.push(TransientLight {
             origin,
@@ -14219,11 +15498,21 @@ impl LevelGameplay {
                 )
             {
                 let mut pts = (dmg as f32 - 0.5 * d).max(0.0).round() as i32;
-                if self.enemies[eidx].classname == "monster_shambler" {
+                let enemy_is_q1 = if self.enemies[eidx].model_bank == SoundBank::Map {
+                    self.map_family == GameFamily::Q1
+                } else {
+                    self.enemy_family == GameFamily::Q1
+                };
+                if enemy_is_q1
+                    && matches!(
+                        self.enemies[eidx].classname.as_str(),
+                        "monster_shambler" | "monster_super_shambler"
+                    )
+                {
                     pts /= 2;
                 }
                 if pts > 0 {
-                    self.damage_enemy_from(eidx, pts, None, None);
+                    self.damage_enemy_from(eidx, pts, None, attacker_enemy);
                 }
             }
         }
@@ -14250,6 +15539,7 @@ impl LevelGameplay {
         let mut player_carry = [0.0f32; 3];
         let mut carried_player = false;
         let held_keys = KeyFlags::from_bits(self.keys);
+        let classic_kt_early = self.is_classic_q1_killtarget_early_return();
 
         for (mover_idx, m) in self.movers.iter_mut().enumerate() {
             let mover_audio_slot = Some(500 + (mover_idx % 400));
@@ -14665,14 +15955,17 @@ impl LevelGameplay {
                                 info_banner = Some(msg.clone());
                             }
                         }
+                        let has_kt = m.killtarget.is_some();
                         if let Some(kt) = &m.killtarget {
                             to_kill.push(kt.clone());
                         }
                         if let Some(tgt) = &m.target {
-                            if m.delay > 0.0 {
-                                delayed_triggers.push((m.delay, tgt.clone()));
-                            } else {
-                                to_trigger.push(tgt.clone());
+                            if !(classic_kt_early && has_kt) {
+                                if m.delay > 0.0 {
+                                    delayed_triggers.push((m.delay, tgt.clone()));
+                                } else {
+                                    to_trigger.push(tgt.clone());
+                                }
                             }
                         }
                         let snd_opt = if m.kind == MoverKind::Button {
@@ -14871,6 +16164,8 @@ impl LevelGameplay {
         ];
         let fwd_x = player.yaw.to_radians().cos();
         let fwd_y = player.yaw.to_radians().sin();
+        let classic_kt_early = self.is_classic_q1_killtarget_early_return();
+        let mut did_changelevel = false;
 
         for tr in &mut self.triggers {
             if !tr.enabled {
@@ -15046,10 +16341,11 @@ impl LevelGameplay {
                             0.75,
                         ));
                     }
+                    let has_kt = tr.killtarget.is_some();
                     if let Some(kt) = &tr.killtarget {
                         to_kill.push(kt.clone());
                     }
-                    if !tr.target.is_empty() {
+                    if !tr.target.is_empty() && !(classic_kt_early && has_kt) {
                         if tr.delay > 0.0 {
                             delayed_activate.push((tr.delay, tr.target.clone()));
                         } else {
@@ -15069,7 +16365,17 @@ impl LevelGameplay {
                         tr.triggered_once = true;
                         tr.enabled = false;
                         tr.cooldown = 2.0;
-                        self.pending_level_change = Some(tr.target.clone());
+                        let parsed = self.hub_persistence.apply_changelevel(&tr.target);
+                        let newunit = parsed.clear_crosslevel_unit;
+                        if newunit {
+                            self.crosslevel_flags = 0;
+                            self.q2_keys_mask = 0;
+                            self.power_cube_count = 0;
+                        }
+                        did_changelevel = true;
+                        self.pending_level_change = Some(parsed.map);
+                        self.pending_spawnpoint = self.hub_persistence.pending_spawnpoint.clone();
+                        self.pending_newunit = newunit;
                         // Respect Q1 `trigger_changelevel` `NO_INTERMISSION` (`spawnflags & 1`, `client.qc:313-317`)!
                         let show_intermission = (tr.spawnflags & 1) == 0;
                         self.intermission_active = show_intermission;
@@ -15105,10 +16411,11 @@ impl LevelGameplay {
                             3, // CHAN_ITEM
                             0.85,
                         ));
+                        let has_kt = tr.killtarget.is_some();
                         if let Some(kt) = &tr.killtarget {
                             to_kill.push(kt.clone());
                         }
-                        if !tr.target.is_empty() {
+                        if !tr.target.is_empty() && !(classic_kt_early && has_kt) {
                             if tr.delay > 0.0 {
                                 delayed_activate.push((tr.delay, tr.target.clone()));
                             } else {
@@ -15135,6 +16442,11 @@ impl LevelGameplay {
                     tr.cooldown = 1.0;
                     if self.skill != new_skill {
                         self.skill = new_skill;
+                        if new_skill >= 3 {
+                            if let Some(cap) = self.title_preset.rules.nightmare_hp_cap {
+                                self.health = self.health.min(cap);
+                            }
+                        }
                         let label = match new_skill {
                             0 => "SKILL SET TO EASY",
                             1 => "SKILL SET TO NORMAL",
@@ -15145,6 +16457,9 @@ impl LevelGameplay {
                     }
                 }
             }
+        }
+        if did_changelevel {
+            self.clamp_q1_transition_health();
         }
         for fx_pos in teleport_fx {
             // Authentic `spawn_tdeath` (`triggers.qc`): telefrag any enemy overlapping destination AABB (`50000` dmg, kills Shub!).
@@ -15218,8 +16533,12 @@ impl LevelGameplay {
         let mut pickup_targets: Vec<(f32, String)> = Vec::new();
         let mut pickup_killtargets: Vec<String> = Vec::new();
         let auto_policy = self.auto_switch_policy;
-        let max_hp_base = 100 + self.max_health_bonus;
+        let max_hp_base = self.effective_non_mega_hp_cap();
         let ammo_mult = self.ammo_cap_mult.max(1);
+        let classic_kt_early = self.is_classic_q1_killtarget_early_return();
+        let is_rerelease = self.title_preset.rules.rerelease_features;
+        let is_dm = self.mode == "deathmatch" || self.mode == "tdm" || self.mode == "ctf";
+        let q1_specs = weapon_specs_for_product(&self.weapon_product, self.weapon_family);
         let mut i = 0;
         while i < self.pickups.len() {
             let p = &mut self.pickups[i];
@@ -15364,13 +16683,64 @@ impl LevelGameplay {
                     let mut changed = false;
                     for &pool in pools {
                         let idx = pool.index();
-                        let cap = pool.max_capacity() * ammo_mult;
+                        let cap = if self.weapon_family == GameFamily::Q2 {
+                            self.ammo_caps[idx].max(1)
+                        } else {
+                            pool.max_capacity() * ammo_mult
+                        };
                         if self.ammo[idx] < cap {
                             self.ammo[idx] = (self.ammo[idx] + *amount).min(cap);
                             changed = true;
                         }
                     }
                     changed
+                }
+                PickupEffect::Backpack {
+                    pools,
+                    amount,
+                    weapon_slot,
+                } => {
+                    for &pool in pools {
+                        let idx = pool.index();
+                        let cap = if self.weapon_family == GameFamily::Q2 {
+                            self.ammo_caps[idx].max(1)
+                        } else {
+                            pool.max_capacity() * ammo_mult
+                        };
+                        if self.ammo[idx] < cap {
+                            self.ammo[idx] = (self.ammo[idx] + *amount).min(cap);
+                        }
+                    }
+                    if let Some(slot) = *weapon_slot {
+                        if slot < 32 {
+                            self.owned_weapons |= 1u32 << slot;
+                        }
+                        if self.weapon_family == GameFamily::Q1 && slot < q1_specs.len() {
+                            let switch_now = if !is_rerelease && !is_dm {
+                                // Authentic Classic Q1 SP `BackpackTouch` (`progs106/items.qc:1319-1326`):
+                                // `if (!deathmatch) other.weapon = new; W_SetCurrentAmmo();`
+                                // (immediate unconditional switch, even if downgrading or mid-cooldown!).
+                                true
+                            } else {
+                                // Authentic Q1 Rerelease `BackpackTouch` (`quakec/items.qc:866, 1393-1407`):
+                                // only switch if `RankForWeapon(new) < RankForWeapon(cur)` AND never switch to LG underwater!
+                                let new_name = q1_specs[slot].name;
+                                let cur_name =
+                                    q1_specs[player.active_weapon_slot % q1_specs.len()].name;
+                                let underwater_lg = (player.waterlevel > 1 || player.in_water)
+                                    && (new_name == "LIGHTNING GUN" || new_name == "PLASMA GUN");
+                                !underwater_lg
+                                    && q1_rank_for_weapon(new_name) < q1_rank_for_weapon(cur_name)
+                            };
+                            if switch_now {
+                                player.active_weapon_slot = slot;
+                                player.pending_weapon_slot = None;
+                                player.weapon_switch_timer = 0.0;
+                                player.fire_anim_timer = 0.0;
+                            }
+                        }
+                    }
+                    true
                 }
                 &PickupEffect::Weapon {
                     slot,
@@ -15392,7 +16762,11 @@ impl LevelGameplay {
                     }
                     if let Some(pool) = ammo_pool {
                         let idx = pool.index();
-                        let cap = pool.max_capacity() * ammo_mult;
+                        let cap = if self.weapon_family == GameFamily::Q2 {
+                            self.ammo_caps[idx].max(1)
+                        } else {
+                            pool.max_capacity() * ammo_mult
+                        };
                         if self.map_family == GameFamily::Q3 && !p.one_shot {
                             // Authentic Q3 `Pickup_Weapon` (`g_items.c:248-256`): top up to `ammo`, else `+1` capped at `200`!
                             if self.ammo[idx] < ammo {
@@ -15575,20 +16949,26 @@ impl LevelGameplay {
                     amount,
                     heal_to_max,
                 } => {
-                    // Authentic Q2 `item_ancient_head`: Classic `+2` max HP with NO heal vs Rerelease `+5` + `+5`!
-                    let (eff_amt, do_heal) = if p.label.contains("ANCIENT HEAD")
-                        && !self.title_preset.rules.rerelease_features
-                    {
-                        (2, false)
+                    let is_head =
+                        p.label.contains("ANCIENT HEAD") || p.label.contains("LEGACY HEAD");
+                    if is_head {
+                        if is_rerelease {
+                            // Authentic `Pickup_LegacyHead` (`rerelease/g_items.cpp:295-304`):
+                            // `+5` max_health AND `+5` UNCAPPED `self.health` (preserves Megahealth overheal!).
+                            self.max_health_bonus += 5;
+                            self.health += 5;
+                        } else {
+                            // Authentic Classic `Pickup_AncientHead` (`g_items.c`): `+2` max_health, `+0` heal!
+                            self.max_health_bonus += 2;
+                        }
                     } else {
-                        (amount, true)
-                    };
-                    self.max_health_bonus += eff_amt;
-                    let new_max = 100 + self.max_health_bonus;
-                    if heal_to_max {
-                        self.health = self.health.max(new_max);
-                    } else if do_heal {
-                        self.health = (self.health + eff_amt).min(new_max);
+                        self.max_health_bonus += amount;
+                        let new_max = 100 + self.max_health_bonus;
+                        if heal_to_max {
+                            self.health = self.health.max(new_max);
+                        } else {
+                            self.health = (self.health + amount).min(new_max);
+                        }
                     }
                     true
                 }
@@ -15631,6 +17011,24 @@ impl LevelGameplay {
                         }
                     }
                     if self.weapon_family == GameFamily::Q2 {
+                        let r_cap = if pack { 100 } else { 50 };
+                        self.ammo_caps[AmmoPool::Q2Rockets.index()] =
+                            self.ammo_caps[AmmoPool::Q2Rockets.index()].max(r_cap);
+                        let d_cap = if is_rerelease {
+                            if pack {
+                                20
+                            } else {
+                                16
+                            }
+                        } else if pack {
+                            200
+                        } else {
+                            150
+                        };
+                        self.ammo_caps[AmmoPool::Q2Disruptor.index()] =
+                            self.ammo_caps[AmmoPool::Q2Disruptor.index()].max(d_cap);
+                    }
+                    if self.weapon_family == GameFamily::Q2 {
                         for &(pid, grant) in &modifier.grants {
                             if let Some(ap) = map_engine_pool(pid) {
                                 let idx = ap.index();
@@ -15652,11 +17050,14 @@ impl LevelGameplay {
                 ));
                 collected_banner = p.message.clone().or_else(|| Some(p.label.clone()));
                 // Authentic `SUB_UseTargets()` on item pickup (`items.qc` / `g_items.c`)!
-                if let Some(tgt) = p.target.clone() {
-                    pickup_targets.push((p.delay, tgt));
-                }
+                let has_kt = p.killtarget.is_some();
                 if let Some(kt) = p.killtarget.clone() {
                     pickup_killtargets.push(kt);
+                }
+                if !(classic_kt_early && has_kt) {
+                    if let Some(tgt) = p.target.clone() {
+                        pickup_targets.push((p.delay, tgt));
+                    }
                 }
                 if p.one_shot {
                     self.pickups.swap_remove(i);
@@ -15738,15 +17139,17 @@ impl LevelGameplay {
         } else {
             self.enemy_family
         };
-        // Authentic Q2 `g_combat.c:422`: non-radius player hit on an unalerted living monster deals 2x damage
-        // ONCE (first pellet only; `surprise_bonus_used` prevents remaining shotgun pellets from doubling)!
+        // Authentic Q2 surprise 2x bonus:
+        // - Classic Q2 (`g_combat.c:422`): 2x ONCE (`!enemy.alerted && !enemy.surprise_bonus_used`)!
+        // - Q2 Rerelease (`g_combat.cpp:609-614`): 2x while `!enemy.alerted || enemy.surprise_time == self.time`!
         let mut dmg = raw_damage;
-        if target_fam == GameFamily::Q2
-            && !is_radius
-            && !enemy.alerted
-            && !enemy.surprise_bonus_used
-            && enemy.health > 0
-        {
+        let eligible_surprise = if self.title_preset.rules.rerelease_features {
+            !enemy.alerted
+                || (enemy.surprise_time >= 0.0 && (enemy.surprise_time - self.time).abs() < 1e-9)
+        } else {
+            !enemy.alerted && !enemy.surprise_bonus_used
+        };
+        if target_fam == GameFamily::Q2 && !is_radius && eligible_surprise && enemy.health > 0 {
             dmg = dmg.saturating_mul(2);
         }
         let scale = self.effective_damage_scale(target_fam);
@@ -16015,6 +17418,11 @@ impl LevelGameplay {
                         arm_timer -= dt;
                     } else {
                         let mut swallowed = None;
+                        let cap_rad = if self.title_preset.rules.rerelease_features {
+                            48.0
+                        } else {
+                            32.0
+                        };
                         for (eidx, e) in self.enemies.iter_mut().enumerate() {
                             if !e.alive
                                 || e.dormant
@@ -16028,7 +17436,7 @@ impl LevelGameplay {
                             let dy = p_origin[1] - e.origin[1];
                             let dz = p_origin[2] - e.origin[2];
                             let d = (dx * dx + dy * dy + dz * dz).sqrt();
-                            if d <= 48.0 {
+                            if d <= cap_rad {
                                 swallowed = Some(eidx);
                                 break;
                             } else if d <= 256.0 {
@@ -16690,6 +18098,33 @@ impl LevelGameplay {
                     }
                 }
                 i += 1;
+            } else if hit
+                && direct_enemy.is_none()
+                && !hit_player
+                && matches!(p_kind_hit, ProjectileKind::Q2Bfg { .. })
+                && self.weapon_family == GameFamily::Q2
+                && self.title_preset.rules.rerelease_features
+            {
+                // Authentic Q2 Rerelease BFG10K (`g_weapon.cpp:890-1085`): slides along world walls
+                // instead of exploding on wall contact (Classic Q2 explodes immediately)!
+                if (trace.surface_flags & 0x4) != 0 {
+                    self.projectiles.swap_remove(i);
+                    continue;
+                }
+                let n = trace.normal;
+                let vn =
+                    proj.velocity[0] * n[0] + proj.velocity[1] * n[1] + proj.velocity[2] * n[2];
+                if vn < 0.0 {
+                    proj.velocity[0] -= vn * n[0];
+                    proj.velocity[1] -= vn * n[1];
+                    proj.velocity[2] -= vn * n[2];
+                }
+                proj.origin = [
+                    impact[0] + n[0] * 1.0,
+                    impact[1] + n[1] * 1.0,
+                    impact[2] + n[2] * 1.0,
+                ];
+                i += 1;
             } else if hit {
                 let mut removed = self.projectiles.swap_remove(i);
                 if let Some(eidx) = direct_enemy {
@@ -16704,46 +18139,90 @@ impl LevelGameplay {
                     } else {
                         self.weapon_family
                     };
-                    // Authentic Q1 Rogue Lava Nail immunity on `monster_lava_man` (`lava_man.qc`)!
-                    let lava_immune = removed.kind == ProjectileKind::Q1LavaNail
-                        && self.enemies[eidx].classname == "monster_lava_man";
-                    // Authentic `g_weapon.c`: Q2 rockets pass knockback = 0 on direct hit (all knockback comes from T_RadiusDamage).
-                    let kb_opt = if lava_immune
-                        || (rules_fam == GameFamily::Q2 && removed.spec.splash_radius > 0.0)
+                    if matches!(removed.kind, ProjectileKind::Q2Disruptor { .. })
+                        && self.title_preset.rules.rerelease_features
                     {
-                        None
+                        // Authentic Q2 Rerelease Disruptor (`g_rogue_newweap.cpp:1525-1555`):
+                        // - Living monster: 0 instant dmg + knockback + 6 DoT ticks of 20 dmg (0.1s apart = 120 total)!
+                        // - Dead corpse: 4x damage (`480` dmg -> auto-gib)!
+                        // - Inanimate explosive: full damage in one shot!
+                        let quad = removed.quad_at_fire.max(1);
+                        if self.enemies[eidx].explosive {
+                            self.damage_enemy_from(eidx, removed.damage, None, removed.owner_enemy);
+                        } else if !self.enemies[eidx].alive {
+                            self.damage_enemy_from(
+                                eidx,
+                                removed.damage.saturating_mul(4),
+                                None,
+                                removed.owner_enemy,
+                            );
+                        } else {
+                            let push = removed.damage as f32 * 3.0;
+                            let kb = [
+                                seg_dir[0] * push,
+                                seg_dir[1] * push,
+                                seg_dir[2] * push + 140.0,
+                            ];
+                            if !self.enemies[eidx].flying && !self.enemies[eidx].is_swimming {
+                                self.enemies[eidx].velocity[0] += kb[0];
+                                self.enemies[eidx].velocity[1] += kb[1];
+                                self.enemies[eidx].velocity[2] += kb[2];
+                                self.enemies[eidx].grounded = false;
+                            }
+                            self.enemies[eidx].disruptor_dot_ticks = 6;
+                            self.enemies[eidx].disruptor_dot_timer = 0.0;
+                            self.enemies[eidx].disruptor_dot_dmg = 20 * quad;
+                        }
                     } else {
-                        let push = match rules_fam {
-                            GameFamily::Q1 => removed.damage as f32 * 8.0,
-                            GameFamily::Q2 => removed.damage as f32 * 2.5,
-                            GameFamily::Q3 => (removed.damage as f32).min(200.0) * 5.0,
+                        // Authentic Q1 Rogue Lava Nail immunity on `monster_lava_man` (`lava_man.qc`)!
+                        let lava_immune = removed.kind == ProjectileKind::Q1LavaNail
+                            && self.enemies[eidx].classname == "monster_lava_man";
+                        // Authentic `g_weapon.c`: Q2 rockets pass knockback = 0 on direct hit (all knockback comes from T_RadiusDamage).
+                        let kb_opt = if lava_immune
+                            || (rules_fam == GameFamily::Q2 && removed.spec.splash_radius > 0.0)
+                        {
+                            None
+                        } else {
+                            let push = match rules_fam {
+                                GameFamily::Q1 => removed.damage as f32 * 8.0,
+                                GameFamily::Q2 => removed.damage as f32 * 2.5,
+                                GameFamily::Q3 => (removed.damage as f32).min(200.0) * 5.0,
+                            };
+                            Some([seg_dir[0] * push, seg_dir[1] * push, seg_dir[2] * push])
                         };
-                        Some([seg_dir[0] * push, seg_dir[1] * push, seg_dir[2] * push])
-                    };
-                    let mut raw_direct = if lava_immune { 0 } else { removed.damage };
-                    // Authentic Q1 Shambler / Super Shambler / Rogue Dragon 0.5x direct rocket resistance
-                    // (NOT Q2 Rerelease `monster_shambler`!).
-                    let enemy_is_q1 = if self.enemies[eidx].model_bank == SoundBank::Map {
-                        self.map_family == GameFamily::Q1
-                    } else {
-                        self.enemy_family == GameFamily::Q1
-                    };
-                    if enemy_is_q1
-                        && removed.spec.splash_radius > 0.0
-                        && matches!(
-                            self.enemies[eidx].classname.as_str(),
-                            "monster_shambler" | "monster_super_shambler" | "monster_dragon"
-                        )
-                    {
-                        raw_direct = (raw_direct + 1) / 2;
-                    }
-                    let dmg = if removed.from_enemy {
-                        raw_direct
-                    } else {
-                        self.scale_player_damage_for_enemy_ex(eidx, raw_direct, false)
-                    };
-                    if dmg > 0 {
-                        self.damage_enemy_from(eidx, dmg, kb_opt, removed.owner_enemy);
+                        let mut raw_direct = if lava_immune { 0 } else { removed.damage };
+                        // Authentic Q1 Shambler / Super Shambler / Rogue Dragon 0.5x direct rocket resistance
+                        // (NOT Q2 Rerelease `monster_shambler`!).
+                        let enemy_is_q1 = if self.enemies[eidx].model_bank == SoundBank::Map {
+                            self.map_family == GameFamily::Q1
+                        } else {
+                            self.enemy_family == GameFamily::Q1
+                        };
+                        if enemy_is_q1
+                            && removed.spec.splash_radius > 0.0
+                            && matches!(
+                                self.enemies[eidx].classname.as_str(),
+                                "monster_shambler" | "monster_super_shambler" | "monster_dragon"
+                            )
+                        {
+                            raw_direct = (raw_direct + 1) / 2;
+                        }
+                        let dmg = if removed.from_enemy {
+                            raw_direct
+                        } else {
+                            let s = self.scale_player_damage_for_enemy_ex(eidx, raw_direct, false);
+                            if rules_fam == GameFamily::Q2 && !self.enemies[eidx].alerted {
+                                if self.title_preset.rules.rerelease_features {
+                                    self.enemies[eidx].surprise_time = self.time;
+                                } else {
+                                    self.enemies[eidx].surprise_bonus_used = true;
+                                }
+                            }
+                            s
+                        };
+                        if dmg > 0 {
+                            self.damage_enemy_from(eidx, dmg, kb_opt, removed.owner_enemy);
+                        }
                     }
                     self.spawn_particle_burst(
                         impact,
@@ -16797,19 +18276,23 @@ impl LevelGameplay {
         self.projectiles.extend(spawned_children);
 
         for (exp_origin, exp_dmg, exp_target) in destroyed_explosives {
-            self.detonate_world_explosion(exp_origin, exp_dmg, player, collider);
+            self.detonate_world_explosion_from(exp_origin, exp_dmg, None, true, player, collider);
             if let Some(tgt) = exp_target {
                 mover_targets.push(tgt);
             }
         }
+        let classic_kt_early =
+            self.is_classic_q1_killtarget_early_return() && !mover_killtargets.is_empty();
         for kt in mover_killtargets {
             self.kill_target(&kt);
         }
-        for (d, tgt) in mover_delayed_targets {
-            self.pending_delayed_targets.push((d, tgt));
-        }
-        for tgt in mover_targets {
-            self.activate_target(&tgt);
+        if !classic_kt_early {
+            for (d, tgt) in mover_delayed_targets {
+                self.pending_delayed_targets.push((d, tgt));
+            }
+            for tgt in mover_targets {
+                self.activate_target(&tgt);
+            }
         }
 
         for (dmg, src, is_energy) in player_direct_hits {
@@ -17654,18 +19137,20 @@ impl LevelGameplay {
                         && self.enemies[att].is_swimming == self.enemies[index].is_swimming))
         });
         let was_unalerted = !self.enemies[index].alerted;
-        let wake_cd_scale = match self.skill {
-            0 => 1.25f32,
-            1 => 1.0,
-            2 => 0.85,
-            _ => 0.65,
+        let wake_delay = if victim_fam == GameFamily::Q2 {
+            self.q2_wake_reaction_delay()
+        } else {
+            1.0
         };
+        let is_rerelease = self.title_preset.rules.rerelease_features;
+        let is_q1_hipnotic = self.is_q1_hipnotic_context();
+        let is_q1_rogue = self.is_q1_rogue_context();
         let enemy = &mut self.enemies[index];
         enemy.alerted = true;
         if was_unalerted && !enemy.is_bot && !enemy.explosive && !enemy.crucified {
             // Authentic `combat.qc:191 -> FoundTarget -> HuntTarget -> SUB_AttackFinished(1)`
-            // & `g_combat.c:M_ReactToDamage -> FoundTarget`: waking up from damage enforces 1.0s reaction delay!
-            enemy.attack_cooldown = enemy.attack_cooldown.max(1.0 * wake_cd_scale);
+            // & `g_combat.c:M_ReactToDamage -> FoundTarget`: waking up from damage enforces reaction delay!
+            enemy.attack_cooldown = enemy.attack_cooldown.max(wake_delay);
         }
         if let Some(att) = valid_infight {
             enemy.infight_target = Some(att);
@@ -17729,26 +19214,48 @@ impl LevelGameplay {
             return;
         }
 
-        // Authentic Q2 Monster Power Armor (`Power Screen` 1/3 1:1, `Power Shield` 2/3 2:1) & Q3 Bot Armor (66%)!
+        // Authentic Q2 Monster Power Armor (`Power Screen` 1/3 1:1, `Power Shield` 2/3 2:1),
+        // Rerelease Monster Combat Armor (`monster_turret` 50 @ 0.60), & Q3 Bot Armor (66%)!
+        // Note: Q2 Brain disables Power Screen while chest tentacles are open (`attack_anim_timer > 0.0`)!
         let mut applied_damage = damage;
-        if enemy.power_armor_type > 0 && enemy.power_armor_power > 0 {
+        let brain_tentacles_open = cname == "monster_brain" && enemy.attack_anim_timer > 0.0;
+        if enemy.power_armor_type > 0 && enemy.power_armor_power > 0 && !brain_tentacles_open {
             if enemy.power_armor_type == 2 {
-                let want =
-                    ((applied_damage as f32 * (2.0 / 3.0)).ceil() as i32).min(applied_damage);
+                let raw_want = (2 * applied_damage) / 3;
+                let want = if is_rerelease && applied_damage > 0 {
+                    raw_want.max(1).min(applied_damage)
+                } else {
+                    raw_want.min(applied_damage)
+                };
                 let save = want.min(enemy.power_armor_power * 2);
                 if save > 0 {
-                    enemy.power_armor_power = (enemy.power_armor_power - (save + 1) / 2).max(0);
+                    let mut used = (save / 2).max(1);
+                    if is_rerelease {
+                        used = used.max(2);
+                    }
+                    enemy.power_armor_power = (enemy.power_armor_power - used).max(0);
                     applied_damage -= save;
                 }
             } else {
-                let want =
-                    ((applied_damage as f32 * (1.0 / 3.0)).ceil() as i32).min(applied_damage);
+                let raw_want = applied_damage / 3;
+                let want = if is_rerelease && applied_damage > 0 {
+                    raw_want.max(1).min(applied_damage)
+                } else {
+                    raw_want.min(applied_damage)
+                };
                 let save = want.min(enemy.power_armor_power);
                 if save > 0 {
-                    enemy.power_armor_power = (enemy.power_armor_power - save).max(0);
+                    enemy.power_armor_power = (enemy.power_armor_power - save.max(1)).max(0);
                     applied_damage -= save;
                 }
             }
+        }
+        if enemy.monster_armor > 0 && enemy.monster_armor_ratio > 0.0 && applied_damage > 0 {
+            let absorbed = ((applied_damage as f32 * enemy.monster_armor_ratio).ceil() as i32)
+                .min(enemy.monster_armor)
+                .min(applied_damage);
+            enemy.monster_armor -= absorbed;
+            applied_damage -= absorbed;
         } else if enemy.is_bot && enemy.bot_armor > 0 {
             let absorbed = ((applied_damage as f32 * 0.66).ceil() as i32).min(enemy.bot_armor);
             enemy.bot_armor -= absorbed;
@@ -17757,7 +19264,12 @@ impl LevelGameplay {
 
         enemy.health -= applied_damage.max(0);
         let dead = enemy.health <= 0;
-        let gib_threshold = gib_health_for_class(&cname);
+        let gib_threshold = match cname.as_str() {
+            "monster_fish" if is_q1_hipnotic => -20,
+            "monster_infantry" | "monster_infantry_handler" if !is_rerelease => -40,
+            "monster_boss2" if is_rerelease => -200,
+            _ => gib_health_for_class(&cname),
+        };
         // Authentic gib thresholds: strict `<` in Q1/Q2 (`combat.qc` / `g_combat.c`), inclusive `<=` in Q3 (`g_combat.c:525`)!
         // Q1 Zombies (`zombie_die`) & Rogue Mummies ALWAYS gib on any fatal hit!
         let gib_hit = if sound_fam == GameFamily::Q3 {
@@ -17772,7 +19284,7 @@ impl LevelGameplay {
                     && (cname == "monster_zombie" || cname == "monster_mummy")));
         let (pain_thresh, raw_pain_cd) = pain_threshold_for_class(&cname);
         // Authentic Q1 Nightmare (`skill >= 3`): `5.0s` pain cooldown (`combat.qc`),
-        // & Q2 `3.0s` pain debounce + Nightmare pain suppression (`g_monster.c`)!
+        // & Q2 `3.0s` pain debounce + Nightmare pain suppression (overridden by Chainfist, `g_monster.cpp`)!
         let pain_cd = if sound_fam == GameFamily::Q2 {
             raw_pain_cd.max(3.0)
         } else if sound_fam == GameFamily::Q1 && self.skill >= 3 {
@@ -17780,7 +19292,8 @@ impl LevelGameplay {
         } else {
             raw_pain_cd
         };
-        let nightmare_suppress = sound_fam == GameFamily::Q2 && self.skill >= 3;
+        let nightmare_suppress =
+            sound_fam == GameFamily::Q2 && self.skill >= 3 && !self.last_damage_is_chainfist;
         let can_flinch = !explosive
             && !nightmare_suppress
             && applied_damage >= pain_thresh
@@ -17804,9 +19317,18 @@ impl LevelGameplay {
         } else {
             None
         };
+        let enemy_targetname = enemy.targetname.clone();
         if dead {
             let was_flying = enemy.flying || enemy.is_swimming;
             let is_wizard = enemy.classname == "monster_wizard";
+            if sound_fam == GameFamily::Q1
+                && cname == "monster_fish"
+                && !is_rerelease
+                && !is_q1_hipnotic
+            {
+                // Authentic `progs106/fish.qc`: Classic Rotfish corpse stays solid longer during death!
+                enemy.corpse_solid_timer = 1.8;
+            }
             enemy.alive = false;
             enemy.gibbed = gibbed;
             enemy.flying = false;
@@ -17862,21 +19384,35 @@ impl LevelGameplay {
                 }
             }
             if explosive {
-                self.lights.push(TransientLight {
-                    origin,
-                    color: [1.0, 0.5, 0.12],
-                    radius: 300.0,
-                    remaining: 0.3,
-                    duration: 0.3,
-                });
-                self.bursts.push(BurstEffect {
-                    origin,
-                    color: [1.0, 0.52, 0.15],
-                    start_radius: 12.0,
-                    end_radius: 48.0,
-                    remaining: 0.32,
-                    duration: 0.32,
-                });
+                // Authentic Classic vs Rerelease barrel detonation (`misc.qc` / `g_misc.c` / `g_misc.cpp`):
+                // - Classic Q1 (or Hipnotic/Rogue): immediate `0.0s`, `160` dmg.
+                // - Q1 Rerelease (`id1`/`dopa`/`mg1`/`mg3`): `0.3s` chain-reaction delay, `160` dmg, crediting attacker!
+                // - Classic Q2: `0.2s` delay, `150` dmg.
+                // - Q2 Rerelease: `0.75s` `barrel_burn` delay unless single hit `damage >= 90` (`0.0s`), `150` dmg!
+                let (barrel_delay, barrel_dmg) = match sound_fam {
+                    GameFamily::Q1 => {
+                        let d = if is_rerelease && !is_q1_hipnotic && !is_q1_rogue {
+                            0.3
+                        } else {
+                            0.0
+                        };
+                        (d, 160)
+                    }
+                    GameFamily::Q2 => {
+                        let dmg_val = self.title_preset.rules.explobox_damage.round() as i32;
+                        let d = if is_rerelease {
+                            if damage >= 90 {
+                                0.0
+                            } else {
+                                0.75
+                            }
+                        } else {
+                            0.2
+                        };
+                        (d, dmg_val)
+                    }
+                    GameFamily::Q3 => (0.0, 150),
+                };
                 self.spawn_particle_burst(
                     origin,
                     12,
@@ -17886,19 +19422,39 @@ impl LevelGameplay {
                     0.7,
                     ParticleKind::Debris,
                 );
-                self.pending_sounds.push(GameplaySoundEvent::world(
-                    SoundBank::Map,
-                    explosion_sound(self.map_family),
+                if barrel_delay <= 0.0 {
+                    self.lights.push(TransientLight {
+                        origin,
+                        color: [1.0, 0.5, 0.12],
+                        radius: 300.0,
+                        remaining: 0.3,
+                        duration: 0.3,
+                    });
+                    self.bursts.push(BurstEffect {
+                        origin,
+                        color: [1.0, 0.52, 0.15],
+                        start_radius: 12.0,
+                        end_radius: 48.0,
+                        remaining: 0.32,
+                        duration: 0.32,
+                    });
+                    self.pending_sounds.push(GameplaySoundEvent::world(
+                        SoundBank::Map,
+                        explosion_sound(self.map_family),
+                        origin,
+                        0,
+                        None,
+                        0.95,
+                    ));
+                    self.push_caption("[Barrel explosion]", 2.0);
+                }
+                self.pending_explosions.push((
+                    barrel_delay,
                     origin,
-                    0,
-                    None,
-                    0.95,
+                    barrel_dmg,
+                    attacker_enemy,
+                    attacker_enemy.is_none(),
                 ));
-                self.push_caption("[Barrel explosion]", 2.0);
-                // Authentic Q1/Q2 barrel explosion (`160` dmg / `200u` radius): `detonate_world_explosion`
-                // handles player + enemy + chain-barrel splash with LOS & Shambler 0.5x resistance
-                // cleanly in one pass (no duplicate enemy blast!).
-                self.pending_explosions.push((0.0, origin, 160));
                 if let Some(tgt) = death_target {
                     self.activate_target(&tgt);
                 }
@@ -17919,9 +19475,14 @@ impl LevelGameplay {
                     }
                     self.last_kill_time = self.level_time;
                 }
-                // Authentic Q1 Tarbaby (`120` dmg), Wrath / Overlord (`80` dmg), & Q2 mechanical/boss `BecomeExplosion1` / `BossExplode`!
+                // Authentic death explosions:
+                // - Q1 Tarbaby (`120` dmg), Wrath / Overlord (`80` dmg).
+                // - Q2 `monster_kamikaze` ONLY deals `50` splash damage!
+                // - Q2 mechanical/boss `BecomeExplosion1` / `BossExplode` (`flyer`, `floater`, `hover`, `daedalus`,
+                //   `fixbot`, `turret`, `boss2`, `supertank`, `boss5`) are 0-damage visual-only explosions!
                 if cname == "monster_tarbaby" {
-                    self.pending_explosions.push((0.0, origin, 120));
+                    self.pending_explosions
+                        .push((0.0, origin, 120, None, false));
                     self.pending_sounds.push(GameplaySoundEvent::world(
                         sound_bank,
                         "blob/death1.wav",
@@ -17934,22 +19495,45 @@ impl LevelGameplay {
                     cname.as_str(),
                     "monster_wrath" | "monster_super_wrath" | "monster_overlord"
                 ) {
-                    self.pending_explosions.push((0.0, origin, 80));
+                    self.pending_explosions.push((0.0, origin, 80, None, false));
+                } else if sound_fam == GameFamily::Q2 && cname == "monster_kamikaze" {
+                    self.pending_explosions.push((0.0, origin, 50, None, false));
+                    self.enemies[index].gibbed = true;
                 } else if sound_fam == GameFamily::Q2
                     && matches!(
                         cname.as_str(),
                         "monster_flyer"
-                            | "monster_kamikaze"
                             | "monster_floater"
                             | "monster_hover"
                             | "monster_daedalus"
-                            | "monster_boss2"
-                            | "monster_supertank"
-                            | "monster_boss5"
+                            | "monster_fixbot"
                             | "monster_turret"
                     )
                 {
-                    self.pending_explosions.push((0.15, origin, 80));
+                    // 0-damage visual `BecomeExplosion1`!
+                    self.lights.push(TransientLight {
+                        origin,
+                        color: [1.0, 0.52, 0.14],
+                        radius: 240.0,
+                        remaining: 0.28,
+                        duration: 0.28,
+                    });
+                    self.bursts.push(BurstEffect {
+                        origin,
+                        color: [1.0, 0.52, 0.14],
+                        start_radius: 10.0,
+                        end_radius: 38.0,
+                        remaining: 0.28,
+                        duration: 0.28,
+                    });
+                    self.pending_sounds.push(GameplaySoundEvent::world(
+                        SoundBank::Enemy,
+                        "weapons/rocklx1a.wav",
+                        origin,
+                        0,
+                        None,
+                        0.9,
+                    ));
                     self.enemies[index].gibbed = true;
                 }
                 // Authentic Q1 Shub-Niggurath (`monster_oldone`) telefrag death launches `finale_1..finale_6`
@@ -18068,8 +19652,8 @@ impl LevelGameplay {
         } else {
             // Q2 `healthtarget` fires when monster drops below 50% HP (`g_monster.c`).
             if prev_health * 2 >= max_health && cur_health * 2 < max_health {
-                if let Some(ht) = healthtarget {
-                    self.activate_target(&ht);
+                if let Some(ref ht) = healthtarget {
+                    self.activate_target(ht);
                 }
             }
             // MG1/MG3 `BOSS_KILLABLE` Chthon 3-stage pain thresholds (first hit, <2/3, <1/3)!
@@ -18131,6 +19715,42 @@ impl LevelGameplay {
                         0.75,
                     ));
                 }
+            }
+        }
+
+        // Evaluate Q2 Rerelease `trigger_health_relay` (`g_monster.cpp:1611-1650`): fires `target`
+        // once when monitored monster's HP ratio `<= speed`!
+        let cur_ratio = cur_health.max(0) as f32 / max_health.max(1) as f32;
+        let mut hr_targets: Vec<(f32, String)> = Vec::new();
+        let mut hr_kills: Vec<(f32, String)> = Vec::new();
+        for hr in &mut self.health_relays {
+            if hr.5 {
+                continue;
+            }
+            let linked = healthtarget.as_deref() == Some(hr.0.as_str())
+                || enemy_targetname.as_deref() == Some(hr.0.as_str());
+            if linked && cur_ratio <= hr.3 + 1e-5 {
+                hr.5 = true;
+                if let Some(kt) = &hr.2 {
+                    hr_kills.push((hr.4, kt.clone()));
+                }
+                if let Some(tgt) = &hr.1 {
+                    hr_targets.push((hr.4, tgt.clone()));
+                }
+            }
+        }
+        for (d, kt) in hr_kills {
+            if d > 0.0 {
+                self.pending_delayed_kills.push((d, kt));
+            } else {
+                self.kill_target(&kt);
+            }
+        }
+        for (d, tgt) in hr_targets {
+            if d > 0.0 {
+                self.pending_delayed_targets.push((d, tgt));
+            } else {
+                self.activate_target(&tgt);
             }
         }
 
@@ -18304,22 +19924,21 @@ impl LevelGameplay {
         if let Some((model, sound, source_item, amount, label)) = drop_spec {
             let pools = map_ammo_to_weapon_family(source_item, enemy_fam, self.weapon_family);
             if !pools.is_empty() {
-                self.pickups.push(WorldPickup {
-                    origin: drop_pos,
-                    model: model.to_string(),
-                    skin: 0,
-                    label: label.to_string(),
-                    sound: sound.to_string(),
-                    effect: PickupEffect::Ammo { pools, amount },
-                    respawn_timer: 0.0,
-                    respawn_delay: 99999.0,
-                    phase: self.time as f32,
-                    one_shot: true,
-                    target: None,
-                    killtarget: None,
-                    delay: 0.0,
-                    message: None,
-                });
+                let specs = weapon_specs_for_product(&self.weapon_product, self.weapon_family);
+                let weapon_slot = if enemy_fam == GameFamily::Q1
+                    && self.weapon_family == GameFamily::Q1
+                    && matches!(classname, "monster_army" | "monster_gremlin")
+                {
+                    specs.iter().position(|w| w.name == "SHOTGUN")
+                } else {
+                    None
+                };
+                self.spawn_dropped_backpack(drop_pos, pools, amount, weapon_slot);
+                if let Some(last) = self.pickups.last_mut() {
+                    last.model = model.to_string();
+                    last.label = label.to_string();
+                    last.sound = sound.to_string();
+                }
             }
         }
     }
@@ -18333,15 +19952,19 @@ impl LevelGameplay {
         let mut new_sounds: Vec<GameplaySoundEvent> = Vec::new();
         let mut new_captions: Vec<&'static str> = Vec::new();
         let mut new_wall_hits: Vec<([f32; 3], [f32; 3])> = Vec::new();
-        // Authentic Q1/Q2 `SUB_AttackFinished` difficulty cadence scaling:
-        // Easy 1.35x slower, Normal 1.0x, Hard 0.82x, Nightmare 0.65x.
-        let cd_scale = match self.skill {
-            0 => 1.35f32,
-            1 => 1.0,
-            2 => 0.82,
-            _ => 0.65,
-        };
+        let mut disruptor_dot_hits: Vec<(usize, i32)> = Vec::new();
+        let mut player_energy_hits: Vec<(i32, [f32; 3])> = Vec::new();
+        let mut berserk_slams: Vec<[f32; 3]> = Vec::new();
+        // Authentic `qsrc` attack cadence: NO invented `cd_scale` multiplier in Q1 or Q2!
+        // Classic Q1 Nightmare (`progs106/subs.qc:303`) skips post-attack cooldown on ranged monsters;
+        // Q1 Rerelease (`quakec/subs.qc:315`) ALWAYS sets normal attack cooldown!
+        let cd_scale = 1.0f32;
+        let is_rerelease = self.title_preset.rules.rerelease_features;
+        let is_n64_map = self.is_n64_map;
+        let is_mg3 = self.title_preset.id == "mg3";
         let enemy_family = self.enemy_family;
+        let q1_classic_nm_turret =
+            enemy_family == GameFamily::Q1 && !is_rerelease && self.skill >= 3;
         let dm_spawns = self.dm_spawns.clone();
         let p_maxs = player.active_maxs();
         let p_mn = [
@@ -18633,6 +20256,9 @@ impl LevelGameplay {
             // monsters like `e1m2` `monster_wizard` fall all the way to the ground!), & Q2 `BossExplode`!
             if !enemy.alive {
                 enemy.anim_timer += dt;
+                if enemy.corpse_solid_timer > 0.0 {
+                    enemy.corpse_solid_timer = (enemy.corpse_solid_timer - dt).max(0.0);
+                }
                 if !enemy.gibbed && !enemy.explosive && !enemy.crucified {
                     let dead_vel_sq = enemy.velocity[0] * enemy.velocity[0]
                         + enemy.velocity[1] * enemy.velocity[1]
@@ -18787,19 +20413,14 @@ impl LevelGameplay {
                     enemy.world_hazard_tick = 0.0;
                 }
             }
-            // Q2 Rogue Disruptor 5-tick DoT!
+            // Q2 Rerelease Disruptor 6-tick DoT (`0.1s` apart = `120` total; auto-gibs on fatal tick)!
             if enemy.disruptor_dot_ticks > 0 {
                 enemy.disruptor_dot_timer -= dt;
-                if enemy.disruptor_dot_timer <= 0.0 {
-                    enemy.disruptor_dot_timer = 0.25;
+                while enemy.disruptor_dot_ticks > 0 && enemy.disruptor_dot_timer <= 0.0 {
+                    enemy.disruptor_dot_timer += 0.10;
                     enemy.disruptor_dot_ticks -= 1;
-                    enemy.health -= 10;
-                    if enemy.health <= 0 {
-                        enemy.alive = false;
-                        enemy.gibbed = true;
-                        enemy.anim_state = EnemyAnimState::Death;
-                        continue;
-                    }
+                    let tick_dmg = enemy.disruptor_dot_dmg.max(20);
+                    disruptor_dot_hits.push((enemy_idx, tick_dmg));
                 }
             }
             // Ensure KEX `quake_bots::BotBrain` is attached for every active bot actor!
@@ -18885,8 +20506,9 @@ impl LevelGameplay {
                 enemy.anim_timer += dt;
                 continue;
             }
-            // Tick Q2 `react_to_damage_time`, Q3 Bot jump cooldown, post-kill taunt, overhealth decay, and `BotBattleUseItems`!
+            // Tick Q2 `react_to_damage_time`, Berserk jump-slam cd, Q3 Bot jump cooldown, post-kill taunt, overhealth decay, and `BotBattleUseItems`!
             enemy.react_to_damage_time = (enemy.react_to_damage_time - dt).max(0.0);
+            enemy.slam_cooldown = (enemy.slam_cooldown - dt).max(0.0);
             enemy.bot_jump_cd = (enemy.bot_jump_cd - dt).max(0.0);
             if enemy.is_bot {
                 if enemy.bot_taunt_timer > 0.0 {
@@ -19037,10 +20659,17 @@ impl LevelGameplay {
                 }
                 if leap_tr.fraction < 1.0 {
                     if leap_tr.normal[2] > 0.7 && enemy.velocity[2] <= 0.0 {
+                        let was_berserk_slam = enemy.leap_touch_active
+                            && enemy.classname == "monster_berserk"
+                            && is_rerelease
+                            && (enemy.spawnflags & 8) == 0;
                         enemy.origin[2] += 0.125;
                         enemy.velocity = [0.0; 3];
                         enemy.grounded = true;
                         enemy.leap_touch_active = false;
+                        if was_berserk_slam {
+                            berserk_slams.push(enemy.origin);
+                        }
                     } else {
                         // Slide along walls/obstacles (`ClipVelocity` with `backoff = 1.0`) instead of sticking in mid-air!
                         let n = leap_tr.normal;
@@ -19244,11 +20873,25 @@ impl LevelGameplay {
                     if saw_player {
                         self.sight_entity = Some((enemy.origin, 0.10));
                     }
-                    // Authentic `SUB_AttackFinished(1)` (`ai.qc:276` & `g_ai.c:344`):
-                    // wait 1.0s before first attack after spotting the player!
-                    enemy.attack_cooldown = enemy
-                        .attack_cooldown
-                        .max((1.0 + (rand_signed() * 0.5 + 0.5) * 0.30) * cd_scale);
+                    // Authentic first-sight reaction delay (`ai.qc:276` + `subs.qc:303`: `0.0s` on Classic Q1
+                    // Nightmare `skill >= 3`, `1.0s` on Q1 Rerelease & skills `0..2`;
+                    // `g_ai.c:344` 1.0s flat Classic Q2 vs `1.0 / 0.8 / 0.6 / 0.6s` Q2 Rerelease)!
+                    let sight_delay = if enemy_family == GameFamily::Q2 {
+                        if is_rerelease {
+                            match self.skill {
+                                0 => 1.0,
+                                1 => 0.8,
+                                _ => 0.6,
+                            }
+                        } else {
+                            1.0
+                        }
+                    } else if enemy_family == GameFamily::Q1 && !is_rerelease && self.skill >= 3 {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    enemy.attack_cooldown = sight_delay;
                     let sounds = monster_sounds(enemy_family, &enemy.classname);
                     new_sounds.push(GameplaySoundEvent::world(
                         SoundBank::Enemy,
@@ -19701,13 +21344,14 @@ impl LevelGameplay {
                     }
                 }
 
-                // Turn `enemy.yaw` toward `move_yaw` at authentic `yaw_speed = 200 deg/s` (`20° / 0.1s`).
+                // Turn `enemy.yaw` toward `move_yaw` at per-species `enemy.yaw_speed` (`200 deg/s` default;
+                // Q2 Turret `45 deg/s` Classic vs `10 * skill` Rerelease = `0` on Easy!).
                 let ideal_move_yaw = if melee_charging {
                     target_yaw
                 } else {
                     enemy.move_yaw
                 };
-                enemy.yaw = change_yaw(enemy.yaw, ideal_move_yaw, 200.0 * dt);
+                enemy.yaw = change_yaw(enemy.yaw, ideal_move_yaw, enemy.yaw_speed * dt);
 
                 // `SV_StepDirection` facing gate (`WinQuake/sv_move.c:249-253`):
                 // do NOT translate until turned within `<= 45°` of `ideal_move_yaw`!
@@ -19815,8 +21459,8 @@ impl LevelGameplay {
                     }
                 }
             } else {
-                // Stopped, flinching, winding up, or firing: smoothly face target (`ai_face` at `200 deg/s`).
-                enemy.yaw = change_yaw(enemy.yaw, target_yaw, 200.0 * dt);
+                // Stopped, flinching, winding up, or firing: smoothly face target (`ai_face` at `enemy.yaw_speed`).
+                enemy.yaw = change_yaw(enemy.yaw, target_yaw, enemy.yaw_speed * dt);
             }
 
             // Authentic 2-stage attack flow (`fight.qc:CheckAttack`/`SoldierCheckAttack` + `soldier.qc:army_atk1..5`):
@@ -19890,16 +21534,64 @@ impl LevelGameplay {
                         } else {
                             dist <= enemy.radius + 68.0
                         }));
-                    // Exact `fight.qc` `CheckAttack` probabilities:
-                    // `OgreCheckAttack` & `ShamCheckAttack` attack at 100% (`1.0`) when in LOS/range!
-                    let check_chance = if enemy.is_bot
-                        || is_melee_attack
+                    // Authentic `CheckAttack` (`fight.qc`) & `M_CheckAttack` (`g_ai.c` vs `rerelease/g_ai.cpp`):
+                    let check_chance = if enemy.is_bot {
+                        1.0f32
+                    } else if enemy_family == GameFamily::Q2 {
+                        if is_rerelease {
+                            // Q2 Rerelease: unscaled higher chances across all skills (no Easy melee 75% skip)!
+                            if is_melee_attack
+                                || enemy.attack_style == EnemyAttackStyle::Leaper
+                                || dist < 120.0
+                            {
+                                0.80
+                            } else if dist < 500.0 {
+                                0.40
+                            } else if dist < 1000.0 {
+                                0.25
+                            } else {
+                                0.05
+                            }
+                        } else {
+                            // Classic Q2 (`g_ai.c:630-690`): Easy 75% melee skip (`(rand()&3) != 0`),
+                            // ranged chances scaled by `0.5x` on Easy (`skill == 0`) & `2.0x` on Hard/NM (`skill >= 2`)!
+                            if is_melee_attack {
+                                if self.skill == 0 {
+                                    0.20
+                                } else {
+                                    0.80
+                                }
+                            } else if enemy.attack_style == EnemyAttackStyle::Leaper {
+                                0.80
+                            } else {
+                                let base_c = if enemy.speed <= 0.0 {
+                                    0.40
+                                } else if dist < 120.0 {
+                                    0.20
+                                } else if dist < 500.0 {
+                                    0.10
+                                } else if dist < 1000.0 {
+                                    0.02
+                                } else {
+                                    0.0
+                                };
+                                let mult: f32 = if self.skill <= 0 {
+                                    0.5
+                                } else if self.skill >= 2 {
+                                    2.0
+                                } else {
+                                    1.0
+                                };
+                                (base_c * mult).min(1.0f32)
+                            }
+                        }
+                    } else if is_melee_attack
                         || enemy.attack_style == EnemyAttackStyle::Leaper
-                        || (enemy_family == GameFamily::Q1
-                            && matches!(
-                                enemy.attack_style,
-                                EnemyAttackStyle::OgreChainsawGrenade | EnemyAttackStyle::Lightning
-                            )) {
+                        || matches!(
+                            enemy.attack_style,
+                            EnemyAttackStyle::OgreChainsawGrenade | EnemyAttackStyle::Lightning
+                        )
+                    {
                         1.0f32
                     } else if dist < 120.0 {
                         0.90
@@ -19907,11 +21599,11 @@ impl LevelGameplay {
                         match enemy.attack_style {
                             EnemyAttackStyle::HellKnightMagicSword
                             | EnemyAttackStyle::InfantryMulti
-                            | EnemyAttackStyle::ChickMulti => 0.20, // `fight.qc:107`: `chance = 0.2`
-                            _ => 0.40, // `SoldierCheckAttack` / `fight.qc:109`
+                            | EnemyAttackStyle::ChickMulti => 0.20,
+                            _ => 0.40,
                         }
                     } else if dist < 1000.0 {
-                        0.05 // `fight.qc:114,268,401`: `RANGE_MID` = `0.05`!
+                        0.05
                     } else {
                         0.0
                     };
@@ -20115,6 +21807,9 @@ impl LevelGameplay {
                                     "monster_berserk" => {
                                         15 + ((rand_signed() * 0.5 + 0.5) * 10.0) as i32
                                     }
+                                    "monster_gekk" if is_rerelease => {
+                                        5 + ((rand_signed() * 0.5 + 0.5) * 4.0) as i32
+                                    }
                                     _ => enemy.attack_damage,
                                 };
                                 record_direct_hit(dmg);
@@ -20167,11 +21862,19 @@ impl LevelGameplay {
                             } else if enemy.grounded
                                 && (!is_q1_dog_enemy || (80.0..=150.0).contains(&horiz_dist))
                                 && horiz_dist >= 80.0
+                                && !(enemy.classname == "monster_berserk"
+                                    && (!self.title_preset.rules.berserk_jump_slam
+                                        || (enemy.spawnflags & 8) != 0
+                                        || enemy.slam_cooldown > 0.0))
                             {
                                 // Authentic per-species leap (`demon.qc:137` 600/250, `dog.qc:136` 300/200 + `origin_z += 1`, `m_mutant.c` 520/250)!
                                 let (leap_fwd, leap_up) = match enemy.classname.as_str() {
                                     "monster_demon1" => (600.0f32, 250.0f32),
                                     "monster_dog" | "monster_demodog" => (300.0, 200.0),
+                                    "monster_berserk" => {
+                                        enemy.slam_cooldown = 5.0;
+                                        (500.0, 260.0)
+                                    }
                                     _ => (520.0, 250.0),
                                 };
                                 enemy.attack_cooldown = if is_q1_dog_enemy { 0.90 } else { 1.45 };
@@ -20197,7 +21900,11 @@ impl LevelGameplay {
                             let is_shotgun = enemy.attack_style == EnemyAttackStyle::HitscanShotgun;
                             let jitter = (rand_signed() * 0.5 + 0.5) * 0.85;
                             enemy.attack_cooldown =
-                                ((if is_shotgun { 2.0 } else { 1.55 }) + jitter) * cd_scale;
+                                if q1_classic_nm_turret && enemy.classname == "monster_army" {
+                                    0.0
+                                } else {
+                                    ((if is_shotgun { 2.0 } else { 1.55 }) + jitter) * cd_scale
+                                };
                             let (pellets, spread, per_pellet) = if enemy_family == GameFamily::Q1
                                 && enemy.classname == "monster_army"
                             {
@@ -20206,6 +21913,8 @@ impl LevelGameplay {
                                 && enemy.classname == "monster_soldier"
                             {
                                 (12usize, 0.08f32, 2i32)
+                            } else if enemy.classname == "monster_turret" {
+                                (1, 0.03, enemy.attack_damage)
                             } else if is_shotgun {
                                 (4, 0.075, 4)
                             } else {
@@ -20280,7 +21989,11 @@ impl LevelGameplay {
                                 let is_boss_ogre = enemy.classname == "monster_boss_ogre"
                                     || (enemy.classname == "monster_ogre"
                                         && (enemy.spawnflags & 2) != 0);
-                                enemy.attack_cooldown = (2.15 + jitter) * cd_scale;
+                                enemy.attack_cooldown = if q1_classic_nm_turret {
+                                    0.0
+                                } else {
+                                    (2.15 + jitter) * cd_scale
+                                };
                                 new_sounds.push(GameplaySoundEvent::world(
                                     SoundBank::Enemy,
                                     "weapons/grenade.wav",
@@ -20349,7 +22062,11 @@ impl LevelGameplay {
                                 record_direct_hit(18);
                             } else {
                                 // Authentic Q1 Hell Knight 6-spike fan (`-12°..+18°` step 6° @ `300 u/s`, `hknight.qc`)!
-                                enemy.attack_cooldown = (2.15 + jitter) * cd_scale;
+                                enemy.attack_cooldown = if q1_classic_nm_turret {
+                                    0.0
+                                } else {
+                                    (2.15 + jitter) * cd_scale
+                                };
                                 new_sounds.push(GameplaySoundEvent::world(
                                     SoundBank::Enemy,
                                     "hknight/attack1.wav",
@@ -20406,7 +22123,6 @@ impl LevelGameplay {
                         EnemyAttackStyle::VorePod => {
                             // Shalrath / Vore homing pod or Rogue Wrath / Overlord (`w_ball.mdl`)!
                             let jitter = (rand_signed() * 0.5 + 0.5) * 0.85;
-                            enemy.attack_cooldown = (2.3 + jitter) * cd_scale;
                             let is_wrath = matches!(
                                 enemy.classname.as_str(),
                                 "monster_wrath"
@@ -20414,6 +22130,21 @@ impl LevelGameplay {
                                     | "monster_overlord"
                                     | "monster_orb"
                             );
+                            enemy.attack_cooldown =
+                                if q1_classic_nm_turret && enemy.classname == "monster_shalrath" {
+                                    0.0
+                                } else {
+                                    (2.3 + jitter) * cd_scale
+                                };
+                            let pod_speed = if is_wrath {
+                                400.0
+                            } else if !is_rerelease && self.skill >= 3 {
+                                350.0
+                            } else if is_mg3 && self.skill >= 3 {
+                                285.0
+                            } else {
+                                250.0
+                            };
                             new_sounds.push(GameplaySoundEvent::world(
                                 SoundBank::Enemy,
                                 sounds.attack,
@@ -20424,7 +22155,11 @@ impl LevelGameplay {
                             ));
                             spawned_projectiles.push(ActiveProjectile {
                                 origin: muzzle,
-                                velocity: [dir[0] * 400.0, dir[1] * 400.0, dir[2] * 400.0],
+                                velocity: [
+                                    dir[0] * pod_speed,
+                                    dir[1] * pod_speed,
+                                    dir[2] * pod_speed,
+                                ],
                                 angles: [pitch, enemy.yaw, 0.0],
                                 avelocity: [0.0; 3],
                                 on_ground: false,
@@ -20434,7 +22169,7 @@ impl LevelGameplay {
                                     } else {
                                         "progs/v_spike.mdl"
                                     },
-                                    speed: 400.0,
+                                    speed: pod_speed,
                                     splash_radius: 100.0,
                                     hit_sound: "weapons/r_exp3.wav",
                                     light_color: [0.75, 0.35, 1.0],
@@ -20459,7 +22194,12 @@ impl LevelGameplay {
                         EnemyAttackStyle::ZombieGib => {
                             // Authentic Q1 Zombie / Mummy non-bouncing thrown meat chunk (`progs/zom_gib.mdl`, `zombie/z_miss.wav`)!
                             let jitter = (rand_signed() * 0.5 + 0.5) * 0.85;
-                            enemy.attack_cooldown = (2.05 + jitter) * cd_scale;
+                            enemy.attack_cooldown =
+                                if q1_classic_nm_turret && enemy.classname == "monster_zombie" {
+                                    0.0
+                                } else {
+                                    (2.05 + jitter) * cd_scale
+                                };
                             new_sounds.push(GameplaySoundEvent::world(
                                 SoundBank::Enemy,
                                 sounds.attack,
@@ -20635,8 +22375,18 @@ impl LevelGameplay {
                                 ));
                                 record_direct_hit(enemy.attack_damage);
                             } else {
-                                // Authentic Shambler 3-tick 10-dmg lightning (`shambler/sboom.wav`)!
-                                enemy.attack_cooldown = (2.25 + jitter) * cd_scale;
+                                // Authentic Shambler lightning:
+                                // Classic Q1 Nightmare (`progs106/shambler.qc:259`): 4 ticks x 10 = 40 dmg + 0 cooldown!
+                                // Q1 Rerelease (`quakec/monsters/shambler.qc:310`) & skills 0..2: 3 ticks x 10 = 30 dmg!
+                                let is_q1_sham = enemy_family == GameFamily::Q1
+                                    || enemy.model.starts_with("progs/");
+                                enemy.attack_cooldown = if q1_classic_nm_turret
+                                    && enemy.classname == "monster_shambler"
+                                {
+                                    0.0
+                                } else {
+                                    (2.25 + jitter) * cd_scale
+                                };
                                 new_sounds.push(GameplaySoundEvent::world(
                                     SoundBank::Enemy,
                                     "shambler/sboom.wav",
@@ -20645,7 +22395,12 @@ impl LevelGameplay {
                                     Some(enemy.actor_slot),
                                     0.9,
                                 ));
-                                record_direct_hit(30);
+                                let bolt_dmg = if is_q1_sham && !is_rerelease && self.skill >= 3 {
+                                    40
+                                } else {
+                                    30
+                                };
+                                record_direct_hit(bolt_dmg);
                                 new_beams.push(BeamEffect {
                                     start: muzzle,
                                     end: target_eye,
@@ -20898,8 +22653,10 @@ impl LevelGameplay {
                             }
                         }
                         EnemyAttackStyle::TankMulti => {
-                            // Authentic Q2 Tank (`m_tank.c`): 3-rocket volley -> 3-blaster -> sweeping MG!
+                            // Authentic Q2 Tank (`m_tank.c` vs `m_tank.cpp`): 3-rocket volley -> 3-blaster -> sweeping MG!
                             let jitter = (rand_signed() * 0.5 + 0.5) * 0.9;
+                            let tank_r_spd = if is_rerelease { 650.0 } else { 550.0 };
+                            let tank_homing = is_n64_map && (enemy.spawnflags & 16) != 0;
                             match enemy.attack_counter % 3 {
                                 0 => {
                                     enemy.attack_cooldown = (2.5 + jitter) * cd_scale;
@@ -20921,16 +22678,16 @@ impl LevelGameplay {
                                         spawned_projectiles.push(ActiveProjectile {
                                             origin: muzzle,
                                             velocity: [
-                                                rdir[0] * 550.0,
-                                                rdir[1] * 550.0,
-                                                rdir[2] * 550.0,
+                                                rdir[0] * tank_r_spd,
+                                                rdir[1] * tank_r_spd,
+                                                rdir[2] * tank_r_spd,
                                             ],
                                             angles: [pitch, enemy.yaw + r_off, 0.0],
                                             avelocity: [0.0; 3],
                                             on_ground: false,
                                             spec: ProjectileSpec {
                                                 model: "models/objects/rocket/tris.md2",
-                                                speed: 550.0,
+                                                speed: tank_r_spd,
                                                 splash_radius: 120.0,
                                                 hit_sound: "weapons/rocklx1a.wav",
                                                 light_color: [1.0, 0.5, 0.15],
@@ -20942,7 +22699,7 @@ impl LevelGameplay {
                                             life: 4.5,
                                             from_enemy: true,
                                             owner_enemy: Some(enemy_idx),
-                                            homing: false,
+                                            homing: tank_homing,
                                             smoke_timer: 0.0,
                                             base_splash_damage: 0,
                                             quad_at_fire: 1,
@@ -21060,9 +22817,23 @@ impl LevelGameplay {
                             }
                         }
                         EnemyAttackStyle::SupertankMulti => {
-                            // Authentic Q2 Supertank / Boss5 (`m_supertank.c`): chaingun + 3-rocket + dual grenade!
+                            // Authentic Q2 Supertank / Boss5 (`m_supertank.c` vs `m_supertank.cpp`):
+                            // - Grenade Launcher (`mode 1`) enabled in Rerelease ONLY (disabled in Classic!).
+                            // - Unshielded Rerelease rockets: `750` speed / `50` dmg (`500` Classic).
+                            // - Shielded Supertank (`spawnflags & 8` / `power_armor_type > 0`) & `boss5`:
+                            //   `40`-dmg `500`-speed homing rockets in Rerelease vs non-homing `50`-dmg in Classic Xatrix!
                             let jitter = (rand_signed() * 0.5 + 0.5) * 0.8;
-                            match enemy.attack_counter % 3 {
+                            let shielded = enemy.classname == "monster_boss5"
+                                || (enemy.spawnflags & 8) != 0
+                                || enemy.power_armor_type > 0;
+                            let st_mode = if is_rerelease {
+                                enemy.attack_counter % 3
+                            } else if enemy.attack_counter.is_multiple_of(2) {
+                                0
+                            } else {
+                                2
+                            };
+                            match st_mode {
                                 0 => {
                                     enemy.attack_cooldown = (2.2 + jitter) * cd_scale;
                                     new_sounds.push(GameplaySoundEvent::world(
@@ -21073,6 +22844,13 @@ impl LevelGameplay {
                                         Some(enemy.actor_slot),
                                         0.9,
                                     ));
+                                    let (r_spd, r_dmg, r_homing) = if shielded && is_rerelease {
+                                        (500.0, 40, true)
+                                    } else if !shielded && is_rerelease {
+                                        (750.0, 50, false)
+                                    } else {
+                                        (500.0, 50, false)
+                                    };
                                     for r_off in [-5.0f32, 0.0, 5.0] {
                                         let ax = quake_core::math::angles_to_axis(Vec3 {
                                             x: pitch,
@@ -21083,28 +22861,28 @@ impl LevelGameplay {
                                         spawned_projectiles.push(ActiveProjectile {
                                             origin: muzzle,
                                             velocity: [
-                                                rdir[0] * 500.0,
-                                                rdir[1] * 500.0,
-                                                rdir[2] * 500.0,
+                                                rdir[0] * r_spd,
+                                                rdir[1] * r_spd,
+                                                rdir[2] * r_spd,
                                             ],
                                             angles: [pitch, enemy.yaw + r_off, 0.0],
                                             avelocity: [0.0; 3],
                                             on_ground: false,
                                             spec: ProjectileSpec {
                                                 model: "models/objects/rocket/tris.md2",
-                                                speed: 500.0,
+                                                speed: r_spd,
                                                 splash_radius: 120.0,
                                                 hit_sound: "weapons/rocklx1a.wav",
                                                 light_color: [1.0, 0.5, 0.15],
                                                 light_radius: 200.0,
                                                 bounces: false,
                                             },
-                                            damage: 50,
-                                            splash_damage: 50,
+                                            damage: r_dmg,
+                                            splash_damage: r_dmg,
                                             life: 4.5,
                                             from_enemy: true,
                                             owner_enemy: Some(enemy_idx),
-                                            homing: false,
+                                            homing: r_homing,
                                             smoke_timer: 0.0,
                                             base_splash_damage: 0,
                                             quad_at_fire: 1,
@@ -21219,10 +22997,12 @@ impl LevelGameplay {
                             }
                         }
                         EnemyAttackStyle::Boss2Multi => {
-                            // Authentic Q2 Boss2 Hornet (`m_boss2.c`): <=125u or 60% dual MG (2*6 dmg/frame),
-                            // else 40% 4-rocket salvo (`50` dmg, `500` u/s, `70u` = `damage+20` splash)!
+                            // Authentic Q2 Boss2 Hornet (`m_boss2.c` vs `m_boss2.cpp`):
+                            // - Rocket speed `750` Rerelease vs `500` Classic (`50` dmg, `70u` radius).
+                            // - N64 flag `8`: dual hyperblasters + 5 sequential `35`-dmg rockets!
                             let jitter = (rand_signed() * 0.5 + 0.5) * 0.8;
                             let roll = rand_signed() * 0.5 + 0.5;
+                            let n64_variant = is_n64_map && (enemy.spawnflags & 8) != 0;
                             let use_mg = dist <= 125.0 || roll < 0.60;
                             if !use_mg {
                                 enemy.attack_cooldown = (2.3 + jitter) * cd_scale;
@@ -21234,29 +23014,89 @@ impl LevelGameplay {
                                     Some(enemy.actor_slot),
                                     0.9,
                                 ));
-                                for side in [-24.0f32, -8.0, 8.0, 24.0] {
+                                let b2_spd = if is_rerelease { 750.0 } else { 500.0 };
+                                let b2_dmg = if n64_variant { 35 } else { 50 };
+                                let sides: &[f32] = if n64_variant {
+                                    &[-24.0, -12.0, 0.0, 12.0, 24.0]
+                                } else {
+                                    &[-24.0, -8.0, 8.0, 24.0]
+                                };
+                                for &side in sides {
                                     spawned_projectiles.push(ActiveProjectile {
                                         origin: [
                                             muzzle[0] + right[0] * side,
                                             muzzle[1] + right[1] * side,
                                             muzzle[2],
                                         ],
-                                        velocity: [dir[0] * 500.0, dir[1] * 500.0, dir[2] * 500.0],
+                                        velocity: [
+                                            dir[0] * b2_spd,
+                                            dir[1] * b2_spd,
+                                            dir[2] * b2_spd,
+                                        ],
                                         angles: [pitch, enemy.yaw, 0.0],
                                         avelocity: [0.0; 3],
                                         on_ground: false,
                                         spec: ProjectileSpec {
                                             model: "models/objects/rocket/tris.md2",
-                                            speed: 500.0,
+                                            speed: b2_spd,
                                             splash_radius: 70.0,
                                             hit_sound: "weapons/rocklx1a.wav",
                                             light_color: [1.0, 0.5, 0.15],
                                             light_radius: 190.0,
                                             bounces: false,
                                         },
-                                        damage: 50,
-                                        splash_damage: 50,
+                                        damage: b2_dmg,
+                                        splash_damage: b2_dmg,
                                         life: 4.5,
+                                        from_enemy: true,
+                                        owner_enemy: Some(enemy_idx),
+                                        homing: false,
+                                        smoke_timer: 0.0,
+                                        base_splash_damage: 0,
+                                        quad_at_fire: 1,
+                                        health: 0,
+                                        hit_enemies: Vec::new(),
+                                        owner_is_player: false,
+                                        kind: ProjectileKind::Standard,
+                                    });
+                                }
+                            } else if n64_variant {
+                                enemy.attack_cooldown = (1.3 + jitter * 0.5) * cd_scale;
+                                new_sounds.push(GameplaySoundEvent::world(
+                                    SoundBank::Enemy,
+                                    "weapons/hyprbf1a.wav",
+                                    enemy.origin,
+                                    1,
+                                    Some(enemy.actor_slot),
+                                    0.85,
+                                ));
+                                for side in [-20.0f32, 20.0] {
+                                    spawned_projectiles.push(ActiveProjectile {
+                                        origin: [
+                                            muzzle[0] + right[0] * side,
+                                            muzzle[1] + right[1] * side,
+                                            muzzle[2],
+                                        ],
+                                        velocity: [
+                                            dir[0] * 1000.0,
+                                            dir[1] * 1000.0,
+                                            dir[2] * 1000.0,
+                                        ],
+                                        angles: [pitch, enemy.yaw, 0.0],
+                                        avelocity: [0.0; 3],
+                                        on_ground: false,
+                                        spec: ProjectileSpec {
+                                            model: "models/objects/laser/tris.md2",
+                                            speed: 1000.0,
+                                            splash_radius: 0.0,
+                                            hit_sound: "weapons/lashit.wav",
+                                            light_color: [1.0, 0.85, 0.25],
+                                            light_radius: 150.0,
+                                            bounces: false,
+                                        },
+                                        damage: 15,
+                                        splash_damage: 0,
+                                        life: 3.0,
                                         from_enemy: true,
                                         owner_enemy: Some(enemy_idx),
                                         homing: false,
@@ -21817,23 +23657,23 @@ impl LevelGameplay {
                                     spawned_projectiles.push(ActiveProjectile {
                                         origin: muzzle,
                                         velocity: [
-                                            fdir[0] * 1150.0,
-                                            fdir[1] * 1150.0,
-                                            fdir[2] * 1150.0,
+                                            fdir[0] * 800.0,
+                                            fdir[1] * 800.0,
+                                            fdir[2] * 800.0,
                                         ],
                                         angles: [pitch, enemy.yaw + off, 0.0],
                                         avelocity: [0.0; 3],
                                         on_ground: false,
                                         spec: ProjectileSpec {
                                             model: "models/proj/flechette/tris.md2",
-                                            speed: 1150.0,
+                                            speed: 800.0,
                                             splash_radius: 0.0,
                                             hit_sound: "weapons/nail1.wav",
                                             light_color: [1.0, 0.78, 0.28],
                                             light_radius: 90.0,
                                             bounces: false,
                                         },
-                                        damage: 10,
+                                        damage: 4,
                                         splash_damage: 0,
                                         life: 3.5,
                                         from_enemy: true,
@@ -21992,7 +23832,11 @@ impl LevelGameplay {
                                     Some(enemy.actor_slot),
                                     0.85,
                                 ));
-                                let spd = if is_heat { 500.0 } else { 650.0 };
+                                let spd = if is_heat || !is_rerelease {
+                                    500.0
+                                } else {
+                                    650.0
+                                };
                                 spawned_projectiles.push(ActiveProjectile {
                                     origin: muzzle,
                                     velocity: [dir[0] * spd, dir[1] * spd, dir[2] * spd],
@@ -22274,7 +24118,15 @@ impl LevelGameplay {
                             let (pmodel, pspeed, psplash, phit, pcol, bounces, cd) =
                                 enemy_projectile_spec(enemy_family, enemy.attack_style);
                             let jitter = (rand_signed() * 0.5 + 0.5) * 0.85;
-                            enemy.attack_cooldown = ((cd.max(1.65)) + jitter) * cd_scale;
+                            let is_q1_turret_cls = matches!(
+                                enemy.classname.as_str(),
+                                "monster_wizard" | "monster_enforcer" | "monster_ogre_rocket"
+                            );
+                            enemy.attack_cooldown = if q1_classic_nm_turret && is_q1_turret_cls {
+                                0.0
+                            } else {
+                                ((cd.max(1.65)) + jitter) * cd_scale
+                            };
                             new_lights.push(TransientLight {
                                 origin: muzzle,
                                 color: pcol,
@@ -22290,11 +24142,79 @@ impl LevelGameplay {
                                 Some(enemy.actor_slot),
                                 0.85,
                             ));
-                            // Authentic multi-bolt patterns:
-                            // Q1 Enforcer 2-laser burst, Q1 Wizard 2 staggered spikes (±14*right), Q1 Rogue Morph 3-laser fan,
-                            // Q2 Ripper Soldier 3 bouncing boomerangs, Q2 Lasergun Soldier beam!
-                            if enemy.classname == "monster_soldier_lasergun" {
-                                record_direct_hit(enemy.attack_damage);
+                            if enemy.classname == "monster_guardian" {
+                                // Authentic Q2 PSX/Rerelease `monster_guardian` (`m_guardian.cpp`):
+                                // `< 120u` close stomp (85 dmg), `<= 440u` rapid 2-dmg hyperblaster, `> 440u` 25-dmg x 4 dabeam!
+                                if dist < 120.0 {
+                                    record_direct_hit(85);
+                                } else if dist <= 440.0 {
+                                    for b in 0..4 {
+                                        let off = (b as f32 - 1.5) * 2.0;
+                                        let ax = quake_core::math::angles_to_axis(Vec3 {
+                                            x: pitch,
+                                            y: enemy.yaw + off,
+                                            z: 0.0,
+                                        });
+                                        let bdir = [ax.forward.x, ax.forward.y, ax.forward.z];
+                                        spawned_projectiles.push(ActiveProjectile {
+                                            origin: muzzle,
+                                            velocity: [
+                                                bdir[0] * 1000.0,
+                                                bdir[1] * 1000.0,
+                                                bdir[2] * 1000.0,
+                                            ],
+                                            angles: [pitch, enemy.yaw + off, 0.0],
+                                            avelocity: [0.0; 3],
+                                            on_ground: false,
+                                            spec: ProjectileSpec {
+                                                model: "models/objects/laser/tris.md2",
+                                                speed: 1000.0,
+                                                splash_radius: 0.0,
+                                                hit_sound: "weapons/lashit.wav",
+                                                light_color: [1.0, 0.85, 0.25],
+                                                light_radius: 140.0,
+                                                bounces: false,
+                                            },
+                                            damage: 2,
+                                            splash_damage: 0,
+                                            life: 2.5,
+                                            from_enemy: true,
+                                            owner_enemy: Some(enemy_idx),
+                                            homing: false,
+                                            smoke_timer: 0.0,
+                                            base_splash_damage: 0,
+                                            quad_at_fire: 1,
+                                            health: 0,
+                                            hit_enemies: Vec::new(),
+                                            owner_is_player: false,
+                                            kind: ProjectileKind::Standard,
+                                        });
+                                    }
+                                } else {
+                                    for _ in 0..4 {
+                                        if let Some(tidx) = target_enemy_idx {
+                                            infight_hits.push((tidx, 25, enemy_idx));
+                                        } else {
+                                            player_energy_hits.push((25, enemy_orig));
+                                        }
+                                    }
+                                    new_beams.push(BeamEffect {
+                                        start: muzzle,
+                                        end: target_eye,
+                                        color: [1.0, 0.35, 0.25],
+                                        width: 2.8,
+                                        remaining: 0.25,
+                                        duration: 0.25,
+                                    });
+                                }
+                            } else if enemy.classname == "monster_soldier_lasergun" && is_rerelease
+                            {
+                                // Rerelease `lasergun` soldier fires piercing `dabeam` energy laser (`m_soldier.cpp`)!
+                                if let Some(tidx) = target_enemy_idx {
+                                    infight_hits.push((tidx, enemy.attack_damage, enemy_idx));
+                                } else {
+                                    player_energy_hits.push((enemy.attack_damage, enemy_orig));
+                                }
                                 new_beams.push(BeamEffect {
                                     start: muzzle,
                                     end: target_eye,
@@ -22311,10 +24231,14 @@ impl LevelGameplay {
                                     "monster_soldier_ripper" => {
                                         &[(-5.0, 0.0), (0.0, 0.0), (5.0, 0.0)]
                                     }
+                                    "monster_gladb" if is_rerelease => &[(-1.5, 0.0), (1.5, 6.0)],
                                     _ => &[(0.0, 0.0)],
                                 };
                                 let is_ripper = enemy.classname == "monster_soldier_ripper";
-                                for &(side_or_yaw, fwd_stagger) in shot_specs {
+                                let is_gladb = enemy.classname == "monster_gladb";
+                                for (s_idx, &(side_or_yaw, fwd_stagger)) in
+                                    shot_specs.iter().enumerate()
+                                {
                                     let (s_orig, s_dir) = if enemy.classname == "monster_wizard" {
                                         (
                                             [
@@ -22344,6 +24268,11 @@ impl LevelGameplay {
                                         )
                                     };
                                     let z_lob = if bounces { 190.0 } else { 0.0 };
+                                    let eff_dmg = if is_gladb && is_rerelease && s_idx > 0 {
+                                        17
+                                    } else {
+                                        enemy.attack_damage
+                                    };
                                     spawned_projectiles.push(ActiveProjectile {
                                         origin: s_orig,
                                         velocity: [
@@ -22355,7 +24284,11 @@ impl LevelGameplay {
                                         avelocity: [0.0; 3],
                                         on_ground: false,
                                         spec: ProjectileSpec {
-                                            model: pmodel,
+                                            model: if is_gladb {
+                                                "sprites/s_photon.sp2"
+                                            } else {
+                                                pmodel
+                                            },
                                             speed: pspeed,
                                             splash_radius: psplash,
                                             hit_sound: phit,
@@ -22363,12 +24296,8 @@ impl LevelGameplay {
                                             light_radius: 160.0,
                                             bounces: bounces || is_ripper,
                                         },
-                                        damage: enemy.attack_damage,
-                                        splash_damage: if psplash > 0.0 {
-                                            enemy.attack_damage
-                                        } else {
-                                            0
-                                        },
+                                        damage: eff_dmg,
+                                        splash_damage: if psplash > 0.0 { eff_dmg } else { 0 },
                                         life: if bounces { 2.5 } else { 4.5 },
                                         from_enemy: true,
                                         owner_enemy: Some(enemy_idx),
@@ -22431,9 +24360,30 @@ impl LevelGameplay {
                 }
             }
         }
-        for (kidx, kpos) in kamikaze_suicides {
+        for (kidx, _kpos) in kamikaze_suicides {
+            // `damage_enemy_from` on `monster_kamikaze` emits its authentic 50-dmg death explosion once!
             self.damage_enemy_from(kidx, 10_000, None, None);
-            self.pending_explosions.push((0.0, kpos, 100));
+        }
+        for (d_eidx, d_dmg) in disruptor_dot_hits {
+            if d_eidx < self.enemies.len() && self.enemies[d_eidx].alive {
+                self.damage_enemy_from(d_eidx, d_dmg, None, None);
+                // Authentic `g_rogue_newweap.cpp:1454-1463`: if Disruptor pain daemon kills a monster, auto-gib it!
+                if !self.enemies[d_eidx].alive && !self.enemies[d_eidx].gibbed {
+                    self.enemies[d_eidx].gibbed = true;
+                }
+            }
+        }
+        // Rerelease Berserk jump-slam (`8` dmg, `165u` radius, `300` kick, `m_berserk.cpp`)!
+        for spos in berserk_slams {
+            let pdx = player.origin[0] - spos[0];
+            let pdy = player.origin[1] - spos[1];
+            let pdz = player.origin[2] - spos[2];
+            let d = (pdx * pdx + pdy * pdy + pdz * pdz).sqrt();
+            if d <= 165.0 && !player.god {
+                let inv = 1.0 / d.max(1.0);
+                player.apply_knockback([pdx * inv * 300.0, pdy * inv * 300.0, 180.0]);
+                player_hits.push((8, spos));
+            }
         }
 
         // Monster-vs-monster & monster-vs-player solid AABB separation so actors never stack or walk through each other!
@@ -22517,6 +24467,13 @@ impl LevelGameplay {
 
         for (tidx, dmg, att_idx) in infight_hits {
             self.damage_enemy_from(tidx, dmg, None, Some(att_idx));
+        }
+
+        for (dmg, src) in player_energy_hits {
+            if dmg > 0 && !player.god {
+                player.apply_damage_kick(dmg as f32, 0.0, Some(src));
+                self.apply_player_damage_energy(dmg, Some(src), player);
+            }
         }
 
         for (dmg, src) in player_hits {
@@ -22642,7 +24599,8 @@ impl LevelGameplay {
         }
         let p_maxs = player.active_maxs();
         for enemy in &mut self.enemies {
-            if !enemy.alive || enemy.dormant || enemy.crucified {
+            if (!enemy.alive && enemy.corpse_solid_timer <= 0.0) || enemy.dormant || enemy.crucified
+            {
                 continue;
             }
             let p_min = [
@@ -23129,8 +25087,11 @@ impl LevelGameplay {
                 amount = (amount - absorbed).max(0);
             }
         }
-        // Authentic Q2 3D Power Screen (`dot3 > 0.3` frontal cone, 1/3 1:1) & 360° Power Shield (`(2*dmg)/3`,
-        // integer floor `save / dmg_per_cell`, `1:1` in CTF/LMCTF vs `2:1` SP/DM)!
+        // Authentic Q2 `CheckPowerArmor` (`g_combat.c` vs `rerelease/g_combat.cpp:207-260`):
+        // - Power Screen: frontal `dot > 0.3` arc (`1/3` absorption, `1` dmg/cell).
+        // - Power Shield: `360°` (`2/3` absorption, `2` dmg/cell in SP/DM, `1` in CTF/LMCTF).
+        // - Against energy weapons (`is_energy`): halve effective cell capacity (`max(1, cells / 2)`) & double cell drain!
+        // - In Rerelease: enforce `save = save.max(1)` on positive damage & minimum cell drain `used.max(dmg_per_cell)`!
         if self.power_shield_active || self.power_screen_active {
             let cell_idx = match self.weapon_family {
                 GameFamily::Q2 => AmmoPool::Q2Cells.index(),
@@ -23138,7 +25099,9 @@ impl LevelGameplay {
                 GameFamily::Q1 => AmmoPool::Q1Cells.index(),
             };
             let cells = self.ammo[cell_idx];
-            if cells > 0 {
+            if cells > 0 && amount > 0 {
+                let is_rerelease = self.title_preset.rules.rerelease_features;
+                let eff_cells = if is_energy { (cells / 2).max(1) } else { cells };
                 let is_frontal_3d = source_origin.is_some_and(|src| {
                     let axis = quake_core::math::angles_to_axis(Vec3 {
                         x: player.pitch,
@@ -23158,18 +25121,38 @@ impl LevelGameplay {
                         } else {
                             2
                         };
-                    let want = ((2 * amount) / 3).min(amount);
-                    let save = want.min(cells * dmg_per_cell);
+                    let raw_want = (2 * amount) / 3;
+                    let want = if is_rerelease {
+                        raw_want.max(1).min(amount)
+                    } else {
+                        raw_want.min(amount)
+                    };
+                    let save = want.min(eff_cells * dmg_per_cell);
                     if save > 0 {
-                        let cells_used = (save / dmg_per_cell).max(1);
+                        let mut cells_used = if is_energy {
+                            (save / dmg_per_cell) * 2
+                        } else {
+                            save / dmg_per_cell
+                        };
+                        cells_used = cells_used.max(1);
+                        if is_rerelease {
+                            cells_used = cells_used.max(dmg_per_cell);
+                        }
                         self.ammo[cell_idx] = (self.ammo[cell_idx] - cells_used).max(0);
                         amount -= save;
                     }
                 } else if self.power_screen_active && is_frontal_3d {
-                    let want = (amount / 3).min(amount);
-                    let save = want.min(cells);
+                    let raw_want = amount / 3;
+                    let want = if is_rerelease {
+                        raw_want.max(1).min(amount)
+                    } else {
+                        raw_want.min(amount)
+                    };
+                    let save = want.min(eff_cells);
                     if save > 0 {
-                        self.ammo[cell_idx] -= save;
+                        let mut cells_used = if is_energy { save * 2 } else { save };
+                        cells_used = cells_used.max(1);
+                        self.ammo[cell_idx] = (self.ammo[cell_idx] - cells_used).max(0);
                         amount -= save;
                     }
                 }
@@ -23268,6 +25251,8 @@ impl LevelGameplay {
             self.push_caption("[Player died]", 2.5);
             self.health = if self.char_family == GameFamily::Q3 {
                 125
+            } else if self.skill >= 3 {
+                self.title_preset.rules.nightmare_hp_cap.unwrap_or(100)
             } else {
                 100
             };
@@ -24079,6 +26064,7 @@ fn classify_pickup(
                     | "item_bandolier"
                     | "item_adrenaline"
                     | "item_ancient_head"
+                    | "item_legacy_head"
                     | "item_powerup_shield"
                     | "item_powerup_belt"
                     | "item_hornofconjuring"
@@ -24540,6 +26526,20 @@ fn classify_pickup(
                     additive: true,
                 },
             ),
+            "item_backpack" => {
+                let pools = map_ammo_to_weapon_family("q1:ammo/shells", family, weapon_family);
+                make(
+                    "progs/backpack.mdl",
+                    0,
+                    "BACKPACK".to_string(),
+                    "weapons/lock4.wav",
+                    PickupEffect::Backpack {
+                        pools,
+                        amount: 10,
+                        weapon_slot: Some(1),
+                    },
+                )
+            }
             "item_weapon" => {
                 let big = (spawnflags & 8) != 0;
                 if (spawnflags & 1) != 0 {
@@ -26318,6 +28318,13 @@ fn classify_enemy(
             is_spike_mine: classname == "trap_spike_mine",
             disruptor_dot_ticks: 0,
             disruptor_dot_timer: 0.0,
+            disruptor_dot_dmg: 0,
+            surprise_time: -1.0,
+            yaw_speed: 200.0,
+            monster_armor: 0,
+            monster_armor_ratio: 0.0,
+            slam_cooldown: 0.0,
+            corpse_solid_timer: 0.0,
         }
     };
     match family {
@@ -26879,9 +28886,9 @@ fn classify_enemy(
                     "monster_soldier_light" => (20, 8, EnemyAttackStyle::Blaster, 0),
                     "monster_soldier" => (30, 12, EnemyAttackStyle::HitscanShotgun, 2),
                     "monster_soldier_ss" => (40, 12, EnemyAttackStyle::HitscanMachinegun, 4),
-                    "monster_soldier_ripper" => (50, 18, EnemyAttackStyle::Blaster, 6),
-                    "monster_soldier_hypergun" => (60, 15, EnemyAttackStyle::Blaster, 8),
-                    "monster_soldier_lasergun" => (70, 18, EnemyAttackStyle::Laser, 10),
+                    "monster_soldier_ripper" => (50, 18, EnemyAttackStyle::Blaster, 0),
+                    "monster_soldier_hypergun" => (60, 15, EnemyAttackStyle::Blaster, 2),
+                    "monster_soldier_lasergun" => (70, 18, EnemyAttackStyle::Laser, 4),
                     _ => (50, 14, EnemyAttackStyle::Blaster, 0),
                 };
                 let mdl = if matches!(
@@ -26908,7 +28915,7 @@ fn classify_enemy(
                 e.skin = skin;
                 Some(e)
             }
-            "monster_infantry" => Some(make(
+            "monster_infantry" | "monster_infantry_handler" => Some(make(
                 "models/monsters/infantry/tris.md2",
                 100,
                 80.0,
@@ -27005,7 +29012,7 @@ fn classify_enemy(
                     110.0
                 },
                 if classname == "monster_kamikaze" {
-                    80
+                    50
                 } else {
                     10
                 },
@@ -27106,14 +29113,19 @@ fn classify_enemy(
                 true,
                 false,
             )),
-            "monster_tank" | "monster_tank_commander" => {
+            "monster_tank" | "monster_tank_commander" | "monster_tank_stand" => {
                 let is_cmdr = classname == "monster_tank_commander";
+                let is_stand = classname == "monster_tank_stand";
                 let mut e = make(
                     "models/monsters/tank/tris.md2",
                     if is_cmdr { 1000 } else { 750 },
-                    55.0,
+                    if is_stand { 0.0 } else { 55.0 },
                     35,
-                    EnemyAttackStyle::TankMulti,
+                    if is_stand {
+                        EnemyAttackStyle::IdleOnly
+                    } else {
+                        EnemyAttackStyle::TankMulti
+                    },
                     [-32.0, -32.0, -16.0],
                     [32.0, 32.0, 72.0],
                     false,
@@ -27186,7 +29198,7 @@ fn classify_enemy(
             )),
             "monster_widow2" => Some(make(
                 "models/monsters/blackwidow2/tris.md2",
-                2500,
+                2800,
                 60.0,
                 45,
                 EnemyAttackStyle::Laser,
@@ -27235,7 +29247,7 @@ fn classify_enemy(
             )),
             "monster_fixbot" => Some(make(
                 "models/monsters/fixbot/tris.md2",
-                110,
+                150,
                 85.0,
                 12,
                 EnemyAttackStyle::Blaster,
@@ -27256,7 +29268,7 @@ fn classify_enemy(
                 false,
             )),
             "monster_turret" => {
-                // Q2 Rogue `monster_turret` (`m_turret.c`): 120 HP (240 rocket), NO fake Power Armor!
+                // Q2 Rogue `monster_turret` (`m_turret.c`: 240 HP Classic, 50 HP + 50 Combat Armor Rerelease).
                 let style = if (spawnflags & 32) != 0 {
                     EnemyAttackStyle::Rocket
                 } else if (spawnflags & 16) != 0 {
@@ -27264,18 +29276,14 @@ fn classify_enemy(
                 } else {
                     EnemyAttackStyle::Blaster
                 };
-                let e = make(
+                let mut e = make(
                     "models/monsters/turret/tris.md2",
-                    if style == EnemyAttackStyle::Rocket {
-                        240
-                    } else {
-                        120
-                    },
+                    240,
                     0.0,
-                    if style == EnemyAttackStyle::Rocket {
-                        40
-                    } else {
-                        14
+                    match style {
+                        EnemyAttackStyle::Rocket => 50,
+                        EnemyAttackStyle::HitscanMachinegun => 4,
+                        _ => 20,
                     },
                     style,
                     [-16.0, -16.0, -16.0],
@@ -27283,6 +29291,7 @@ fn classify_enemy(
                     false,
                     false,
                 );
+                e.yaw_speed = 45.0;
                 Some(e)
             }
             "misc_insane" => Some(make(
@@ -27324,8 +29333,8 @@ fn classify_enemy(
                 65.0,
                 35,
                 EnemyAttackStyle::Laser,
-                [-96.0, -96.0, 0.0],
-                [96.0, 96.0, 96.0],
+                [-96.0, -96.0, -66.0],
+                [96.0, 96.0, 62.0],
                 false,
                 false,
             )),
@@ -27700,6 +29709,20 @@ fn gasp_sound(family: GameFamily, took_damage: bool, roll: u32) -> &'static str 
     }
 }
 
+/// Authentic QuakeC `RankForWeapon` (`quake-rerelease-qc/quakec/items.qc:866`):
+/// lower rank number = stronger weapon (`1` = LG/Plasma, `2` = RL/Laser/Multi-RL, ..., `7` = SG/Axe).
+fn q1_rank_for_weapon(name: &str) -> u8 {
+    match name {
+        "LIGHTNING GUN" | "PLASMA GUN" => 1,
+        "ROCKET LAUNCHER" | "MULTI-ROCKET" | "LASER CANNON" => 2,
+        "SUPER NAILGUN" | "SUPER LAVA NAILGUN" => 3,
+        "GRENADE LAUNCHER" | "MULTI-GRENADE" | "PROXIMITY GUN" => 4,
+        "SUPER SHOTGUN" => 5,
+        "NAILGUN" | "LAVA NAILGUN" => 6,
+        _ => 7,
+    }
+}
+
 /// Authentic per-species gib health thresholds (`progs106/*.qc` & `quake-2/game/m_*.c`):
 /// light guards gib readily (`-30`/`-35`), heavy Strogg & bosses require massive overkill (`-200..-2000`).
 fn gib_health_for_class(classname: &str) -> i32 {
@@ -27726,8 +29749,8 @@ fn gib_health_for_class(classname: &str) -> i32 {
         | "monster_super_shambler"
         | "monster_shambler_infected"
         | "monster_berserk" => -60,
-        "monster_infantry" => -65,
-        "monster_chick" | "monster_chick_heat" | "monster_gunner" | "monster_guncmdr" => -70,
+        "monster_infantry" | "monster_infantry_handler" => -65,
+        "monster_chick" | "monster_chick_heat" | "monster_gunner" => -70,
         "monster_ogre"
         | "monster_ogre_marksman"
         | "monster_ogre_rocket"
@@ -27740,7 +29763,7 @@ fn gib_health_for_class(classname: &str) -> i32 {
         "monster_mutant" => -120,
         "monster_medic" | "monster_medic_commander" => -130,
         "monster_brain" => -150,
-        "monster_gladiator" | "monster_gladb" => -175,
+        "monster_gladiator" | "monster_gladb" | "monster_guncmdr" => -175,
         "monster_tank" => -200,
         "monster_tank_commander" => -225,
         "monster_supertank" | "monster_boss5" => -500,
