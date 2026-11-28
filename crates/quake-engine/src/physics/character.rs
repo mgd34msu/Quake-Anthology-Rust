@@ -858,7 +858,8 @@ fn apply_friction(
                     let tp = TraceProfile::point(profile.trace_mask)
                         .with_pass(Some(state.entity), None)
                         .with_ignore_non_bsp(true);
-                    if world.trace(start, stop, &tp).fraction >= 1.0 {
+                    let edge_tr = world.trace(start, stop, &tp);
+                    if !edge_tr.all_solid && !edge_tr.start_solid && edge_tr.fraction >= 1.0 {
                         fric *= profile.edge_friction;
                     }
                 }
@@ -872,7 +873,8 @@ fn apply_friction(
                         state.origin.z + state.mins.z,
                     );
                     let stop = vec3(start.x, start.y, start.z - down_dist);
-                    if trace_actor(world, state, profile, start, stop).fraction >= 1.0 {
+                    let edge_tr = trace_actor(world, state, profile, start, stop);
+                    if !edge_tr.all_solid && !edge_tr.start_solid && edge_tr.fraction >= 1.0 {
                         fric *= profile.edge_friction;
                     }
                 }
@@ -1356,8 +1358,13 @@ fn ground_or_air_move(
     if state.on_ground {
         let slick_or_kb = state.ground_surface_flags.contains(SurfaceFlags::SLICK)
             || state.knockback_timer_ms > 0;
+        // Authentic `WinQuake/sv_user.c:354-366` + `WinQuake/sv_phys.c:1089-1095`:
+        // `WalkWithWallFriction` (`SV_WalkMove`) NEVER zeroes `velocity.z` on ground; instead it preserves
+        // slope-parallel upward/downward `velocity.z` across ticks and applies `SV_AddGravity` before
+        // `SV_WalkMove` so ramps climb at full run speed without repeated `cos^2(theta)` clipping loss!
+        let nq_walk_slope = profile.step_slide_mode == StepSlideMode::WalkWithWallFriction;
 
-        if !profile.preserve_slope_speed {
+        if !profile.preserve_slope_speed && !nq_walk_slope {
             state.velocity.z = 0.0;
         }
         let accel = if slick_or_kb {
@@ -1378,13 +1385,18 @@ fn ground_or_air_move(
             let spd = length3(state.velocity);
             state.velocity = clip_velocity(state.velocity, state.ground_normal, profile);
             state.velocity = scale3(normalize3_or_zero(state.velocity), spd);
+        } else if nq_walk_slope {
+            state.velocity.z -= profile.gravity * dt;
         } else if profile.gravity > 0.0 {
             state.velocity.z = 0.0;
         } else {
             state.velocity.z -= profile.gravity * dt;
         }
 
-        if state.velocity.x == 0.0 && state.velocity.y == 0.0 {
+        if state.velocity.x == 0.0
+            && state.velocity.y == 0.0
+            && (!nq_walk_slope || state.velocity.z == 0.0)
+        {
             return;
         }
 
@@ -1764,6 +1776,21 @@ fn slide_move_core(
             }
         } else {
             // Classic Q1 / QW / Q2 clip loop.
+            // Guard against re-hitting the exact same plane (`dot > 0.999`) at `fraction == 0`
+            // when `overbounce == 1.0` leaves `-1e-7` float rounding into a non-axial ramp plane
+            // (which otherwise pushes 3 copies of the same normal and zeroes `state.velocity`!).
+            let mut duplicate = false;
+            for p in &planes[..num_planes] {
+                if dot3(tr.plane_normal, *p) > 0.999 {
+                    state.velocity = add3(state.velocity, scale3(tr.plane_normal, 0.05));
+                    duplicate = true;
+                    break;
+                }
+            }
+            if duplicate {
+                continue;
+            }
+
             planes[num_planes] = tr.plane_normal;
             num_planes += 1;
 
@@ -2200,4 +2227,121 @@ fn snap_position(
     }
 
     state.origin = prev_origin;
+}
+
+#[cfg(test)]
+mod slope_ramp_tests {
+    use super::*;
+    use crate::spatial::{BrushSide, PlanarBrush, UnifiedWorld};
+
+    fn build_ramp_world(angle_deg: f32) -> UnifiedWorld {
+        let mut world = UnifiedWorld::new();
+        // Flat starting floor `x in -256..0, z <= 0`.
+        world.add_brush(PlanarBrush::from_aabb(
+            vec3(-512.0, -256.0, -64.0),
+            vec3(2048.0, 256.0, 0.0),
+            ContentMask::SOLID,
+            SurfaceFlags::NONE,
+        ));
+        // Sloped ramp rising from `(0, *, 0)` at `angle_deg` (`normal = [-sin, 0, cos]`, `dot(p, n) <= 0`).
+        let th = angle_deg.to_radians();
+        let nx = -th.sin();
+        let nz = th.cos();
+        let top_x = 1024.0f32;
+        let top_z = top_x * th.tan();
+        let sides = vec![
+            BrushSide {
+                plane: crate::contracts::Plane {
+                    normal: vec3(nx, 0.0, nz),
+                    distance: 0.0,
+                },
+                surface_flags: SurfaceFlags::NONE,
+            },
+            BrushSide {
+                plane: crate::contracts::Plane {
+                    normal: vec3(1.0, 0.0, 0.0),
+                    distance: top_x,
+                },
+                surface_flags: SurfaceFlags::NONE,
+            },
+            BrushSide {
+                plane: crate::contracts::Plane {
+                    normal: vec3(-1.0, 0.0, 0.0),
+                    distance: 0.0,
+                },
+                surface_flags: SurfaceFlags::NONE,
+            },
+            BrushSide {
+                plane: crate::contracts::Plane {
+                    normal: vec3(0.0, 1.0, 0.0),
+                    distance: 256.0,
+                },
+                surface_flags: SurfaceFlags::NONE,
+            },
+            BrushSide {
+                plane: crate::contracts::Plane {
+                    normal: vec3(0.0, -1.0, 0.0),
+                    distance: 256.0,
+                },
+                surface_flags: SurfaceFlags::NONE,
+            },
+            BrushSide {
+                plane: crate::contracts::Plane {
+                    normal: vec3(0.0, 0.0, -1.0),
+                    distance: 64.0,
+                },
+                surface_flags: SurfaceFlags::NONE,
+            },
+        ];
+        world.add_brush(PlanarBrush::from_sides(
+            sides,
+            crate::contracts::Bounds {
+                min: vec3(0.0, -256.0, -64.0),
+                max: vec3(top_x, 256.0, top_z),
+            },
+            ContentMask::SOLID,
+        ));
+        world
+    }
+
+    #[test]
+    fn running_up_ramp_maintains_run_speed_across_all_profiles() {
+        let world = build_ramp_world(28.0);
+        for (label, mut profile, fwd_cmd) in [
+            ("netquake", MoveProfile::netquake(), 320.0),
+            ("quakeworld", MoveProfile::quakeworld(), 320.0),
+            ("q2_classic", MoveProfile::q2_classic(), 300.0),
+            ("q3_arena", MoveProfile::q3_arena(), 127.0),
+        ] {
+            // Use AABB trace on synthetic brush ramp (`UnifiedWorld` planar brushes).
+            profile.trace_shape = CharacterTraceShape::Aabb;
+            let mut st = CharacterState::new(EntityId(1), vec3(-96.0, 0.0, 24.125), &profile);
+            let input = CharacterInput {
+                forward_move: fwd_cmd,
+                right_move: 0.0,
+                up_move: 0.0,
+                view_angles: vec3(0.0, 0.0, 0.0),
+                jump: false,
+                crouch: false,
+                msec: 14,
+            };
+            // Run for 1.5s onto and up the 28-degree ramp.
+            for _ in 0..108 {
+                let _ = step_character(&world, &mut st, &input, &profile);
+            }
+            let horiz_speed =
+                (st.velocity.x * st.velocity.x + st.velocity.y * st.velocity.y).sqrt();
+            assert!(
+                st.origin.x > 220.0 && st.origin.z > 110.0,
+                "{label} failed to climb ramp at run pace: origin={:?}, vel={:?}",
+                st.origin,
+                st.velocity
+            );
+            assert!(
+                horiz_speed >= 220.0,
+                "{label} dropped below walk speed on ramp! horiz_speed={horiz_speed}, vel={:?}",
+                st.velocity
+            );
+        }
+    }
 }

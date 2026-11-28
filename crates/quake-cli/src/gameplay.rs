@@ -3121,6 +3121,10 @@ struct BrushMover {
     shootable: bool,
     /// `PLAT_LOW_TRIGGER` (`spawnflags & 1` on `func_plat`).
     plat_low_trigger: bool,
+    /// `DOOR_DONT_LINK` (`spawnflags & 4` on Q1 `func_door`).
+    dont_link: bool,
+    /// Explicit Q2/Q3 `"team"` slave grouping key.
+    team: Option<String>,
     /// `LinkDoors` group id so paired double/quad doors open together.
     link_group: Option<usize>,
     /// Previous frame offset for carrying player on moving plats & trains.
@@ -3128,6 +3132,7 @@ struct BrushMover {
     message: Option<String>,
     killtarget: Option<String>,
     delay: f32,
+    sounds: i32,
     speed: f32,
     wait: f32,
     progress: f32,
@@ -3140,11 +3145,14 @@ struct BrushMover {
     required_key: KeyFlags,
     locked_cooldown: f32,
     health: i32,
+    max_health: i32,
     dmg: i32,
     train_target: Option<String>,
     train_offset: [f32; 3],
     train_wait: f32,
     train_active: bool,
+    train_toggle: bool,
+    train_finished: bool,
     secret_stage: u8,
     secret_back_delta: [f32; 3],
     secret_slide_delta: [f32; 3],
@@ -3250,6 +3258,8 @@ struct PathCorner {
 struct TriggerCounter {
     targetname: String,
     target: Option<String>,
+    killtarget: Option<String>,
+    delay: f32,
     remaining: i32,
     nomessage: bool,
     fired: bool,
@@ -3259,8 +3269,20 @@ struct TriggerCounter {
 struct TriggerRelay {
     targetname: String,
     target: Option<String>,
+    killtarget: Option<String>,
     delay: f32,
+    sounds: i32,
     message: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct FuncTimer {
+    targetname: Option<String>,
+    target: String,
+    wait: f32,
+    random: f32,
+    active: bool,
+    next_fire: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -3866,9 +3888,11 @@ pub struct LevelGameplay {
     path_corners: HashMap<String, PathCorner>,
     counters: Vec<TriggerCounter>,
     relays: Vec<TriggerRelay>,
+    timers: Vec<FuncTimer>,
     key_triggers: Vec<TriggerKey>,
     target_explosions: Vec<TargetExplosion>,
     pending_delayed_targets: Vec<(f32, String)>,
+    pending_delayed_kills: Vec<(f32, String)>,
     pending_explosions: Vec<(f32, [f32; 3], i32)>,
     lasers: Vec<TargetLaser>,
     speakers: Vec<TargetSpeaker>,
@@ -4291,6 +4315,7 @@ impl LevelGameplay {
         let mut crosslevel_targets: Vec<(u32, String, f32)> = Vec::new();
         let mut fireball_spawners: Vec<([f32; 3], f32, f32)> = Vec::new();
         let mut spike_shooters: Vec<SpikeShooterEntry> = Vec::new();
+        let mut timers: Vec<FuncTimer> = Vec::new();
         #[allow(clippy::type_complexity)]
         let mut teleporttrain: Option<(
             [f32; 3],
@@ -4691,11 +4716,11 @@ impl LevelGameplay {
 
                 if classname == "path_corner" {
                     if let Some(tn) = &targetname {
+                        // Preserve negative `wait = -1.0` (`plats.qc:237` permanent stop, e.g. `e1m2` `t64` & `t68`!).
                         let wait = quake_formats::q1_entity_value(ent, "wait")
                             .or_else(|| quake_formats::q1_entity_value(ent, "delay"))
                             .and_then(|s| s.trim().parse::<f32>().ok())
-                            .unwrap_or(0.0)
-                            .max(0.0);
+                            .unwrap_or(0.0);
                         path_corners.insert(
                             tn.clone(),
                             PathCorner {
@@ -4705,6 +4730,32 @@ impl LevelGameplay {
                             },
                         );
                     }
+                } else if classname == "func_timer" || classname == "trigger_timer" {
+                    if let Some(tgt) = &target {
+                        let wait = quake_formats::q1_entity_value(ent, "wait")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(1.0)
+                            .max(0.05);
+                        let random = quake_formats::q1_entity_value(ent, "random")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                            .max(0.0);
+                        let pausetime = quake_formats::q1_entity_value(ent, "pausetime")
+                            .or_else(|| quake_formats::q1_entity_value(ent, "delay"))
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                            .max(0.0);
+                        let active = (spawnflags & 1) != 0 || targetname.is_none();
+                        timers.push(FuncTimer {
+                            targetname: targetname.clone(),
+                            target: tgt.clone(),
+                            wait,
+                            random,
+                            active,
+                            next_fire: if pausetime > 0.0 { pausetime } else { wait },
+                        });
+                    }
+                    continue;
                 } else if classname == "func_exploder" {
                     if let Some(tn) = &targetname {
                         let delay = quake_formats::q1_entity_value(ent, "delay")
@@ -4737,34 +4788,54 @@ impl LevelGameplay {
                     };
                     spike_shooters.push((targetname.clone(), origin, dir, sf_code, 0.0, 0.0));
                     continue;
-                } else if classname == "trigger_counter" {
+                } else if classname == "trigger_counter" || classname == "func_counter" {
                     if let Some(tn) = &targetname {
                         let count = quake_formats::q1_entity_value(ent, "count")
                             .and_then(|s| s.trim().parse::<i32>().ok())
                             .unwrap_or(2)
                             .max(1);
+                        let killtarget = quake_formats::q1_entity_value(ent, "killtarget")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let delay = quake_formats::q1_entity_value(ent, "delay")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                            .max(0.0);
                         counters.push(TriggerCounter {
                             targetname: tn.clone(),
                             target: target.clone(),
+                            killtarget,
+                            delay,
                             remaining: count,
                             nomessage: (spawnflags & 1) != 0,
                             fired: false,
                         });
                     }
                     continue;
-                } else if classname == "trigger_relay" {
+                } else if classname == "trigger_relay"
+                    || classname == "trigger_coop_relay"
+                    || classname == "trigger_health_relay"
+                {
                     if let Some(tn) = &targetname {
                         let delay = quake_formats::q1_entity_value(ent, "delay")
                             .and_then(|s| s.trim().parse::<f32>().ok())
                             .unwrap_or(0.0)
                             .max(0.0);
-                        let message = quake_formats::q1_entity_value(ent, "message")
+                        let killtarget = quake_formats::q1_entity_value(ent, "killtarget")
                             .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let sounds = quake_formats::q1_entity_value(ent, "sounds")
+                            .and_then(|s| s.trim().parse::<i32>().ok())
+                            .unwrap_or(0);
+                        let message = quake_formats::q1_entity_value(ent, "message")
+                            .map(|s| s.replace("\\n", "\n").trim().to_string())
                             .filter(|s| !s.is_empty());
                         relays.push(TriggerRelay {
                             targetname: tn.clone(),
                             target: target.clone(),
+                            killtarget,
                             delay,
+                            sounds,
                             message,
                         });
                     }
@@ -5094,7 +5165,10 @@ impl LevelGameplay {
                         });
                     }
                     continue;
-                } else if classname == "trap_spikeshooter" || classname == "trap_shooter" {
+                } else if classname == "trap_spikeshooter"
+                    || classname == "trap_shooter"
+                    || classname == "trap_lightningshooter"
+                {
                     let dir = movedir_from_angle(angle);
                     let wait = quake_formats::q1_entity_value(ent, "wait")
                         .and_then(|s| s.trim().parse::<f32>().ok())
@@ -5104,11 +5178,18 @@ impl LevelGameplay {
                     } else {
                         0.0
                     };
+                    // Mask out high skill-inhibit bits (`256/512/1024/2048`, e.g. `e1m2` `spawnflags = 1024` & `769`)
+                    // so only `SPAWNFLAG_SUPERSPIKE (1)` & `SPAWNFLAG_LASER (2)` are stored!
+                    let trap_sf = if classname == "trap_lightningshooter" {
+                        2
+                    } else {
+                        spawnflags & 3
+                    };
                     spike_shooters.push((
                         targetname.clone(),
                         origin,
                         dir,
-                        spawnflags,
+                        trap_sf,
                         periodic,
                         periodic,
                     ));
@@ -5406,6 +5487,12 @@ impl LevelGameplay {
                                     .and_then(|s| s.trim().parse::<f32>().ok())
                                     .unwrap_or(0.0)
                                     .max(0.0);
+                                let ent_sounds = quake_formats::q1_entity_value(ent, "sounds")
+                                    .and_then(|s| s.trim().parse::<i32>().ok())
+                                    .unwrap_or(if classname.contains("button") { 0 } else { 1 });
+                                let ent_team = quake_formats::q1_entity_value(ent, "team")
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty());
                                 let mut dmg = quake_formats::q1_entity_value(ent, "dmg")
                                     .and_then(|s| s.trim().parse::<i32>().ok())
                                     .unwrap_or(if classname == "func_explosive" {
@@ -5421,6 +5508,7 @@ impl LevelGameplay {
                                 let mut start_open = false;
                                 let mut toggle = false;
                                 let mut plat_low_trigger = false;
+                                let mut dont_link = false;
                                 let mut rot_distance =
                                     quake_formats::q1_entity_value(ent, "distance")
                                         .and_then(|s| s.trim().parse::<f32>().ok())
@@ -5518,7 +5606,10 @@ impl LevelGameplay {
                                             // Authentic `doors.qc:456`: key doors stay permanently open once unlocked!
                                             wait = -1.0;
                                         }
-                                        // Authentic `doors.qc` / `g_func.c` `DOOR_START_OPEN` (1) & `DOOR_TOGGLE` (32)!
+                                        // Authentic `doors.qc:323` (`DOOR_DONT_LINK = 4`), `DOOR_START_OPEN` (1), & `DOOR_TOGGLE` (32)!
+                                        if map_family == GameFamily::Q1 {
+                                            dont_link = (spawnflags & 4) != 0;
+                                        }
                                         start_open = (spawnflags & 1) != 0;
                                         toggle = (spawnflags & 32) != 0;
                                         if start_open {
@@ -5539,11 +5630,12 @@ impl LevelGameplay {
                                             [dir[0] * dist, dir[1] * dist, dir[2] * dist],
                                             true,
                                         )
-                                    } else if classname == "func_train" {
+                                    } else if classname.starts_with("func_train") {
                                         (MoverKind::Train, [0.0; 3], true)
                                     } else if classname == "func_explosive"
                                         || classname == "func_explode"
-                                        || classname == "func_breakable"
+                                        || classname == "func_explobox"
+                                        || classname.starts_with("func_breakable")
                                     {
                                         if raw_health.is_none() {
                                             health = if classname == "func_explode" {
@@ -5598,9 +5690,15 @@ impl LevelGameplay {
                                             true,
                                         )
                                     } else if classname == "func_bobbing"
+                                        || classname == "func_bob"
+                                        || classname == "func_bobbingwater"
                                         || classname == "func_pendulum"
                                     {
-                                        (MoverKind::Bobbing, [0.0; 3], true)
+                                        (
+                                            MoverKind::Bobbing,
+                                            [0.0; 3],
+                                            classname != "func_bobbingwater",
+                                        )
                                     } else if classname == "func_episodegate" {
                                         // Authentic Q1 `func_episodegate` (`misc.qc`): solid/visible ONLY when player has matching episode sigil!
                                         (MoverKind::Static, [0.0; 3], false)
@@ -5643,7 +5741,11 @@ impl LevelGameplay {
                                     solid = false;
                                 }
                                 let train_active = kind == MoverKind::Train
-                                    && (targetname.is_none() || (spawnflags & 1) != 0);
+                                    && (targetname.is_none()
+                                        || (map_family == GameFamily::Q2 && (spawnflags & 1) != 0));
+                                let train_toggle = kind == MoverKind::Train
+                                    && map_family == GameFamily::Q2
+                                    && (spawnflags & 2) != 0;
                                 let init_offset = if start_open { move_delta } else { [0.0; 3] };
 
                                 movers.push(BrushMover {
@@ -5657,11 +5759,14 @@ impl LevelGameplay {
                                     toggle,
                                     shootable,
                                     plat_low_trigger,
+                                    dont_link,
+                                    team: ent_team,
                                     link_group: None,
                                     prev_offset: init_offset,
                                     message: ent_message,
                                     killtarget: ent_killtarget,
                                     delay: ent_delay,
+                                    sounds: ent_sounds,
                                     speed: speed.max(20.0),
                                     wait,
                                     progress: 0.0,
@@ -5674,6 +5779,7 @@ impl LevelGameplay {
                                     required_key,
                                     locked_cooldown: 0.0,
                                     health,
+                                    max_health: health,
                                     dmg,
                                     train_target: if kind == MoverKind::Train {
                                         target
@@ -5683,6 +5789,8 @@ impl LevelGameplay {
                                     train_offset: [0.0; 3],
                                     train_wait: 0.0,
                                     train_active,
+                                    train_toggle,
+                                    train_finished: false,
                                     secret_stage: 0,
                                     secret_back_delta,
                                     secret_slide_delta,
@@ -5987,50 +6095,97 @@ impl LevelGameplay {
                 }
             }
         }
-        // Authentic `LinkDoors` (`doors.qc`): link touching `func_door` brushes with matching `targetname`
-        // so double/quad doors (e.g. `e1m1` `*1`+`*2`, `*5`+`*6`, Q2 `base1` `*32`+`*33`) open together!
+        // Authentic `LinkDoors` (`doors.qc:316-391` & `g_func.c:1035-1074`):
+        // Link touching `func_door` brushes (unless `DOOR_DONT_LINK` is set or explicit `"team"` keys mismatch)
+        // EVEN WHEN only ONE half carries `targetname`, `health`, `items`, or `message` (e.g. `e1m2` `*49`+`*50`,
+        // `*15`+`*19`, `*33`+`*34`), and propagate master door `targetname` / `shootable` / `required_key` / `message`
+        // across all linked halves so remote triggers open BOTH halves and neither half auto-opens prematurely!
         let mut next_group = 0usize;
         for i in 0..movers.len() {
-            if movers[i].kind != MoverKind::Door || movers[i].link_group.is_some() {
+            if movers[i].kind != MoverKind::Door
+                || movers[i].link_group.is_some()
+                || movers[i].dont_link
+            {
                 continue;
             }
             let group_id = next_group;
             next_group += 1;
             movers[i].link_group = Some(group_id);
+            let mut members = vec![i];
             let mut stack = vec![i];
             while let Some(cur) = stack.pop() {
                 let (cmn, cmx) = movers[cur].world_bounds(0.0);
-                let c_tn = movers[cur].targetname.clone();
-                for j in 0..movers.len() {
+                let c_team = movers[cur].team.clone();
+                let c_start_open = movers[cur].start_open;
+                for (j, mj) in movers.iter_mut().enumerate() {
                     if j == cur
-                        || movers[j].kind != MoverKind::Door
-                        || movers[j].link_group.is_some()
-                        || movers[j].targetname != c_tn
+                        || mj.kind != MoverKind::Door
+                        || mj.link_group.is_some()
+                        || mj.dont_link
+                        || mj.start_open != c_start_open
                     {
                         continue;
                     }
-                    let (jmn, jmx) = movers[j].world_bounds(0.0);
+                    let same_explicit_team = match (&c_team, &mj.team) {
+                        (Some(ta), Some(tb)) if ta != tb => continue,
+                        (Some(ta), Some(tb)) if ta == tb => true,
+                        _ => false,
+                    };
+                    let (jmn, jmx) = mj.world_bounds(0.0);
                     let touches = cmn[0] <= jmx[0] + 2.0
                         && cmx[0] >= jmn[0] - 2.0
                         && cmn[1] <= jmx[1] + 2.0
                         && cmx[1] >= jmn[1] - 2.0
                         && cmn[2] <= jmx[2] + 2.0
                         && cmx[2] >= jmn[2] - 2.0;
-                    if touches {
-                        movers[j].link_group = Some(group_id);
-                        // Propagate required key & message across paired door halves.
-                        if movers[j].required_key.is_empty() && !movers[cur].required_key.is_empty()
-                        {
-                            movers[j].required_key = movers[cur].required_key;
-                        } else if movers[cur].required_key.is_empty()
-                            && !movers[j].required_key.is_empty()
-                        {
-                            movers[cur].required_key = movers[j].required_key;
-                        }
-                        if movers[j].message.is_none() && movers[cur].message.is_some() {
-                            movers[j].message = movers[cur].message.clone();
-                        }
+                    if same_explicit_team || touches {
+                        mj.link_group = Some(group_id);
+                        members.push(j);
                         stack.push(j);
+                    }
+                }
+            }
+            if members.len() > 1 {
+                let grp_tn = members
+                    .iter()
+                    .find_map(|&idx| movers[idx].targetname.clone());
+                let grp_msg = members.iter().find_map(|&idx| movers[idx].message.clone());
+                let mut grp_key = KeyFlags::NONE;
+                let mut grp_shootable = false;
+                let mut grp_max_hp = 0i32;
+                let mut grp_toggle = false;
+                let mut grp_wait: Option<f32> = None;
+                for &idx in &members {
+                    grp_key |= movers[idx].required_key;
+                    if movers[idx].shootable {
+                        grp_shootable = true;
+                        grp_max_hp = grp_max_hp.max(movers[idx].max_health);
+                    }
+                    if movers[idx].toggle {
+                        grp_toggle = true;
+                    }
+                    if movers[idx].wait < 0.0 {
+                        grp_wait = Some(-1.0);
+                    }
+                }
+                for &idx in &members {
+                    if movers[idx].targetname.is_none() {
+                        movers[idx].targetname = grp_tn.clone();
+                    }
+                    if movers[idx].message.is_none() {
+                        movers[idx].message = grp_msg.clone();
+                    }
+                    movers[idx].required_key |= grp_key;
+                    if grp_shootable && !movers[idx].shootable {
+                        movers[idx].shootable = true;
+                        movers[idx].health = grp_max_hp.max(1);
+                        movers[idx].max_health = grp_max_hp.max(1);
+                    }
+                    if grp_toggle {
+                        movers[idx].toggle = true;
+                    }
+                    if let Some(w) = grp_wait {
+                        movers[idx].wait = w;
                     }
                 }
             }
@@ -6553,9 +6708,11 @@ impl LevelGameplay {
             path_corners,
             counters,
             relays,
+            timers,
             key_triggers,
             target_explosions,
             pending_delayed_targets: always_targets,
+            pending_delayed_kills: Vec::new(),
             pending_explosions: Vec::new(),
             lasers,
             speakers,
@@ -9708,10 +9865,10 @@ impl LevelGameplay {
         if spec.name != "MACHINEGUN" {
             self.q2_machinegun_shots = 0;
         }
-        // CRITICAL AIMING PARITY: Snapshot exact crosshair aim (`player.view_pitch()`, `player.eye_origin()`)
-        // BEFORE applying recoil punch (`notify_weapon_fired`) so every shot hits EXACTLY where the crosshair
-        // is pointing when the trigger is pulled (never offset by same-frame recoil or ignored damage kick!).
-        let aim_pitch = player.view_pitch();
+        // Authentic `weapons.qc:makevectors(self.v_angle)` & `p_weapon.c:AngleVectors(client->v_angle, ...)`:
+        // fire along the player's true aim angle `player.pitch` (`v_angle`), NOT `player.view_pitch()`
+        // (`v_angle + punchangle + bob`), so temporary view punch never bends weapon trajectories upward!
+        let aim_pitch = player.pitch.clamp(-89.0, 89.0);
         let eye = player.eye_origin();
         let axis = quake_core::math::angles_to_axis(Vec3 {
             x: aim_pitch,
@@ -10906,6 +11063,8 @@ impl LevelGameplay {
             spec.melee_range.unwrap_or(8192.0)
         };
         let mut hit_targets: Vec<String> = Vec::new();
+        let mut hit_delayed_targets: Vec<(f32, String)> = Vec::new();
+        let mut hit_killtargets: Vec<String> = Vec::new();
         let mut destroyed_explosives: Vec<([f32; 3], i32, Option<String>)> = Vec::new();
         // Authentic `AddMultiDamage` / `ApplyMultiDamage` (`weapons.qc`): accumulate multi-pellet
         // damage per enemy so Quad SSG kills Q1 Zombies in one hit & shotguns trigger pain flinch!
@@ -10963,6 +11122,12 @@ impl LevelGameplay {
             let mut hit_something = world_hit.fraction < 0.999;
 
             // Check shootable buttons, shootable doors, secret doors (`func_door_secret`), and destructible `func_explosive` brushes.
+            // Measure distance from `trace_origin` (matching `world_hit`), with crosshair `eye` fallback adjusted by
+            // `origin_fwd_off` so close-range shots on recessed switches (`e1m1` `*40`) NEVER fail `d <= max_dist + 4.0`!
+            let origin_fwd_off = ((trace_origin[0] - eye[0]) * pdir[0]
+                + (trace_origin[1] - eye[1]) * pdir[1]
+                + (trace_origin[2] - eye[2]) * pdir[2])
+                .max(0.0);
             let mut linked_group_hit: Option<usize> = None;
             for m in &mut self.movers {
                 if !m.visible {
@@ -10982,58 +11147,97 @@ impl LevelGameplay {
                     continue;
                 }
                 let (mn, mx) = m.world_bounds(self.time);
-                if let Some(d) = ray_aabb_distance(eye, pdir, mn, mx) {
+                let hit_d = ray_aabb_distance(trace_origin, pdir, mn, mx).or_else(|| {
+                    ray_aabb_distance(eye, pdir, mn, mx).map(|de| (de - origin_fwd_off).max(0.0))
+                });
+                if let Some(d) = hit_d {
                     if d <= max_dist + 4.0 {
                         max_dist = d;
                         impact_pos = [
-                            eye[0] + pdir[0] * d,
-                            eye[1] + pdir[1] * d,
-                            eye[2] + pdir[2] * d,
+                            trace_origin[0] + pdir[0] * d,
+                            trace_origin[1] + pdir[1] * d,
+                            trace_origin[2] + pdir[2] * d,
                         ];
                         impact_normal = [-pdir[0], -pdir[1], -pdir[2]];
                         hit_something = true;
                         if shootable_button {
-                            m.state = MoverState::Opening;
-                            if let Some(msg) = &m.message {
-                                self.pending_banner = Some(msg.clone());
+                            m.health -= per_pellet_dmg;
+                            if m.health <= 0 {
+                                m.health = m.max_health.max(1);
+                                m.state = MoverState::Opening;
+                                m.alt_frame = true;
+                                if let Some(msg) = &m.message {
+                                    self.pending_banner = Some(msg.clone());
+                                }
+                                if let Some(kt) = &m.killtarget {
+                                    hit_killtargets.push(kt.clone());
+                                }
+                                if let Some(tgt) = &m.target {
+                                    if m.delay > 0.0 {
+                                        hit_delayed_targets.push((m.delay, tgt.clone()));
+                                    } else {
+                                        hit_targets.push(tgt.clone());
+                                    }
+                                }
+                                if let Some(snd) = button_sound_for(self.map_family, m.sounds) {
+                                    self.pending_sounds.push(GameplaySoundEvent::world(
+                                        SoundBank::Map,
+                                        snd,
+                                        m.center(self.time),
+                                        2,
+                                        None,
+                                        0.85,
+                                    ));
+                                }
                             }
-                            if let Some(tgt) = &m.target {
-                                hit_targets.push(tgt.clone());
-                            }
-                            self.pending_sounds.push(GameplaySoundEvent::world(
-                                SoundBank::Map,
-                                button_sound(self.map_family),
-                                m.center(self.time),
-                                0,
-                                None,
-                                0.8,
-                            ));
                         } else if shootable_door {
-                            m.state = MoverState::Opening;
-                            linked_group_hit = m.link_group;
-                            if let Some(tgt) = &m.target {
-                                hit_targets.push(tgt.clone());
+                            m.health -= per_pellet_dmg;
+                            if m.health <= 0 {
+                                m.health = m.max_health.max(1);
+                                m.state = MoverState::Opening;
+                                m.message = None;
+                                linked_group_hit = m.link_group;
+                                if let Some(kt) = &m.killtarget {
+                                    hit_killtargets.push(kt.clone());
+                                }
+                                if let Some(tgt) = &m.target {
+                                    if m.delay > 0.0 {
+                                        hit_delayed_targets.push((m.delay, tgt.clone()));
+                                    } else {
+                                        hit_targets.push(tgt.clone());
+                                    }
+                                }
+                                if let Some(snd) = door_sound_for(self.map_family, m.sounds) {
+                                    self.pending_sounds.push(GameplaySoundEvent::world(
+                                        SoundBank::Map,
+                                        snd,
+                                        m.center(self.time),
+                                        2,
+                                        None,
+                                        0.8,
+                                    ));
+                                }
                             }
-                            self.pending_sounds.push(GameplaySoundEvent::world(
-                                SoundBank::Map,
-                                door_sound(self.map_family),
-                                m.center(self.time),
-                                0,
-                                None,
-                                0.8,
-                            ));
                         } else if shootable_secret {
                             m.secret_stage = 1;
+                            m.message = None;
+                            if let Some(kt) = &m.killtarget {
+                                hit_killtargets.push(kt.clone());
+                            }
                             if let Some(tgt) = &m.target {
-                                hit_targets.push(tgt.clone());
+                                if m.delay > 0.0 {
+                                    hit_delayed_targets.push((m.delay, tgt.clone()));
+                                } else {
+                                    hit_targets.push(tgt.clone());
+                                }
                             }
                             self.pending_sounds.push(GameplaySoundEvent::world(
                                 SoundBank::Map,
-                                door_sound(self.map_family),
+                                secret_door_sound_for(self.map_family, m.sounds),
                                 m.center(self.time),
-                                0,
+                                2,
                                 None,
-                                0.8,
+                                0.85,
                             ));
                         } else if shootable_explosive {
                             m.health -= per_pellet_dmg;
@@ -11041,6 +11245,9 @@ impl LevelGameplay {
                             if m.health <= 0 {
                                 m.visible = false;
                                 m.solid = false;
+                                if let Some(kt) = &m.killtarget {
+                                    hit_killtargets.push(kt.clone());
+                                }
                                 destroyed_explosives.push((
                                     m.center(self.time),
                                     m.dmg,
@@ -11054,8 +11261,11 @@ impl LevelGameplay {
             }
             if let Some(grp) = linked_group_hit {
                 for m in &mut self.movers {
-                    if m.link_group == Some(grp) && m.state == MoverState::Closed {
-                        m.state = MoverState::Opening;
+                    if m.link_group == Some(grp) {
+                        m.message = None;
+                        if m.state == MoverState::Closed {
+                            m.state = MoverState::Opening;
+                        }
                     }
                 }
             }
@@ -11064,15 +11274,40 @@ impl LevelGameplay {
                 if !tr.enabled || tr.health <= 0 || tr.cooldown > 0.0 {
                     continue;
                 }
-                if let Some(d) = ray_aabb_distance(eye, pdir, tr.mins, tr.maxs) {
-                    if d <= max_dist + 4.0 {
+                let hit_d = ray_aabb_distance(trace_origin, pdir, tr.mins, tr.maxs).or_else(|| {
+                    ray_aabb_distance(eye, pdir, tr.mins, tr.maxs)
+                        .map(|de| (de - origin_fwd_off).max(0.0))
+                });
+                if let Some(d) = hit_d {
+                    if d <= max_dist + 8.0 {
                         tr.health -= per_pellet_dmg;
                         if tr.health <= 0 {
                             if let Some(msg) = &tr.message {
                                 self.pending_banner = Some(msg.clone());
                             }
+                            let tr_snd = match tr.sounds {
+                                1 => Some("misc/secret.wav"),
+                                2 => Some("misc/talk.wav"),
+                                3 => Some("misc/trigger1.wav"),
+                                _ => None,
+                            };
+                            if let Some(snd) = tr_snd {
+                                self.pending_sounds.push(GameplaySoundEvent::local(
+                                    SoundBank::Map,
+                                    snd,
+                                    0,
+                                    0.8,
+                                ));
+                            }
+                            if let Some(kt) = &tr.killtarget {
+                                hit_killtargets.push(kt.clone());
+                            }
                             if !tr.target.is_empty() {
-                                hit_targets.push(tr.target.clone());
+                                if tr.delay > 0.0 {
+                                    hit_delayed_targets.push((tr.delay, tr.target.clone()));
+                                } else {
+                                    hit_targets.push(tr.target.clone());
+                                }
                             }
                             if tr.wait < 0.0 {
                                 tr.enabled = false;
@@ -11112,7 +11347,7 @@ impl LevelGameplay {
                         enemy.origin[1] + enemy.maxs[1],
                         enemy.origin[2] + max_z,
                     ];
-                    if let Some(d) = ray_aabb_distance(eye, pdir, mn, mx) {
+                    if let Some(d) = ray_aabb_distance(trace_origin, pdir, mn, mx) {
                         if d <= max_dist {
                             pierced.push((idx, d));
                         }
@@ -11595,6 +11830,12 @@ impl LevelGameplay {
             if let Some(tgt) = exp_target {
                 hit_targets.push(tgt);
             }
+        }
+        for kt in hit_killtargets {
+            self.kill_target(&kt);
+        }
+        for (d, tgt) in hit_delayed_targets {
+            self.pending_delayed_targets.push((d, tgt));
         }
         for tgt in hit_targets {
             self.activate_target(&tgt);
@@ -12194,6 +12435,10 @@ impl LevelGameplay {
                 self.q3_medal_banner = None;
             }
         }
+        // Reset Q2 SP Machinegun progressive kick counter once firing stops (`p_weapon.c:1218`).
+        if player.fire_cooldown <= 0.0 && player.fire_anim_timer <= 0.0 {
+            self.q2_machinegun_shots = 0;
+        }
         // Apply worldspawn custom gravity (e.g. Q1 `e1m8.bsp` `gravity = 100`) & Rogue Anti-Grav Belt (`0.25g`).
         let base_grav = self.world_gravity.unwrap_or(800.0);
         player.spec.gravity = if self.antigrav_timer > 0.0 {
@@ -12290,9 +12535,9 @@ impl LevelGameplay {
                         SoundBank::Map,
                         fire_snd,
                         *pos,
-                        0,
+                        2, // CHAN_VOICE (`misc.qc:302,307`)
                         None,
-                        0.8,
+                        0.95,
                     ));
                     spawned_traps.push(ActiveProjectile {
                         origin: *pos,
@@ -12393,7 +12638,38 @@ impl LevelGameplay {
         self.particles.step(dt);
         self.decals.step(dt);
 
-        // Step delayed relay targets and delayed `target_explosion` charges.
+        // Step `func_timer` / `trigger_timer` periodic target emitters (`g_func.c:func_timer_think`).
+        let mut timer_targets: Vec<String> = Vec::new();
+        for tmr in &mut self.timers {
+            if !tmr.active {
+                continue;
+            }
+            tmr.next_fire -= dt;
+            if tmr.next_fire <= 0.0 {
+                self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let crand = ((self.rng >> 8) as f32 / 8_388_608.0) - 1.0;
+                tmr.next_fire = (tmr.wait + crand * tmr.random).max(0.05);
+                timer_targets.push(tmr.target.clone());
+            }
+        }
+        for tgt in timer_targets {
+            self.activate_target(&tgt);
+        }
+
+        // Step delayed relay targets, delayed `killtarget`s, and delayed `target_explosion` charges.
+        let mut ready_kills: Vec<String> = Vec::new();
+        self.pending_delayed_kills.retain_mut(|(rem, kt)| {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                ready_kills.push(kt.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for kt in ready_kills {
+            self.kill_target(&kt);
+        }
         let mut ready_targets: Vec<String> = Vec::new();
         self.pending_delayed_targets.retain_mut(|(rem, tgt)| {
             *rem -= dt;
@@ -12849,21 +13125,21 @@ impl LevelGameplay {
                     sf_v if (sf_v & 2) != 0 => 90.0,
                     _ => 0.0,
                 };
-                if *sf < 100 {
-                    let fire_snd = if (*sf & 2) != 0 {
-                        "enforcer/enfire.wav"
-                    } else {
-                        "weapons/spike2.wav"
-                    };
-                    self.pending_sounds.push(GameplaySoundEvent::world(
-                        SoundBank::Map,
-                        fire_snd,
-                        *pos,
-                        0,
-                        None,
-                        0.8,
-                    ));
-                }
+                let fire_snd = match *sf {
+                    101 => "sound/weapons/rocket/rocklf1a.wav",
+                    102 => "sound/weapons/plasma/laserg.wav",
+                    103 => "sound/weapons/grenade/grenlf1a.wav",
+                    sf_v if (sf_v & 2) != 0 => "enforcer/enfire.wav",
+                    _ => "weapons/spike2.wav",
+                };
+                self.pending_sounds.push(GameplaySoundEvent::world(
+                    SoundBank::Map,
+                    fire_snd,
+                    *pos,
+                    2, // CHAN_VOICE (`misc.qc:302,307` & `g_misc.c:Use_Shooter`)
+                    None,
+                    0.95,
+                ));
                 trap_shots.push(ActiveProjectile {
                     origin: *pos,
                     velocity: [dir[0] * spd, dir[1] * spd, dir[2] * spd],
@@ -12995,7 +13271,20 @@ impl LevelGameplay {
         }
         let mut forward_now: Vec<String> = Vec::new();
         let mut kill_now: Vec<String> = Vec::new();
-        // Enable targeted teleporters or fire targeted `notouch` triggers (`triggers.qc`).
+        // Toggle any matching `func_timer` (`g_func.c:func_timer_use`).
+        for tmr in &mut self.timers {
+            if tmr.targetname.as_deref() == Some(target_name) {
+                tmr.active = !tmr.active;
+                if tmr.active {
+                    tmr.next_fire = 0.0;
+                }
+            }
+        }
+        // Enable targeted teleporters or fire targeted `trigger_multiple`/`trigger_once`/`trigger_secret`
+        // (`triggers.qc:69-73` `multi_use` & `g_trigger.c:103-128` `Use_Multi` / `trigger_enable`):
+        // - If the trigger started disabled (Q2 `TRIGGERED`), enable it on first `use`.
+        // - Otherwise fire `multi_trigger()` EVEN WHEN `tr.notouch` is `false` (essential for `e1m2` `*20`
+        //   `delay = 4.7 -> t73` and 580+ Q1 timed `trigger_once`/`trigger_multiple` relays across id1/expansions!).
         for tr in &mut self.triggers {
             if tr.targetname.as_deref() != Some(target_name) {
                 continue;
@@ -13004,14 +13293,33 @@ impl LevelGameplay {
                 TriggerKind::Teleport => {
                     tr.enabled = true;
                 }
-                TriggerKind::ActivateTarget if tr.notouch || !tr.enabled => {
-                    tr.enabled = true;
-                    if tr.notouch && !tr.triggered_once {
+                TriggerKind::ActivateTarget => {
+                    if !tr.enabled && !tr.triggered_once {
+                        tr.enabled = true;
+                    } else if tr.enabled && !tr.triggered_once && tr.cooldown <= 0.0 {
                         if let Some(msg) = &tr.message {
                             self.pending_banner = Some(msg.clone());
                         }
+                        let tr_snd = match tr.sounds {
+                            1 => Some("misc/secret.wav"),
+                            2 => Some("misc/talk.wav"),
+                            3 => Some("misc/trigger1.wav"),
+                            _ => None,
+                        };
+                        if let Some(snd) = tr_snd {
+                            self.pending_sounds.push(GameplaySoundEvent::local(
+                                SoundBank::Map,
+                                snd,
+                                0,
+                                0.75,
+                            ));
+                        }
                         if let Some(kt) = &tr.killtarget {
-                            kill_now.push(kt.clone());
+                            if tr.delay > 0.0 {
+                                self.pending_delayed_kills.push((tr.delay, kt.clone()));
+                            } else {
+                                kill_now.push(kt.clone());
+                            }
                         }
                         if !tr.target.is_empty() {
                             if tr.delay > 0.0 {
@@ -13028,6 +13336,49 @@ impl LevelGameplay {
                             tr.cooldown = tr.wait.max(0.2);
                         }
                     }
+                }
+                TriggerKind::Secret => {
+                    if !tr.triggered_once {
+                        tr.triggered_once = true;
+                        tr.enabled = false;
+                        self.secrets_found += 1;
+                        self.pickup_flash = 0.35;
+                        let banner = tr.message.clone().unwrap_or_else(|| {
+                            format!(
+                                "YOU FOUND A SECRET AREA! ({}/{})",
+                                self.secrets_found,
+                                self.total_secrets.max(self.secrets_found)
+                            )
+                        });
+                        self.pending_banner = Some(banner);
+                        self.pending_sounds.push(GameplaySoundEvent::local(
+                            SoundBank::Map,
+                            match self.map_family {
+                                GameFamily::Q1 | GameFamily::Q2 => "misc/secret.wav",
+                                GameFamily::Q3 => "sound/items/protect.wav",
+                            },
+                            3,
+                            0.85,
+                        ));
+                        if let Some(kt) = &tr.killtarget {
+                            if tr.delay > 0.0 {
+                                self.pending_delayed_kills.push((tr.delay, kt.clone()));
+                            } else {
+                                kill_now.push(kt.clone());
+                            }
+                        }
+                        if !tr.target.is_empty() {
+                            if tr.delay > 0.0 {
+                                self.pending_delayed_targets
+                                    .push((tr.delay, tr.target.clone()));
+                            } else {
+                                forward_now.push(tr.target.clone());
+                            }
+                        }
+                    }
+                }
+                TriggerKind::Hurt(_) if self.map_family == GameFamily::Q2 => {
+                    tr.enabled = !tr.enabled;
                 }
                 _ => {
                     tr.enabled = true;
@@ -13055,8 +13406,19 @@ impl LevelGameplay {
                 if !c.nomessage {
                     self.pending_banner = Some("Sequence completed!".to_string());
                 }
+                if let Some(kt) = &c.killtarget {
+                    if c.delay > 0.0 {
+                        self.pending_delayed_kills.push((c.delay, kt.clone()));
+                    } else {
+                        kill_now.push(kt.clone());
+                    }
+                }
                 if let Some(tgt) = &c.target {
-                    forward_now.push(tgt.clone());
+                    if c.delay > 0.0 {
+                        self.pending_delayed_targets.push((c.delay, tgt.clone()));
+                    } else {
+                        forward_now.push(tgt.clone());
+                    }
                 }
             }
         }
@@ -13067,6 +13429,23 @@ impl LevelGameplay {
             }
             if let Some(msg) = &r.message {
                 self.pending_banner = Some(msg.clone());
+            }
+            let r_snd = match r.sounds {
+                1 => Some("misc/secret.wav"),
+                2 => Some("misc/talk.wav"),
+                3 => Some("misc/trigger1.wav"),
+                _ => None,
+            };
+            if let Some(snd) = r_snd {
+                self.pending_sounds
+                    .push(GameplaySoundEvent::local(SoundBank::Map, snd, 0, 0.75));
+            }
+            if let Some(kt) = &r.killtarget {
+                if r.delay > 0.0 {
+                    self.pending_delayed_kills.push((r.delay, kt.clone()));
+                } else {
+                    kill_now.push(kt.clone());
+                }
             }
             if let Some(tgt) = &r.target {
                 if r.delay > 0.0 {
@@ -13174,16 +13553,27 @@ impl LevelGameplay {
                 continue;
             }
             if m.kind == MoverKind::Train {
-                m.train_active = !m.train_active;
+                // Authentic `plats.qc:228-233` (`train_use`) & `g_func.c`:
+                // Q1 `func_train` activates once (`if (think != func_train_find) return;`);
+                // only Q2 `TRAIN_TOGGLE` (`spawnflags & 2`) toggles on/off!
+                if m.train_toggle {
+                    m.train_active = !m.train_active;
+                } else if !m.train_active && !m.train_finished {
+                    m.train_active = true;
+                    if self.map_family == GameFamily::Q1 && m.sounds == 1 {
+                        mover_sounds.push((m_slot, m.center(self.time), "plats/train1.wav"));
+                    }
+                }
                 continue;
             }
             if m.kind == MoverKind::DoorSecret {
                 if m.secret_stage == 0 {
                     m.secret_stage = 1;
+                    m.message = None;
                     mover_sounds.push((
                         m_slot,
                         m.center(self.time),
-                        door_stop_sound(self.map_family),
+                        secret_door_sound_for(self.map_family, m.sounds),
                     ));
                     if let Some(kt) = &m.killtarget {
                         kill_now.push(kt.clone());
@@ -13245,11 +13635,20 @@ impl LevelGameplay {
                 match m.state {
                     MoverState::Closed | MoverState::Closing => {
                         m.state = MoverState::Opening;
-                        mover_sounds.push((
-                            m_slot,
-                            m.center(self.time),
-                            door_sound(self.map_family),
-                        ));
+                        m.message = None;
+                        if m.kind == MoverKind::Button {
+                            m.alt_frame = true;
+                        }
+                        let snd_opt = if m.kind == MoverKind::Button {
+                            button_sound_for(self.map_family, m.sounds)
+                        } else if m.kind == MoverKind::Plat {
+                            Some(plat_sound_for(self.map_family, m.sounds))
+                        } else {
+                            door_sound_for(self.map_family, m.sounds)
+                        };
+                        if let Some(snd) = snd_opt {
+                            mover_sounds.push((m_slot, m.center(self.time), snd));
+                        }
                         if let Some(g) = m.link_group {
                             linked_to_open.push(g);
                         }
@@ -13266,11 +13665,13 @@ impl LevelGameplay {
                     }
                     MoverState::Open(_) | MoverState::Opening => {
                         m.state = MoverState::Closing;
-                        mover_sounds.push((
-                            m_slot,
-                            m.center(self.time),
-                            door_sound(self.map_family),
-                        ));
+                        m.message = None;
+                        if m.kind == MoverKind::Button {
+                            m.alt_frame = false;
+                        }
+                        if let Some(snd) = door_sound_for(self.map_family, m.sounds) {
+                            mover_sounds.push((m_slot, m.center(self.time), snd));
+                        }
                         if let Some(g) = m.link_group {
                             linked_to_close.push(g);
                         }
@@ -13281,7 +13682,20 @@ impl LevelGameplay {
             match m.state {
                 MoverState::Closed | MoverState::Closing => {
                     m.state = MoverState::Opening;
-                    mover_sounds.push((m_slot, m.center(self.time), door_sound(self.map_family)));
+                    m.message = None;
+                    if m.kind == MoverKind::Button {
+                        m.alt_frame = true;
+                    }
+                    let snd_opt = if m.kind == MoverKind::Button {
+                        button_sound_for(self.map_family, m.sounds)
+                    } else if m.kind == MoverKind::Plat {
+                        Some(plat_sound_for(self.map_family, m.sounds))
+                    } else {
+                        door_sound_for(self.map_family, m.sounds)
+                    };
+                    if let Some(snd) = snd_opt {
+                        mover_sounds.push((m_slot, m.center(self.time), snd));
+                    }
                     if let Some(g) = m.link_group {
                         linked_to_open.push(g);
                     }
@@ -13306,22 +13720,26 @@ impl LevelGameplay {
                 MoverState::Opening => {}
             }
         }
-        // Propagate activation to linked door halves (`LinkDoors`).
+        // Propagate activation & `door_use` message-clear (`doors.qc:150-152`, `g_func.c:963,974`)
+        // to all linked door halves (`LinkDoors`).
         for g in linked_to_open {
             for m in &mut self.movers {
-                if m.link_group == Some(g)
-                    && matches!(m.state, MoverState::Closed | MoverState::Closing)
-                {
-                    m.state = MoverState::Opening;
+                if m.link_group == Some(g) {
+                    m.message = None;
+                    m.required_key = KeyFlags::NONE;
+                    if matches!(m.state, MoverState::Closed | MoverState::Closing) {
+                        m.state = MoverState::Opening;
+                    }
                 }
             }
         }
         for g in linked_to_close {
             for m in &mut self.movers {
-                if m.link_group == Some(g)
-                    && matches!(m.state, MoverState::Open(_) | MoverState::Opening)
-                {
-                    m.state = MoverState::Closing;
+                if m.link_group == Some(g) {
+                    m.message = None;
+                    if matches!(m.state, MoverState::Open(_) | MoverState::Opening) {
+                        m.state = MoverState::Closing;
+                    }
                 }
             }
         }
@@ -13809,6 +14227,7 @@ impl LevelGameplay {
                 }
             }
         }
+        self.damage_shootable_brushes_in_radius(origin, radius, dmg, player, collider);
     }
 
     fn step_movers(&mut self, dt: f32, player: &mut PlayerController) {
@@ -13865,6 +14284,17 @@ impl LevelGameplay {
                 if m.train_active {
                     if m.train_wait > 0.0 {
                         m.train_wait = (m.train_wait - dt).max(0.0);
+                        if m.train_wait <= 0.0 && self.map_family == GameFamily::Q1 && m.sounds == 1
+                        {
+                            self.pending_sounds.push(GameplaySoundEvent::world(
+                                SoundBank::Map,
+                                "plats/train1.wav",
+                                m.center(self.time),
+                                2,
+                                mover_audio_slot,
+                                0.75,
+                            ));
+                        }
                     } else if let Some(corner_name) = m.train_target.clone() {
                         if let Some(corner) = self.path_corners.get(&corner_name) {
                             let target_off = [
@@ -13879,8 +14309,39 @@ impl LevelGameplay {
                             let step = m.speed * dt;
                             if dist <= step.max(1.0) {
                                 m.train_offset = target_off;
-                                m.train_wait = corner.wait;
-                                m.train_target = corner.next_target.clone();
+                                if corner.wait < 0.0 {
+                                    // Authentic `plats.qc:237-240`: `wait == -1` stops the train permanently
+                                    // (e.g. `e1m2` stone blocks `*17` & `*18` docking into `t64` & `t68`!).
+                                    m.train_active = false;
+                                    m.train_finished = true;
+                                    m.train_target = None;
+                                    if self.map_family == GameFamily::Q1 && m.sounds == 1 {
+                                        self.pending_sounds.push(GameplaySoundEvent::world(
+                                            SoundBank::Map,
+                                            "plats/train2.wav",
+                                            m.center(self.time),
+                                            2,
+                                            mover_audio_slot,
+                                            0.75,
+                                        ));
+                                    }
+                                } else {
+                                    if corner.wait > 0.0
+                                        && self.map_family == GameFamily::Q1
+                                        && m.sounds == 1
+                                    {
+                                        self.pending_sounds.push(GameplaySoundEvent::world(
+                                            SoundBank::Map,
+                                            "plats/train2.wav",
+                                            m.center(self.time),
+                                            2,
+                                            mover_audio_slot,
+                                            0.75,
+                                        ));
+                                    }
+                                    m.train_wait = corner.wait;
+                                    m.train_target = corner.next_target.clone();
+                                }
                             } else {
                                 m.train_offset[0] += (dx / dist) * step;
                                 m.train_offset[1] += (dy / dist) * step;
@@ -14074,23 +14535,32 @@ impl LevelGameplay {
                 m.object_vel_z = (m.object_vel_z - grav * dt).max(-600.0);
                 m.base_origin[2] += m.object_vel_z * dt;
             } else if matches!(m.kind, MoverKind::Door | MoverKind::Button) {
-                let pad = if m.kind == MoverKind::Button {
-                    18.0
-                } else {
-                    46.0
-                };
-                let near_player = player_origin[0] >= old_mn[0] - pad
-                    && player_origin[0] <= old_mx[0] + pad
-                    && player_origin[1] >= old_mn[1] - pad
-                    && player_origin[1] <= old_mx[1] + pad
-                    && player_origin[2] >= old_mn[2] - 28.0
-                    && player_origin[2] <= old_mx[2] + 32.0;
-
-                // Alerted monsters can also open untargeted, unlocked, non-shootable doors (`doors.qc`).
-                let near_enemy = m.kind == MoverKind::Door
+                // Authentic `doors.qc:273-288, 356-363` & `buttons.qc:54-60, 120-127`:
+                // - Untargeted, non-shootable, non-keyed doors spawn a `60u` trigger field (`door_trigger_touch`).
+                // - Targeted/keyed/shootable doors have NO `60u` field — `door_touch` only fires on physical
+                //   contact (`pad = p_rad + 4.0`) with the CLOSED door brush!
+                // - Buttons fire `button_touch` on physical contact (`p_rad + 2.0`, including standing on top of
+                //   floor plates like `e1m2` `*16` where `player_feet_z == old_mx[2]`!).
+                let has_door_field = m.kind == MoverKind::Door
                     && m.targetname.is_none()
                     && !m.shootable
-                    && m.required_key.is_empty()
+                    && m.required_key.is_empty();
+                let (pad_xy, pad_z_lo, pad_z_hi) = if m.kind == MoverKind::Button {
+                    (p_rad + 2.0, 26.0, 28.0)
+                } else if has_door_field {
+                    (60.0, 28.0, 32.0)
+                } else {
+                    (p_rad + 4.0, 24.0, 28.0)
+                };
+                let near_player = player_origin[0] >= old_mn[0] - pad_xy
+                    && player_origin[0] <= old_mx[0] + pad_xy
+                    && player_origin[1] >= old_mn[1] - pad_xy
+                    && player_origin[1] <= old_mx[1] + pad_xy
+                    && player_origin[2] >= old_mn[2] - pad_z_lo
+                    && player_origin[2] <= old_mx[2] + pad_z_hi;
+
+                // Alerted monsters can also open untargeted, unlocked, non-shootable doors (`doors.qc`).
+                let near_enemy = has_door_field
                     && enemy_positions.iter().any(|eo| {
                         eo[0] >= old_mn[0] - 42.0
                             && eo[0] <= old_mx[0] + 42.0
@@ -14100,28 +14570,46 @@ impl LevelGameplay {
                             && eo[2] <= old_mx[2] + 24.0
                     });
 
-                // Targeted closed door touched by player: display its `message` (`doors.qc` `door_touch`)!
-                if near_player && m.targetname.is_some() && m.state == MoverState::Closed {
+                // Targeted closed door physically touched by player: display its `message` (`doors.qc:205-209`
+                // `door_touch` plays `misc/talk.wav`, and `door_use` clears `message` permanently once opened!).
+                if m.kind == MoverKind::Door
+                    && near_player
+                    && m.targetname.is_some()
+                    && m.state == MoverState::Closed
+                {
                     if let Some(msg) = &m.message {
                         if m.locked_cooldown <= 0.0 {
                             m.locked_cooldown = 2.0;
                             locked_banner = Some(msg.clone());
-                            self.pending_sounds.push(GameplaySoundEvent::world(
+                            let talk_snd = match self.map_family {
+                                GameFamily::Q1 => "misc/talk.wav",
+                                GameFamily::Q2 => "misc/talk1.wav",
+                                GameFamily::Q3 => "sound/world/jumppad.wav",
+                            };
+                            self.pending_sounds.push(GameplaySoundEvent::local(
                                 SoundBank::Map,
-                                locked_door_sound(self.map_family, self.worldtype),
-                                m.center(self.time),
-                                0,
-                                None,
-                                0.75,
+                                talk_snd,
+                                2,
+                                0.8,
                             ));
                         }
                     }
                 }
 
-                let can_touch_open = (near_player || near_enemy)
-                    && m.targetname.is_none()
-                    && !m.shootable
-                    && m.state == MoverState::Closed;
+                // Authentic `buttons.qc:127` vs `g_func.c:804`:
+                // In Q1 & Q3, EVERY non-shootable `func_button` (`!m.shootable`) is touch-activated even when
+                // `targetname` is set (e.g. `e1m2` `*16` `"targetname" "t71"`); in Q2, `!m.shootable && m.targetname.is_none()`.
+                let can_touch_open = if m.kind == MoverKind::Button {
+                    near_player
+                        && !m.shootable
+                        && m.state == MoverState::Closed
+                        && (self.map_family != GameFamily::Q2 || m.targetname.is_none())
+                } else {
+                    (near_player || near_enemy)
+                        && m.targetname.is_none()
+                        && !m.shootable
+                        && m.state == MoverState::Closed
+                };
                 if can_touch_open {
                     let mut unlocked_ok = true;
                     if !m.required_key.is_empty() {
@@ -14164,11 +14652,18 @@ impl LevelGameplay {
                     }
                     if unlocked_ok {
                         m.state = MoverState::Opening;
+                        if m.kind == MoverKind::Button {
+                            m.alt_frame = true;
+                        } else {
+                            m.message = None;
+                        }
                         if let Some(g) = m.link_group {
                             link_groups_to_open.push(g);
                         }
-                        if let Some(msg) = &m.message {
-                            info_banner = Some(msg.clone());
+                        if m.kind == MoverKind::Button {
+                            if let Some(msg) = &m.message {
+                                info_banner = Some(msg.clone());
+                            }
                         }
                         if let Some(kt) = &m.killtarget {
                             to_kill.push(kt.clone());
@@ -14180,19 +14675,21 @@ impl LevelGameplay {
                                 to_trigger.push(tgt.clone());
                             }
                         }
-                        let snd = if m.kind == MoverKind::Button {
-                            button_sound(self.map_family)
+                        let snd_opt = if m.kind == MoverKind::Button {
+                            button_sound_for(self.map_family, m.sounds)
                         } else {
-                            door_sound(self.map_family)
+                            door_sound_for(self.map_family, m.sounds)
                         };
-                        self.pending_sounds.push(GameplaySoundEvent::world(
-                            SoundBank::Map,
-                            snd,
-                            m.center(self.time),
-                            2,
-                            mover_audio_slot,
-                            0.75,
-                        ));
+                        if let Some(snd) = snd_opt {
+                            self.pending_sounds.push(GameplaySoundEvent::world(
+                                SoundBank::Map,
+                                snd,
+                                m.center(self.time),
+                                2,
+                                mover_audio_slot,
+                                0.75,
+                            ));
+                        }
                     }
                 }
 
@@ -14208,34 +14705,42 @@ impl LevelGameplay {
                         m.progress = (m.progress + step).min(1.0);
                         if m.progress >= 1.0 {
                             m.state = MoverState::Open(m.wait);
-                            if m.kind == MoverKind::Door {
-                                self.pending_sounds.push(GameplaySoundEvent::world(
-                                    SoundBank::Map,
-                                    door_stop_sound(self.map_family),
-                                    m.center(self.time),
-                                    2,
-                                    mover_audio_slot,
-                                    0.75,
-                                ));
+                            if m.kind == MoverKind::Button {
+                                m.alt_frame = true;
+                            } else if m.kind == MoverKind::Door {
+                                if let Some(snd) = door_stop_sound_for(self.map_family, m.sounds) {
+                                    self.pending_sounds.push(GameplaySoundEvent::world(
+                                        SoundBank::Map,
+                                        snd,
+                                        m.center(self.time),
+                                        2,
+                                        mover_audio_slot,
+                                        0.75,
+                                    ));
+                                }
                             }
                         }
                     }
                     MoverState::Open(rem) => {
                         if m.wait < 0.0 || m.toggle {
                             // Stays open permanently or until toggled again.
-                        } else if near_player || near_enemy {
+                        } else if m.kind == MoverKind::Door && (near_player || near_enemy) {
                             m.state = MoverState::Open(m.wait);
                         } else if rem - dt <= 0.0 {
                             m.state = MoverState::Closing;
-                            if m.kind == MoverKind::Door {
-                                self.pending_sounds.push(GameplaySoundEvent::world(
-                                    SoundBank::Map,
-                                    door_sound(self.map_family),
-                                    m.center(self.time),
-                                    2,
-                                    mover_audio_slot,
-                                    0.75,
-                                ));
+                            if m.kind == MoverKind::Button {
+                                m.alt_frame = false;
+                            } else if m.kind == MoverKind::Door {
+                                if let Some(snd) = door_sound_for(self.map_family, m.sounds) {
+                                    self.pending_sounds.push(GameplaySoundEvent::world(
+                                        SoundBank::Map,
+                                        snd,
+                                        m.center(self.time),
+                                        2,
+                                        mover_audio_slot,
+                                        0.75,
+                                    ));
+                                }
                             }
                         } else {
                             m.state = MoverState::Open(rem - dt);
@@ -14245,15 +14750,21 @@ impl LevelGameplay {
                         m.progress = (m.progress - step).max(0.0);
                         if m.progress <= 0.0 {
                             m.state = MoverState::Closed;
-                            if m.kind == MoverKind::Door {
-                                self.pending_sounds.push(GameplaySoundEvent::world(
-                                    SoundBank::Map,
-                                    door_stop_sound(self.map_family),
-                                    m.center(self.time),
-                                    2,
-                                    mover_audio_slot,
-                                    0.75,
-                                ));
+                            if m.kind == MoverKind::Button {
+                                m.alt_frame = false;
+                                m.health = m.max_health.max(1);
+                            } else if m.kind == MoverKind::Door {
+                                m.health = m.max_health.max(1);
+                                if let Some(snd) = door_stop_sound_for(self.map_family, m.sounds) {
+                                    self.pending_sounds.push(GameplaySoundEvent::world(
+                                        SoundBank::Map,
+                                        snd,
+                                        m.center(self.time),
+                                        2,
+                                        mover_audio_slot,
+                                        0.75,
+                                    ));
+                                }
                             }
                             if let Some(tgt) = &m.target {
                                 if self.areaportals.contains_key(tgt) {
@@ -14307,13 +14818,15 @@ impl LevelGameplay {
             player.on_ground = true;
         }
 
-        // Open linked double/quad door halves simultaneously (`LinkDoors`).
+        // Open linked double/quad door halves simultaneously & clear `door_touch` messages (`LinkDoors`).
         for g in link_groups_to_open {
             for m in &mut self.movers {
-                if m.link_group == Some(g)
-                    && matches!(m.state, MoverState::Closed | MoverState::Closing)
-                {
-                    m.state = MoverState::Opening;
+                if m.link_group == Some(g) {
+                    m.message = None;
+                    m.required_key = KeyFlags::NONE;
+                    if matches!(m.state, MoverState::Closed | MoverState::Closing) {
+                        m.state = MoverState::Opening;
+                    }
                 }
             }
         }
@@ -15271,6 +15784,8 @@ impl LevelGameplay {
         let mut player_direct_hits: Vec<(i32, [f32; 3], bool)> = Vec::new();
         let mut destroyed_explosives: Vec<([f32; 3], i32, Option<String>)> = Vec::new();
         let mut mover_targets: Vec<String> = Vec::new();
+        let mut mover_delayed_targets: Vec<(f32, String)> = Vec::new();
+        let mut mover_killtargets: Vec<String> = Vec::new();
         let p_maxs = player.active_maxs();
         let p_mn = [
             player.origin[0] + player.spec.mins[0] - 2.0,
@@ -15761,26 +16276,92 @@ impl LevelGameplay {
                             ];
                             hit_normal = [-seg_dir[0], -seg_dir[1], -seg_dir[2]];
                             if is_button {
-                                m.state = MoverState::Opening;
-                                if let Some(tgt) = &m.target {
-                                    mover_targets.push(tgt.clone());
+                                m.health -= proj_dmg;
+                                if m.health <= 0 {
+                                    m.health = m.max_health.max(1);
+                                    m.state = MoverState::Opening;
+                                    m.alt_frame = true;
+                                    if let Some(msg) = &m.message {
+                                        self.pending_banner = Some(msg.clone());
+                                    }
+                                    if let Some(kt) = &m.killtarget {
+                                        mover_killtargets.push(kt.clone());
+                                    }
+                                    if let Some(tgt) = &m.target {
+                                        if m.delay > 0.0 {
+                                            mover_delayed_targets.push((m.delay, tgt.clone()));
+                                        } else {
+                                            mover_targets.push(tgt.clone());
+                                        }
+                                    }
+                                    if let Some(snd) = button_sound_for(self.map_family, m.sounds) {
+                                        self.pending_sounds.push(GameplaySoundEvent::world(
+                                            SoundBank::Map,
+                                            snd,
+                                            m.center(self.time),
+                                            2,
+                                            None,
+                                            0.85,
+                                        ));
+                                    }
                                 }
                             } else if is_sdoor {
-                                m.state = MoverState::Opening;
-                                linked_group_hit = m.link_group;
-                                if let Some(tgt) = &m.target {
-                                    mover_targets.push(tgt.clone());
+                                m.health -= proj_dmg;
+                                if m.health <= 0 {
+                                    m.health = m.max_health.max(1);
+                                    m.state = MoverState::Opening;
+                                    m.message = None;
+                                    linked_group_hit = m.link_group;
+                                    if let Some(kt) = &m.killtarget {
+                                        mover_killtargets.push(kt.clone());
+                                    }
+                                    if let Some(tgt) = &m.target {
+                                        if m.delay > 0.0 {
+                                            mover_delayed_targets.push((m.delay, tgt.clone()));
+                                        } else {
+                                            mover_targets.push(tgt.clone());
+                                        }
+                                    }
+                                    if let Some(snd) = door_sound_for(self.map_family, m.sounds) {
+                                        self.pending_sounds.push(GameplaySoundEvent::world(
+                                            SoundBank::Map,
+                                            snd,
+                                            m.center(self.time),
+                                            2,
+                                            None,
+                                            0.8,
+                                        ));
+                                    }
                                 }
                             } else if is_secret {
                                 m.secret_stage = 1;
-                                if let Some(tgt) = &m.target {
-                                    mover_targets.push(tgt.clone());
+                                m.message = None;
+                                if let Some(kt) = &m.killtarget {
+                                    mover_killtargets.push(kt.clone());
                                 }
+                                if let Some(tgt) = &m.target {
+                                    if m.delay > 0.0 {
+                                        mover_delayed_targets.push((m.delay, tgt.clone()));
+                                    } else {
+                                        mover_targets.push(tgt.clone());
+                                    }
+                                }
+                                self.pending_sounds.push(GameplaySoundEvent::world(
+                                    SoundBank::Map,
+                                    secret_door_sound_for(self.map_family, m.sounds),
+                                    m.center(self.time),
+                                    2,
+                                    None,
+                                    0.85,
+                                ));
                             } else if is_expl {
                                 m.health -= proj_dmg;
                                 if m.health <= 0 {
                                     m.visible = false;
                                     m.solid = false;
+                                    if let Some(kt) = &m.killtarget {
+                                        mover_killtargets.push(kt.clone());
+                                    }
                                     destroyed_explosives.push((
                                         m.center(self.time),
                                         m.dmg,
@@ -15794,8 +16375,11 @@ impl LevelGameplay {
                 }
                 if let Some(grp) = linked_group_hit {
                     for m in &mut self.movers {
-                        if m.link_group == Some(grp) && m.state == MoverState::Closed {
-                            m.state = MoverState::Opening;
+                        if m.link_group == Some(grp) {
+                            m.message = None;
+                            if m.state == MoverState::Closed {
+                                m.state = MoverState::Opening;
+                            }
                         }
                     }
                 }
@@ -15807,8 +16391,32 @@ impl LevelGameplay {
                         if d <= best_dist + 4.0 {
                             tr.health -= proj_dmg;
                             if tr.health <= 0 {
+                                if let Some(msg) = &tr.message {
+                                    self.pending_banner = Some(msg.clone());
+                                }
+                                let tr_snd = match tr.sounds {
+                                    1 => Some("misc/secret.wav"),
+                                    2 => Some("misc/talk.wav"),
+                                    3 => Some("misc/trigger1.wav"),
+                                    _ => None,
+                                };
+                                if let Some(snd) = tr_snd {
+                                    self.pending_sounds.push(GameplaySoundEvent::local(
+                                        SoundBank::Map,
+                                        snd,
+                                        0,
+                                        0.8,
+                                    ));
+                                }
+                                if let Some(kt) = &tr.killtarget {
+                                    mover_killtargets.push(kt.clone());
+                                }
                                 if !tr.target.is_empty() {
-                                    mover_targets.push(tr.target.clone());
+                                    if tr.delay > 0.0 {
+                                        mover_delayed_targets.push((tr.delay, tr.target.clone()));
+                                    } else {
+                                        mover_targets.push(tr.target.clone());
+                                    }
                                 }
                                 if tr.wait < 0.0 {
                                     tr.enabled = false;
@@ -16193,6 +16801,12 @@ impl LevelGameplay {
             if let Some(tgt) = exp_target {
                 mover_targets.push(tgt);
             }
+        }
+        for kt in mover_killtargets {
+            self.kill_target(&kt);
+        }
+        for (d, tgt) in mover_delayed_targets {
+            self.pending_delayed_targets.push((d, tgt));
         }
         for tgt in mover_targets {
             self.activate_target(&tgt);
@@ -16663,7 +17277,240 @@ impl LevelGameplay {
                         }
                     }
                 }
+
+                // 3. Authentic `T_RadiusDamage` (`combat.qc:175` & `g_combat.c:T_RadiusDamage`) against
+                //    `DAMAGE_YES` shootable buttons, shootable doors/secret doors, `func_explosive`, and
+                //    shootable `trigger_multiple`/`trigger_once` brushes (so rockets/grenades activate switches & secrets!).
+                self.damage_shootable_brushes_in_radius(
+                    exp_pos,
+                    det.splash_radius,
+                    det.splash_damage,
+                    player,
+                    collider,
+                );
             }
+        }
+    }
+
+    /// Apply splash damage (`T_RadiusDamage`) to `DAMAGE_YES` brush movers & shootable triggers within `radius`.
+    fn damage_shootable_brushes_in_radius(
+        &mut self,
+        exp_pos: [f32; 3],
+        radius: f32,
+        splash_dmg: i32,
+        player: &mut PlayerController,
+        collider: &WorldCollider,
+    ) {
+        if radius <= 0.0 || splash_dmg <= 0 {
+            return;
+        }
+        let mut hit_targets: Vec<String> = Vec::new();
+        let mut hit_delayed: Vec<(f32, String)> = Vec::new();
+        let mut hit_kills: Vec<String> = Vec::new();
+        let mut linked_groups: Vec<usize> = Vec::new();
+        let mut chained_explosions: Vec<([f32; 3], i32, Option<String>)> = Vec::new();
+        for m in &mut self.movers {
+            if !m.visible {
+                continue;
+            }
+            let is_btn =
+                m.kind == MoverKind::Button && m.shootable && m.state == MoverState::Closed;
+            let is_door = m.kind == MoverKind::Door && m.shootable && m.state == MoverState::Closed;
+            let is_sec =
+                m.kind == MoverKind::DoorSecret && !m.secret_no_shoot && m.secret_stage == 0;
+            let is_exp = m.kind == MoverKind::Explosive && m.health > 0;
+            if !is_btn && !is_door && !is_sec && !is_exp {
+                continue;
+            }
+            let c = m.center(self.time);
+            let dist = ((c[0] - exp_pos[0]).powi(2)
+                + (c[1] - exp_pos[1]).powi(2)
+                + (c[2] - exp_pos[2]).powi(2))
+            .sqrt();
+            if dist >= radius {
+                continue;
+            }
+            let pts = (splash_dmg as f32 - 0.5 * dist).round() as i32;
+            if pts <= 0 {
+                continue;
+            }
+            if is_btn {
+                m.health -= pts;
+                if m.health <= 0 {
+                    m.health = m.max_health.max(1);
+                    m.state = MoverState::Opening;
+                    m.alt_frame = true;
+                    if let Some(msg) = &m.message {
+                        self.pending_banner = Some(msg.clone());
+                    }
+                    if let Some(kt) = &m.killtarget {
+                        hit_kills.push(kt.clone());
+                    }
+                    if let Some(tgt) = &m.target {
+                        if m.delay > 0.0 {
+                            hit_delayed.push((m.delay, tgt.clone()));
+                        } else {
+                            hit_targets.push(tgt.clone());
+                        }
+                    }
+                    if let Some(snd) = button_sound_for(self.map_family, m.sounds) {
+                        self.pending_sounds.push(GameplaySoundEvent::world(
+                            SoundBank::Map,
+                            snd,
+                            c,
+                            2,
+                            None,
+                            0.85,
+                        ));
+                    }
+                }
+            } else if is_door {
+                m.health -= pts;
+                if m.health <= 0 {
+                    m.health = m.max_health.max(1);
+                    m.state = MoverState::Opening;
+                    m.message = None;
+                    if let Some(g) = m.link_group {
+                        linked_groups.push(g);
+                    }
+                    if let Some(kt) = &m.killtarget {
+                        hit_kills.push(kt.clone());
+                    }
+                    if let Some(tgt) = &m.target {
+                        if m.delay > 0.0 {
+                            hit_delayed.push((m.delay, tgt.clone()));
+                        } else {
+                            hit_targets.push(tgt.clone());
+                        }
+                    }
+                    if let Some(snd) = door_sound_for(self.map_family, m.sounds) {
+                        self.pending_sounds.push(GameplaySoundEvent::world(
+                            SoundBank::Map,
+                            snd,
+                            c,
+                            2,
+                            None,
+                            0.8,
+                        ));
+                    }
+                }
+            } else if is_sec {
+                m.secret_stage = 1;
+                m.message = None;
+                if let Some(kt) = &m.killtarget {
+                    hit_kills.push(kt.clone());
+                }
+                if let Some(tgt) = &m.target {
+                    if m.delay > 0.0 {
+                        hit_delayed.push((m.delay, tgt.clone()));
+                    } else {
+                        hit_targets.push(tgt.clone());
+                    }
+                }
+                self.pending_sounds.push(GameplaySoundEvent::world(
+                    SoundBank::Map,
+                    secret_door_sound_for(self.map_family, m.sounds),
+                    c,
+                    2,
+                    None,
+                    0.85,
+                ));
+            } else if is_exp {
+                m.health -= pts;
+                if m.health <= 0 {
+                    m.visible = false;
+                    m.solid = false;
+                    if let Some(kt) = &m.killtarget {
+                        hit_kills.push(kt.clone());
+                    }
+                    chained_explosions.push((c, m.dmg, m.target.clone()));
+                }
+            }
+        }
+        for grp in linked_groups {
+            for m in &mut self.movers {
+                if m.link_group == Some(grp) {
+                    m.message = None;
+                    if m.state == MoverState::Closed {
+                        m.state = MoverState::Opening;
+                    }
+                }
+            }
+        }
+        for tr in &mut self.triggers {
+            if !tr.enabled || tr.health <= 0 || tr.cooldown > 0.0 {
+                continue;
+            }
+            let tc = [
+                (tr.mins[0] + tr.maxs[0]) * 0.5,
+                (tr.mins[1] + tr.maxs[1]) * 0.5,
+                (tr.mins[2] + tr.maxs[2]) * 0.5,
+            ];
+            let dist = ((tc[0] - exp_pos[0]).powi(2)
+                + (tc[1] - exp_pos[1]).powi(2)
+                + (tc[2] - exp_pos[2]).powi(2))
+            .sqrt();
+            if dist >= radius {
+                continue;
+            }
+            let pts = (splash_dmg as f32 - 0.5 * dist).round() as i32;
+            if pts <= 0 {
+                continue;
+            }
+            tr.health -= pts;
+            if tr.health <= 0 {
+                if let Some(msg) = &tr.message {
+                    self.pending_banner = Some(msg.clone());
+                }
+                let tr_snd = match tr.sounds {
+                    1 => Some("misc/secret.wav"),
+                    2 => Some("misc/talk.wav"),
+                    3 => Some("misc/trigger1.wav"),
+                    _ => None,
+                };
+                if let Some(snd) = tr_snd {
+                    self.pending_sounds.push(GameplaySoundEvent::local(
+                        SoundBank::Map,
+                        snd,
+                        0,
+                        0.8,
+                    ));
+                }
+                if let Some(kt) = &tr.killtarget {
+                    hit_kills.push(kt.clone());
+                }
+                if !tr.target.is_empty() {
+                    if tr.delay > 0.0 {
+                        hit_delayed.push((tr.delay, tr.target.clone()));
+                    } else {
+                        hit_targets.push(tr.target.clone());
+                    }
+                }
+                if tr.wait < 0.0 {
+                    tr.enabled = false;
+                    tr.triggered_once = true;
+                } else {
+                    tr.cooldown = tr.wait.max(0.2);
+                    tr.health = tr.max_health;
+                }
+            }
+        }
+        for (cpos, cdmg, ctgt) in chained_explosions {
+            if cdmg > 0 {
+                self.detonate_world_explosion(cpos, cdmg, player, collider);
+            }
+            if let Some(t) = ctgt {
+                hit_targets.push(t);
+            }
+        }
+        for kt in hit_kills {
+            self.kill_target(&kt);
+        }
+        for (d, tgt) in hit_delayed {
+            self.pending_delayed_targets.push((d, tgt));
+        }
+        for tgt in hit_targets {
+            self.activate_target(&tgt);
         }
     }
 
@@ -16958,14 +17805,28 @@ impl LevelGameplay {
             None
         };
         if dead {
+            let was_flying = enemy.flying || enemy.is_swimming;
+            let is_wizard = enemy.classname == "monster_wizard";
             enemy.alive = false;
             enemy.gibbed = gibbed;
             enemy.flying = false;
             enemy.is_swimming = false;
+            if was_flying {
+                enemy.grounded = false;
+            }
             enemy.infight_target = None;
             enemy.anim_state = EnemyAnimState::Death;
             enemy.anim_timer = 0.0;
             let is_bot_dead = enemy.is_bot;
+            if !gibbed && is_wizard {
+                // Authentic `wizard.qc:249-252` (`wiz_die`): Scrag pops slightly upward & tumbles to the floor!
+                let rx = (self.next_rand_u32() & 0xff) as f32 / 255.0;
+                let ry = (self.next_rand_u32() & 0xff) as f32 / 255.0;
+                let rz = (self.next_rand_u32() & 0xff) as f32 / 255.0;
+                self.enemies[index].velocity =
+                    [-200.0 + 400.0 * rx, -200.0 + 400.0 * ry, 100.0 + 100.0 * rz];
+                self.enemies[index].grounded = false;
+            }
             if is_bot_dead {
                 // Register dead bot corpse in `CorpseQueue` (`BODY_QUEUE_SIZE = 8`, gibbable at `<= -40`!).
                 self.corpse_queue.push_corpse(
@@ -17230,7 +18091,14 @@ impl LevelGameplay {
                     }
                 }
             } else if can_flinch {
-                self.enemies[index].pain_timer = 0.32;
+                // Authentic monster pain flinch root-in-place duration (`dog.qc` 0.6s/1.6s, `soldier.qc` 0.6s/1.3s, Q2 `m_*.c` 0.4..0.6s).
+                self.enemies[index].pain_timer = if self.enemies[index].is_bot {
+                    0.20
+                } else if sound_fam == GameFamily::Q1 {
+                    0.60
+                } else {
+                    0.50
+                };
                 self.enemies[index].anim_state = EnemyAnimState::Pain;
                 self.enemies[index].anim_timer = 0.0;
                 self.enemies[index].pain_sound_cooldown = pain_cd;
@@ -17761,9 +18629,62 @@ impl LevelGameplay {
             if enemy.dormant {
                 continue;
             }
-            // Advance death animation timer & Q2 0-dmg visual `BossExplode` stages after death!
+            // Advance death animation timer, corpse `MOVETYPE_TOSS` gravity settle (so dead flying/leaping
+            // monsters like `e1m2` `monster_wizard` fall all the way to the ground!), & Q2 `BossExplode`!
             if !enemy.alive {
                 enemy.anim_timer += dt;
+                if !enemy.gibbed && !enemy.explosive && !enemy.crucified {
+                    let dead_vel_sq = enemy.velocity[0] * enemy.velocity[0]
+                        + enemy.velocity[1] * enemy.velocity[1]
+                        + enemy.velocity[2] * enemy.velocity[2];
+                    if !enemy.grounded || dead_vel_sq > 1.0 {
+                        let d_mins = enemy.mins;
+                        let d_maxs = [
+                            enemy.maxs[0],
+                            enemy.maxs[1],
+                            (enemy.mins[2] + 16.0).min(enemy.maxs[2]),
+                        ];
+                        let dead_grav = self.world_gravity.unwrap_or(800.0);
+                        enemy.velocity[2] -= dead_grav * dt;
+                        let next_pos = [
+                            enemy.origin[0] + enemy.velocity[0] * dt,
+                            enemy.origin[1] + enemy.velocity[1] * dt,
+                            enemy.origin[2] + enemy.velocity[2] * dt,
+                        ];
+                        let fall_tr = collider.trace_box(enemy.origin, next_pos, d_mins, d_maxs);
+                        if !fall_tr.allsolid {
+                            enemy.origin = fall_tr.endpos;
+                        } else {
+                            // Corpse started partially clipped in ceiling/wall: drop straight down by point trace.
+                            let ray_dn = collider.trace_ray(
+                                enemy.origin,
+                                [enemy.origin[0], enemy.origin[1], enemy.origin[2] - 512.0],
+                            );
+                            if ray_dn.fraction < 1.0 {
+                                enemy.origin[2] = ray_dn.endpos[2] - d_mins[2] + 0.125;
+                            }
+                            enemy.velocity = [0.0; 3];
+                            enemy.grounded = true;
+                        }
+                        if fall_tr.fraction < 1.0 {
+                            if fall_tr.normal[2] > 0.7 && enemy.velocity[2] <= 0.0 {
+                                enemy.origin[2] += 0.125;
+                                enemy.velocity = [0.0; 3];
+                                enemy.grounded = true;
+                            } else {
+                                let n = fall_tr.normal;
+                                let vn = enemy.velocity[0] * n[0]
+                                    + enemy.velocity[1] * n[1]
+                                    + enemy.velocity[2] * n[2];
+                                if vn < 0.0 {
+                                    for (k, &nk) in n.iter().enumerate() {
+                                        enemy.velocity[k] -= nk * vn;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if enemy.boss_explode_stage > 0 && enemy.boss_explode_stage <= 4 {
                     enemy.boss_explode_timer -= dt;
                     if enemy.boss_explode_timer <= 0.0 {
@@ -18051,6 +18972,21 @@ impl LevelGameplay {
                         ];
                     }
                     enemy.grounded = true;
+                } else {
+                    // Flying monster (`flymonster_start_go` in `monsters.qc`): if placed slightly close to a
+                    // ceiling brush (e.g. `e1m2` `monster_wizard` at `z = 592` with `maxs[2] = 40`), nudge down
+                    // into free air so `trace_box` never starts `allsolid`!
+                    let cur_tr = collider.trace_box(enemy.origin, enemy.origin, mins, maxs);
+                    if cur_tr.allsolid || cur_tr.startsolid {
+                        for drop in [8.0f32, 16.0, 24.0, 32.0, 48.0] {
+                            let cand = [enemy.origin[0], enemy.origin[1], enemy.origin[2] - drop];
+                            let ctr = collider.trace_box(cand, cand, mins, maxs);
+                            if !ctr.allsolid && !ctr.startsolid {
+                                enemy.origin = cand;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -18300,6 +19236,11 @@ impl LevelGameplay {
                     enemy.alerted = true;
                     enemy.anim_state = EnemyAnimState::Run;
                     enemy.anim_timer = 0.0;
+                    // Authentic `HuntTarget` (`ai.qc:274-275`: `self.ideal_yaw = vectoyaw(self.enemy.origin - self.origin); nextthink = time + 0.1`):
+                    enemy.move_yaw = ((dy.atan2(dx).to_degrees().rem_euclid(360.0) / 45.0).round()
+                        * 45.0)
+                        .rem_euclid(360.0);
+                    enemy.repath_timer = 0.10;
                     if saw_player {
                         self.sight_entity = Some((enemy.origin, 0.10));
                     }
@@ -18352,28 +19293,29 @@ impl LevelGameplay {
                 }
             }
 
-            // Occasional authentic monster idle/growl sound while hunting.
+            // Occasional authentic monster idle/growl sound while hunting (`ATTN_IDLE = 2.0`, silent >= 500u!).
             if enemy.idle_sound_timer <= 0.0 {
                 enemy.idle_sound_timer = 7.0 + ((enemy.actor_slot * 3) % 7) as f32;
-                if dist < 900.0 {
+                if dist < 500.0 {
                     let sounds = monster_sounds(enemy_family, &enemy.classname);
                     if !sounds.idle.is_empty() {
-                        new_sounds.push(GameplaySoundEvent::world(
+                        new_sounds.push(GameplaySoundEvent::world_attenuated(
                             SoundBank::Enemy,
                             sounds.idle,
                             enemy.origin,
                             2,
                             Some(enemy.actor_slot),
                             0.55,
+                            2.0, // `ATTN_IDLE` (`progs106/defs.qc:322`, `dog.qc:116`, `soldier.qc:59`, `wizard.qc:256`)
                         ));
                     }
                 }
             }
 
-            // Face target smoothly (`ChangeYaw` from `WinQuake/sv_move.c:295-330`: `yaw_speed = 20` deg / `0.1s` = `200 deg/s`).
-            let ideal_yaw = dy.atan2(dx).to_degrees().rem_euclid(360.0);
-            enemy.yaw = change_yaw(enemy.yaw, ideal_yaw, 200.0 * dt);
-            enemy.repath_timer = (enemy.repath_timer - dt).max(0.0);
+            let target_yaw = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+            if enemy.repath_timer > 0.0 {
+                enemy.repath_timer = (enemy.repath_timer - dt).max(0.0);
+            }
             let melee_only = matches!(
                 enemy.attack_style,
                 EnemyAttackStyle::Melee | EnemyAttackStyle::Leaper
@@ -18461,38 +19403,51 @@ impl LevelGameplay {
                 }
             }
 
-            // Chase with authentic `SV_NewChaseDir` 8-direction steering, stair-stepping (+18u),
-            // `M_CheckBottom` cliff prevention, `ai_charge(10)` melee lunging (`dog.qc:122`), and foot-planting while firing ranged!
+            // Authentic locomotion:
+            // - Q3 Bots: smooth strafe-orbiting + `NavGraph` pursuit.
+            // - Q1 & Q2 Monsters: 1:1 `SV_MoveToGoal` / `SV_NewChaseDir` (`WinQuake/sv_move.c:240-426`,
+            //   `quake-2/game/m_move.c:258-442`)!
+            //   1) `ideal_yaw` (`move_yaw`) is quantized to the 8 compass angles (`0°, 45°, ..., 315°`) and
+            //      re-evaluated on the 10Hz `ai_think_tick` (`25%` `(rand & 3) == 1` axial/diagonal zig-zag +
+            //      turnaround avoidance + full `0.10s` step lookahead probe!).
+            //   2) `SV_StepDirection` facing gate (`sv_move.c:249-253`): if `|enemy.yaw - move_yaw| > 45°`,
+            //      the monster turns at `yaw_speed = 200 deg/s` (`20°` per `0.1s`) and takes ZERO translational step!
+            //   3) Ranged attacks (`attack_anim_timer > 0.0`) & pain flinches (`pain_timer > 0.0`) plant feet in place!
             let mut moved = false;
-            let melee_charging = melee_only && enemy.attack_anim_timer > 0.12;
+            let melee_charging = melee_only && enemy.attack_anim_timer > 0.0;
             let eff_move_speed = if melee_charging {
                 100.0f32 // `ai_charge(10)` = 10u / 0.1s = 100 u/s (`dog_atta1..8`, `knight_atk1..10`)
+            } else if enemy.classname == "monster_wizard" && horiz_dist < 300.0 && monster_has_los {
+                80.0f32 // `wizard.qc:155, 182-196` `AS_SLIDING` -> `wiz_side1..8` `ai_run(8)` = 80 u/s
             } else {
                 enemy.speed
             };
-            if eff_move_speed > 0.0
+            let can_locomote = eff_move_speed > 0.0
                 && enemy.pain_timer <= 0.0
+                && enemy.repath_timer <= 0.0
                 && vel_mag_sq <= 1.0
-                && enemy.grounded
-                && (enemy.is_bot || melee_only || enemy.attack_anim_timer <= 0.12)
-                && (horiz_dist > desired_stop || enemy.is_bot)
-            {
-                let base_angle = steer_dy.atan2(steer_dx);
-                let step = eff_move_speed * dt;
-                // Build candidate angles: bots strafe-orbit; monsters use `SV_NewChaseDir`
-                // (preferred direction -> cardinal X/Y toward target -> 45° diagonals -> wall-slide).
-                let cardinal_x = if steer_dx >= 0.0 {
-                    0.0f32
-                } else {
-                    std::f32::consts::PI
-                };
-                let cardinal_y = if steer_dy >= 0.0 {
-                    std::f32::consts::FRAC_PI_2
-                } else {
-                    -std::f32::consts::FRAC_PI_2
-                };
-                let angles: [f32; 7] =
-                    if enemy.is_bot && horiz_dist < 260.0 && enemy.nav_path.is_empty() {
+                && (enemy.grounded || enemy.flying || enemy.is_swimming)
+                && (enemy.is_bot
+                    || (melee_only && !enemy.attack_windup_pending)
+                    || (enemy.attack_anim_timer <= 0.0 && !enemy.attack_windup_pending))
+                && (horiz_dist > desired_stop || enemy.is_bot || (enemy.flying && dz.abs() > 48.0));
+
+            if enemy.is_bot {
+                enemy.yaw = change_yaw(enemy.yaw, target_yaw, 320.0 * dt);
+                if can_locomote {
+                    let base_angle = steer_dy.atan2(steer_dx);
+                    let step = eff_move_speed * dt;
+                    let cardinal_x = if steer_dx >= 0.0 {
+                        0.0f32
+                    } else {
+                        std::f32::consts::PI
+                    };
+                    let cardinal_y = if steer_dy >= 0.0 {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        -std::f32::consts::FRAC_PI_2
+                    };
+                    let angles: [f32; 7] = if horiz_dist < 260.0 && enemy.nav_path.is_empty() {
                         [
                             base_angle + enemy.strafe_dir * 1.15,
                             base_angle + enemy.strafe_dir * 0.65,
@@ -18501,17 +19456,6 @@ impl LevelGameplay {
                             cardinal_x,
                             cardinal_y,
                             base_angle + std::f32::consts::PI,
-                        ]
-                    } else if enemy.repath_timer > 0.0 {
-                        let cur_move = enemy.move_yaw.to_radians();
-                        [
-                            cur_move,
-                            base_angle,
-                            cardinal_x,
-                            cardinal_y,
-                            base_angle + std::f32::consts::FRAC_PI_4,
-                            base_angle - std::f32::consts::FRAC_PI_4,
-                            base_angle + std::f32::consts::FRAC_PI_2 * enemy.strafe_dir,
                         ]
                     } else {
                         [
@@ -18524,36 +19468,21 @@ impl LevelGameplay {
                             base_angle - std::f32::consts::FRAC_PI_2,
                         ]
                     };
-                for (cand_idx, &ang) in angles.iter().enumerate() {
-                    let dir_x = ang.cos();
-                    let dir_y = ang.sin();
-                    let dir_z = if enemy.flying {
-                        (dz / dist.max(1.0)) * step * 0.5
-                    } else {
-                        0.0
-                    };
-                    let next = [
-                        enemy.origin[0] + dir_x * step,
-                        enemy.origin[1] + dir_y * step,
-                        enemy.origin[2] + dir_z,
-                    ];
-                    let tr = collider.trace_box(enemy.origin, next, mins, maxs);
-                    if tr.fraction > 0.25
-                        && !tr.allsolid
-                        && (enemy.flying
-                            || enemy.is_bot
-                            || enemy_check_bottom(collider, tr.endpos, mins, maxs))
-                    {
-                        enemy.origin = tr.endpos;
-                        enemy.move_yaw = ang.to_degrees().rem_euclid(360.0);
-                        if cand_idx > 0 && enemy.repath_timer <= 0.0 {
-                            enemy.repath_timer = 0.45;
+                    for &ang in &angles {
+                        let dir_x = ang.cos();
+                        let dir_y = ang.sin();
+                        let next = [
+                            enemy.origin[0] + dir_x * step,
+                            enemy.origin[1] + dir_y * step,
+                            enemy.origin[2],
+                        ];
+                        let tr = collider.trace_box(enemy.origin, next, mins, maxs);
+                        if tr.fraction > 0.25 && !tr.allsolid {
+                            enemy.origin = tr.endpos;
+                            enemy.move_yaw = ang.to_degrees().rem_euclid(360.0);
+                            moved = true;
+                            break;
                         }
-                        moved = true;
-                        break;
-                    }
-                    // Try stepping up a stair (+18u), advancing, then dropping back down.
-                    if !enemy.flying {
                         let up_pos = [enemy.origin[0], enemy.origin[1], enemy.origin[2] + 18.0];
                         let up_tr = collider.trace_box(enemy.origin, up_pos, mins, maxs);
                         if !up_tr.allsolid {
@@ -18568,28 +19497,326 @@ impl LevelGameplay {
                                     [fwd_tr.endpos[0], fwd_tr.endpos[1], fwd_tr.endpos[2] - 20.0];
                                 let dn_tr = collider.trace_box(fwd_tr.endpos, down_end, mins, maxs);
                                 if !dn_tr.allsolid {
-                                    let landed =
+                                    enemy.origin =
                                         [dn_tr.endpos[0], dn_tr.endpos[1], dn_tr.endpos[2] + 0.125];
-                                    if enemy.is_bot
-                                        || enemy_check_bottom(collider, landed, mins, maxs)
-                                    {
-                                        enemy.origin = landed;
-                                        enemy.move_yaw = ang.to_degrees().rem_euclid(360.0);
-                                        if cand_idx > 0 && enemy.repath_timer <= 0.0 {
-                                            enemy.repath_timer = 0.45;
-                                        }
-                                        moved = true;
-                                        break;
-                                    }
+                                    enemy.move_yaw = ang.to_degrees().rem_euclid(360.0);
+                                    moved = true;
+                                    break;
                                 }
                             }
                         }
                     }
+                    if !moved {
+                        enemy.strafe_dir = -enemy.strafe_dir;
+                    }
                 }
-                if !moved {
-                    enemy.strafe_dir = -enemy.strafe_dir;
-                    enemy.repath_timer = 0.0;
+            } else if can_locomote {
+                let is_fly_or_swim = enemy.flying || enemy.is_swimming;
+                let probe_len = (eff_move_speed * 0.10).max(8.0);
+                let can_step_yaw = |yaw_deg: f32| -> bool {
+                    let rad = yaw_deg.to_radians();
+                    let dx_p = rad.cos() * probe_len;
+                    let dy_p = rad.sin() * probe_len;
+                    let dest = [
+                        enemy.origin[0] + dx_p,
+                        enemy.origin[1] + dy_p,
+                        enemy.origin[2],
+                    ];
+                    let tr = collider.trace_box(enemy.origin, dest, mins, maxs);
+                    if is_fly_or_swim {
+                        if tr.fraction >= 0.6 && !tr.allsolid {
+                            return true;
+                        }
+                        let vz_p = if dz > 24.0 {
+                            8.0
+                        } else if dz < -8.0 {
+                            -8.0
+                        } else {
+                            0.0
+                        };
+                        if vz_p != 0.0 {
+                            let dest_z = [dest[0], dest[1], enemy.origin[2] + vz_p];
+                            let trz = collider.trace_box(enemy.origin, dest_z, mins, maxs);
+                            if trz.fraction >= 0.6 && !trz.allsolid {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    if tr.fraction >= 0.95
+                        && !tr.allsolid
+                        && enemy_check_bottom(collider, tr.endpos, mins, maxs)
+                    {
+                        return true;
+                    }
+                    let up_pos = [enemy.origin[0], enemy.origin[1], enemy.origin[2] + 18.0];
+                    let up_tr = collider.trace_box(enemy.origin, up_pos, mins, maxs);
+                    if !up_tr.allsolid {
+                        let step_next = [
+                            up_tr.endpos[0] + dx_p,
+                            up_tr.endpos[1] + dy_p,
+                            up_tr.endpos[2],
+                        ];
+                        let fwd_tr = collider.trace_box(up_tr.endpos, step_next, mins, maxs);
+                        if fwd_tr.fraction >= 0.95 && !fwd_tr.allsolid {
+                            let down_end =
+                                [fwd_tr.endpos[0], fwd_tr.endpos[1], fwd_tr.endpos[2] - 20.0];
+                            let dn_tr = collider.trace_box(fwd_tr.endpos, down_end, mins, maxs);
+                            if !dn_tr.allsolid {
+                                let landed =
+                                    [dn_tr.endpos[0], dn_tr.endpos[1], dn_tr.endpos[2] + 0.125];
+                                if enemy_check_bottom(collider, landed, mins, maxs) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                };
+
+                // `SV_MoveToGoal` (`WinQuake/sv_move.c:421-425`) on 10 Hz `ai_think_tick`:
+                // `if ((rand()&3)==1 || !SV_StepDirection(ideal_yaw, dist)) SV_NewChaseDir()`!
+                if ai_think_tick || enemy.repath_timer < -0.5 {
+                    let r_bits = ((rand_signed() * 0.5 + 0.5) * 16.0) as u32;
+                    let cur_quant = ((enemy.move_yaw / 45.0).round() * 45.0).rem_euclid(360.0);
+                    enemy.move_yaw = cur_quant;
+                    if melee_charging {
+                        // `ai_charge`: face target directly (`ai.qc:545`).
+                        enemy.move_yaw = ((target_yaw / 45.0).round() * 45.0).rem_euclid(360.0);
+                        enemy.repath_timer = 0.0;
+                    } else if enemy.classname == "monster_wizard"
+                        && horiz_dist < 300.0
+                        && monster_has_los
+                    {
+                        // `wizard.qc:ai_run_slide`: strafe perpendicular (`±90°`) to player!
+                        let slide_yaw = (target_yaw + 90.0 * enemy.strafe_dir).rem_euclid(360.0);
+                        let q_slide = ((slide_yaw / 45.0).round() * 45.0).rem_euclid(360.0);
+                        if can_step_yaw(q_slide) {
+                            enemy.move_yaw = q_slide;
+                            enemy.repath_timer = 0.0;
+                        } else {
+                            enemy.strafe_dir = -enemy.strafe_dir;
+                            let alt = (((target_yaw + 90.0 * enemy.strafe_dir) / 45.0).round()
+                                * 45.0)
+                                .rem_euclid(360.0);
+                            enemy.move_yaw = alt;
+                            enemy.repath_timer = 0.0;
+                        }
+                    } else if (r_bits & 3) == 1
+                        || (steer_dx * enemy.move_yaw.to_radians().cos()
+                            + steer_dy * enemy.move_yaw.to_radians().sin()
+                            < 0.0)
+                        || !can_step_yaw(enemy.move_yaw)
+                    {
+                        // Authentic `SV_NewChaseDir` (`WinQuake/sv_move.c:340-412`):
+                        let olddir = ((enemy.move_yaw / 45.0).round() * 45.0).rem_euclid(360.0);
+                        let turnaround = (olddir + 180.0).rem_euclid(360.0);
+                        let d1: Option<f32> = if steer_dx > 10.0 {
+                            Some(0.0)
+                        } else if steer_dx < -10.0 {
+                            Some(180.0)
+                        } else {
+                            None
+                        };
+                        let d2: Option<f32> = if steer_dy > 10.0 {
+                            Some(90.0)
+                        } else if steer_dy < -10.0 {
+                            Some(270.0)
+                        } else {
+                            None
+                        };
+                        let diag: Option<f32> = match (d1, d2) {
+                            (Some(0.0), Some(90.0)) => Some(45.0),
+                            (Some(0.0), Some(270.0)) => Some(315.0),
+                            (Some(180.0), Some(90.0)) => Some(135.0),
+                            (Some(180.0), Some(270.0)) => Some(225.0),
+                            _ => None,
+                        };
+                        let mut cands: [Option<f32>; 12] = [None; 12];
+                        let mut n_c = 0usize;
+                        // Direct route ~33% of re-picks (`sv_move.c` tries diagonal first unless turnaround).
+                        if let Some(dg) = diag {
+                            if (dg - turnaround).abs() > 1.0 && (r_bits & 4) != 0 {
+                                cands[n_c] = Some(dg);
+                                n_c += 1;
+                            }
+                        }
+                        let (first_card, second_card) =
+                            if (r_bits & 1) != 0 || steer_dy.abs() > steer_dx.abs() {
+                                (d2, d1)
+                            } else {
+                                (d1, d2)
+                            };
+                        if let Some(c) = first_card {
+                            if (c - turnaround).abs() > 1.0 {
+                                cands[n_c] = Some(c);
+                                n_c += 1;
+                            }
+                        }
+                        if let Some(dg) = diag {
+                            if (dg - turnaround).abs() > 1.0 {
+                                cands[n_c] = Some(dg);
+                                n_c += 1;
+                            }
+                        }
+                        if let Some(c) = second_card {
+                            if (c - turnaround).abs() > 1.0 {
+                                cands[n_c] = Some(c);
+                                n_c += 1;
+                            }
+                        }
+                        if (olddir - turnaround).abs() > 1.0 {
+                            cands[n_c] = Some(olddir);
+                            n_c += 1;
+                        }
+                        let sweep_dirs: [f32; 8] = if (r_bits & 2) != 0 {
+                            [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0]
+                        } else {
+                            [315.0, 270.0, 225.0, 180.0, 135.0, 90.0, 45.0, 0.0]
+                        };
+                        let mut picked = false;
+                        for cand in cands.iter().take(n_c).flatten() {
+                            if can_step_yaw(*cand) {
+                                enemy.move_yaw = *cand;
+                                picked = true;
+                                break;
+                            }
+                        }
+                        if !picked {
+                            for &sd in &sweep_dirs {
+                                if (sd - turnaround).abs() > 1.0 && can_step_yaw(sd) {
+                                    enemy.move_yaw = sd;
+                                    picked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !picked && can_step_yaw(turnaround) {
+                            enemy.move_yaw = turnaround;
+                            picked = true;
+                        }
+                        enemy.repath_timer = if picked { 0.0 } else { -0.25 };
+                    } else {
+                        enemy.repath_timer = 0.0;
+                    }
                 }
+
+                // Turn `enemy.yaw` toward `move_yaw` at authentic `yaw_speed = 200 deg/s` (`20° / 0.1s`).
+                let ideal_move_yaw = if melee_charging {
+                    target_yaw
+                } else {
+                    enemy.move_yaw
+                };
+                enemy.yaw = change_yaw(enemy.yaw, ideal_move_yaw, 200.0 * dt);
+
+                // `SV_StepDirection` facing gate (`WinQuake/sv_move.c:249-253`):
+                // do NOT translate until turned within `<= 45°` of `ideal_move_yaw`!
+                let yaw_delta =
+                    ((enemy.yaw - ideal_move_yaw + 540.0).rem_euclid(360.0) - 180.0).abs();
+                if yaw_delta <= 45.0 && enemy.repath_timer >= -0.1 {
+                    let step = eff_move_speed * dt;
+                    let ang = ideal_move_yaw.to_radians();
+                    let dir_x = ang.cos();
+                    let dir_y = ang.sin();
+                    if is_fly_or_swim {
+                        // Authentic 2-pass `SV_movestep` (`WinQuake/sv_move.c:123-155`) for `FL_FLY | FL_SWIM`:
+                        // Pass 0: horizontal + `±80 u/s` vertical toward target eye height;
+                        // Pass 1: pure horizontal if ceiling/floor blocked Pass 0;
+                        // Pass 2: pure vertical if wall blocked horizontal while at wrong altitude!
+                        let eye_dz = (target_origin[2] + 16.0) - (enemy.origin[2] + 16.0);
+                        let vz_step = if eye_dz > 40.0 {
+                            80.0 * dt
+                        } else if eye_dz < -8.0 {
+                            -80.0 * dt
+                        } else {
+                            (eye_dz * 2.0 * dt).clamp(-80.0 * dt, 80.0 * dt)
+                        };
+                        let try_3d = [
+                            enemy.origin[0] + dir_x * step,
+                            enemy.origin[1] + dir_y * step,
+                            enemy.origin[2] + vz_step,
+                        ];
+                        let tr0 = collider.trace_box(enemy.origin, try_3d, mins, maxs);
+                        if tr0.fraction > 0.25 && !tr0.allsolid {
+                            enemy.origin = tr0.endpos;
+                            moved = true;
+                        } else {
+                            let try_xy = [
+                                enemy.origin[0] + dir_x * step,
+                                enemy.origin[1] + dir_y * step,
+                                enemy.origin[2],
+                            ];
+                            let tr1 = collider.trace_box(enemy.origin, try_xy, mins, maxs);
+                            if tr1.fraction > 0.25 && !tr1.allsolid {
+                                enemy.origin = tr1.endpos;
+                                moved = true;
+                            } else if vz_step.abs() > 1e-4 {
+                                let try_z =
+                                    [enemy.origin[0], enemy.origin[1], enemy.origin[2] + vz_step];
+                                let tr2 = collider.trace_box(enemy.origin, try_z, mins, maxs);
+                                if tr2.fraction > 0.25 && !tr2.allsolid {
+                                    enemy.origin = tr2.endpos;
+                                    moved = true;
+                                }
+                            }
+                        }
+                        if !moved {
+                            enemy.repath_timer = -1.0;
+                        }
+                    } else {
+                        let next = [
+                            enemy.origin[0] + dir_x * step,
+                            enemy.origin[1] + dir_y * step,
+                            enemy.origin[2],
+                        ];
+                        let tr = collider.trace_box(enemy.origin, next, mins, maxs);
+                        if tr.fraction > 0.25
+                            && !tr.allsolid
+                            && enemy_check_bottom(collider, tr.endpos, mins, maxs)
+                        {
+                            enemy.origin = tr.endpos;
+                            moved = true;
+                        } else {
+                            let up_pos = [enemy.origin[0], enemy.origin[1], enemy.origin[2] + 18.0];
+                            let up_tr = collider.trace_box(enemy.origin, up_pos, mins, maxs);
+                            if !up_tr.allsolid {
+                                let step_next = [
+                                    up_tr.endpos[0] + dir_x * step,
+                                    up_tr.endpos[1] + dir_y * step,
+                                    up_tr.endpos[2],
+                                ];
+                                let fwd_tr =
+                                    collider.trace_box(up_tr.endpos, step_next, mins, maxs);
+                                if fwd_tr.fraction > 0.25 && !fwd_tr.allsolid {
+                                    let down_end = [
+                                        fwd_tr.endpos[0],
+                                        fwd_tr.endpos[1],
+                                        fwd_tr.endpos[2] - 20.0,
+                                    ];
+                                    let dn_tr =
+                                        collider.trace_box(fwd_tr.endpos, down_end, mins, maxs);
+                                    if !dn_tr.allsolid {
+                                        let landed = [
+                                            dn_tr.endpos[0],
+                                            dn_tr.endpos[1],
+                                            dn_tr.endpos[2] + 0.125,
+                                        ];
+                                        if enemy_check_bottom(collider, landed, mins, maxs) {
+                                            enemy.origin = landed;
+                                            moved = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !moved {
+                            enemy.repath_timer = -1.0;
+                        }
+                    }
+                }
+            } else {
+                // Stopped, flinching, winding up, or firing: smoothly face target (`ai_face` at `200 deg/s`).
+                enemy.yaw = change_yaw(enemy.yaw, target_yaw, 200.0 * dt);
             }
 
             // Authentic 2-stage attack flow (`fight.qc:CheckAttack`/`SoldierCheckAttack` + `soldier.qc:army_atk1..5`):
@@ -18625,7 +19852,7 @@ impl LevelGameplay {
                 EnemyAttackStyle::Q3Bot => 900.0 + (self.skill.max(0) as f32 * 800.0),
                 _ => 980.0,
             };
-            let yaw_err = ((ideal_yaw - enemy.yaw + 540.0).rem_euclid(360.0) - 180.0).abs();
+            let yaw_err = ((target_yaw - enemy.yaw + 540.0).rem_euclid(360.0) - 180.0).abs();
             let facing_ideal = yaw_err <= 45.0;
             // Authentic `CheckDogJump` (`dog.qc:274-298`) & `CheckDemonJump` (`demon.qc:217-245`) Z & range gates!
             let leaper_can_engage = if enemy.attack_style != EnemyAttackStyle::Leaper {
@@ -26156,28 +27383,75 @@ fn classify_enemy(
     }
 }
 
-fn door_sound(family: GameFamily) -> &'static str {
+fn door_sound_for(family: GameFamily, sounds: i32) -> Option<&'static str> {
     match family {
-        GameFamily::Q1 => "doors/doormove1.wav",
+        // Authentic `progs106/doors.qc:448-482`:
+        // 0 = silent, 1 = doormv1, 2 = hydro1, 3 = stndr1, 4 = ddoor1!
+        GameFamily::Q1 => match sounds {
+            0 => None,
+            2 => Some("doors/hydro1.wav"),
+            3 => Some("doors/stndr1.wav"),
+            4 => Some("doors/ddoor1.wav"),
+            _ => Some("doors/doormv1.wav"),
+        },
+        // Authentic `quake-2/game/g_func.c:1142`: `sounds == 1` is silent!
+        GameFamily::Q2 => {
+            if sounds == 1 {
+                None
+            } else {
+                Some("doors/dr1_strt.wav")
+            }
+        }
+        GameFamily::Q3 => Some("sound/movers/doors/dr1_strt.wav"),
+    }
+}
+
+fn door_stop_sound_for(family: GameFamily, sounds: i32) -> Option<&'static str> {
+    match family {
+        GameFamily::Q1 => match sounds {
+            0 => None,
+            2 => Some("doors/hydro2.wav"),
+            3 => Some("doors/stndr2.wav"),
+            4 => Some("doors/ddoor2.wav"),
+            _ => Some("doors/drclos4.wav"),
+        },
+        GameFamily::Q2 => {
+            if sounds == 1 {
+                None
+            } else {
+                Some("doors/dr1_end.wav")
+            }
+        }
+        GameFamily::Q3 => Some("sound/movers/doors/dr1_end.wav"),
+    }
+}
+
+fn secret_door_sound_for(family: GameFamily, sounds: i32) -> &'static str {
+    match family {
+        // Authentic `progs106/doors.qc:734-764`: default `sounds == 0 -> 3` (`basesec1.wav`).
+        GameFamily::Q1 => match sounds {
+            1 => "doors/winch2.wav",
+            2 => "doors/airdoor1.wav",
+            _ => "doors/basesec1.wav",
+        },
         GameFamily::Q2 => "doors/dr1_strt.wav",
         GameFamily::Q3 => "sound/movers/doors/dr1_strt.wav",
     }
 }
 
-fn door_stop_sound(family: GameFamily) -> &'static str {
+fn plat_sound_for(family: GameFamily, sounds: i32) -> &'static str {
     match family {
-        GameFamily::Q1 => "doors/drclos4.wav",
-        GameFamily::Q2 => "doors/dr1_end.wav",
-        GameFamily::Q3 => "sound/movers/doors/dr1_end.wav",
+        GameFamily::Q1 => match sounds {
+            1 => "plats/plat1.wav",
+            _ => "plats/medplat1.wav",
+        },
+        GameFamily::Q2 => "plats/pt1_strt.wav",
+        GameFamily::Q3 => "sound/movers/plats/pt1_strt.wav",
     }
 }
 
 fn plat_sound(family: GameFamily) -> &'static str {
-    match family {
-        GameFamily::Q1 => "plats/medplat1.wav",
-        GameFamily::Q2 => "plats/pt1_strt.wav",
-        GameFamily::Q3 => "sound/movers/plats/pt1_strt.wav",
-    }
+    plat_sound_for(family, 2)
 }
 
 fn plat_stop_sound(family: GameFamily) -> &'static str {
@@ -26188,11 +27462,24 @@ fn plat_stop_sound(family: GameFamily) -> &'static str {
     }
 }
 
-fn button_sound(family: GameFamily) -> &'static str {
+fn button_sound_for(family: GameFamily, sounds: i32) -> Option<&'static str> {
     match family {
-        GameFamily::Q1 => "buttons/airbut1.wav",
-        GameFamily::Q2 => "switches/butn2.wav",
-        GameFamily::Q3 => "sound/movers/switches/butn2.wav",
+        // Authentic `progs106/buttons.qc:90-109`:
+        // 0 = airbut1, 1 = switch21, 2 = switch02, 3 = switch04.
+        GameFamily::Q1 => Some(match sounds {
+            1 => "buttons/switch21.wav",
+            2 => "buttons/switch02.wav",
+            3 => "buttons/switch04.wav",
+            _ => "buttons/airbut1.wav",
+        }),
+        GameFamily::Q2 => {
+            if sounds == 1 {
+                None
+            } else {
+                Some("switches/butn2.wav")
+            }
+        }
+        GameFamily::Q3 => Some("sound/movers/switches/butn2.wav"),
     }
 }
 
@@ -29018,5 +30305,295 @@ mod tests {
             q2.glowing_projectiles().is_empty(),
             "Q2 Blaster 3D laser/tris.md2 must NOT be covered by a glowing orb"
         );
+    }
+
+    #[test]
+    fn rapid_fire_recoil_never_climbs_and_fires_along_true_pitch() {
+        let world = synthetic_world("");
+        let mut gp = LevelGameplay::from_decoded(&world, GameFamily::Q1, ([0.0, 0.0, 24.0], 0.0));
+        gp.give_all();
+        let collider = WorldCollider::empty();
+        let mut player = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+        let mut input = crate::player_controller::PlayerInputState {
+            attack: true,
+            ..Default::default()
+        };
+        // Test Nailgun (slot 3), Super Nailgun (slot 4), and Lightning Gun (slot 7) over 30 consecutive shots!
+        for slot in [3usize, 4, 7] {
+            player.active_weapon_slot = slot;
+            player.pitch = 0.0;
+            player.punch_pitch = 0.0;
+            for _ in 0..240 {
+                let (fired, _, _) = player.step(1.0 / 72.0, &mut input, &collider);
+                if fired {
+                    assert!(gp.fire_weapon(&mut player, &collider));
+                }
+                assert!(
+                    player.punch_pitch >= -2.05 && player.punch_pitch <= 0.0,
+                    "slot {slot} punch_pitch climbed out of [-2, 0]: {}",
+                    player.punch_pitch
+                );
+                assert!(
+                    player.pitch.abs() < 1e-5,
+                    "slot {slot} mutated player.pitch: {}",
+                    player.pitch
+                );
+            }
+        }
+        // Verify nails fly strictly level (`vz == 0`) when `player.pitch == 0` even while `punch_pitch == -2`!
+        let nail = gp.projectiles.last().expect("nail spawned");
+        assert!(
+            nail.velocity[2].abs() < 1e-3,
+            "nail trajectory bent upward by punch_pitch! vz={}",
+            nail.velocity[2]
+        );
+    }
+
+    #[test]
+    fn flying_monsters_move_when_alive_and_fall_to_ground_on_death_and_idle_uses_attn_idle() {
+        let mut uworld = quake_engine::spatial::UnifiedWorld::new();
+        uworld.add_brush(quake_engine::spatial::PlanarBrush::from_aabb(
+            quake_engine::contracts::vec3(-1024.0, -1024.0, -32.0),
+            quake_engine::contracts::vec3(1024.0, 1024.0, 0.0),
+            quake_engine::contracts::ContentMask::SOLID,
+            quake_engine::contracts::SurfaceFlags::NONE,
+        ));
+        let collider = WorldCollider::from_unified(uworld);
+
+        let world = synthetic_world(
+            r#"
+{ "classname" "monster_wizard" "origin" "360 0 180" "angle" "180" }
+{ "classname" "monster_dog" "origin" "320 120 24" "angle" "0" }
+"#,
+        );
+        let mut gp = LevelGameplay::from_decoded(&world, GameFamily::Q1, ([0.0, 0.0, 24.0], 0.0));
+        let mut player = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+
+        // Step 1.5s: Wizard (Scrag) must alert AND move horizontally & vertically (`grounded == false, flying == true`)!
+        let start_wiz = gp.enemies[0].origin;
+        let start_dog_x = gp.enemies[1].origin[0];
+        // Dog starts facing `angle = 0` (180° away from player at x=0); force alert and verify `SV_StepDirection`
+        // prevents instant frame-1 backward sprinting while turning!
+        gp.enemies[1].alerted = true;
+        gp.enemies[1].repath_timer = 0.0;
+        gp.step(1.0 / 72.0, 1.0 / 72.0, &mut player, &collider);
+        assert!(
+            (gp.enemies[1].origin[0] - start_dog_x).abs() < 1e-3,
+            "Dog facing 180 deg away must turn in place before stepping (`SV_StepDirection`)"
+        );
+
+        let mut t = 0.02;
+        for _ in 0..110 {
+            t += 1.0 / 72.0;
+            gp.step(1.0 / 72.0, t, &mut player, &collider);
+        }
+        let mid_wiz = gp.enemies[0].origin;
+        let moved_dist = ((mid_wiz[0] - start_wiz[0]).powi(2)
+            + (mid_wiz[1] - start_wiz[1]).powi(2)
+            + (mid_wiz[2] - start_wiz[2]).powi(2))
+        .sqrt();
+        assert!(
+            gp.enemies[0].alerted && moved_dist > 25.0,
+            "Flying monster_wizard failed to move! start={start_wiz:?}, mid={mid_wiz:?}"
+        );
+
+        // Force idle sound emission and verify `ATTN_IDLE = 2.0`.
+        gp.pending_sounds.clear();
+        gp.enemies[0].idle_sound_timer = 0.0;
+        t += 1.0 / 72.0;
+        gp.step(1.0 / 72.0, t, &mut player, &collider);
+        let idle_evt = gp
+            .pending_sounds
+            .iter()
+            .find(|s| s.path.contains("idle"))
+            .expect("wizard idle sound emitted within 500u");
+        assert!(
+            (idle_evt.attenuation - 2.0).abs() < 1e-4,
+            "Monster idle sound must use ATTN_IDLE (2.0), got {}",
+            idle_evt.attenuation
+        );
+
+        // Kill the flying wizard (non-gib damage = 80) and verify corpse falls to the ground (`z ~ 24`)!
+        gp.damage_enemy_from(0, 80, None, None);
+        assert!(!gp.enemies[0].alive && !gp.enemies[0].gibbed);
+        for _ in 0..144 {
+            t += 1.0 / 72.0;
+            gp.step(1.0 / 72.0, t, &mut player, &collider);
+        }
+        assert!(
+            gp.enemies[0].grounded && gp.enemies[0].origin[2] < 30.0,
+            "Dead flying wizard remained floating in mid-air! z={}, grounded={}",
+            gp.enemies[0].origin[2],
+            gp.enemies[0].grounded
+        );
+    }
+
+    #[test]
+    fn e1m1_and_e1m2_real_bsp_triggers_contraption_doors_and_spikeshooters() {
+        let pak_path = std::path::Path::new("/home/buzzkill/qfiles/Quake/Id1/PAK0.PAK");
+        if !pak_path.exists() {
+            return;
+        }
+        let pak_bytes = std::fs::read(pak_path).expect("read PAK0.PAK");
+        let pak = quake_formats::PakReader::parse(&pak_bytes).expect("parse PAK0.PAK");
+
+        // 1. Real `e1m1.bsp`: shoot BOTH recessed switches (`*16` -> `t4` starting-room alcove switch,
+        //    and `*40` -> `t18` courtyard secret switch) with Q1 Shotgun against real `e1m1_col`!
+        let e1m1_ent = pak.find("maps/e1m1.bsp").expect("e1m1.bsp entry");
+        let e1m1_bytes = pak.read(&pak_bytes, e1m1_ent).expect("read e1m1.bsp");
+        let e1m1_map =
+            quake_formats::q1_bsp::read_q1_bsp(&e1m1_bytes, "maps/e1m1.bsp").expect("parse e1m1");
+        let e1m1_dec = DecodedWorld::Q1(quake_formats::q1_bsp::adapt_q1_bsp_full(&e1m1_map));
+        let mut e1m1_col = WorldCollider::from_decoded(&e1m1_dec);
+        let mut e1m1_gp = LevelGameplay::from_decoded(
+            &e1m1_dec,
+            GameFamily::Q1,
+            ([512.0, 2016.0, -110.0], 180.0),
+        );
+        e1m1_col.set_dynamic_aabbs(e1m1_gp.solid_mover_aabbs());
+        // Shoot `*16` (`mins=(449,2001,-103), maxs=(455,2031,-73)`, center `(452, 2016, -88)`) from `(512, 2016, -110)` (`eye_z = -88`)!
+        let mut p1 = PlayerController::new(GameFamily::Q1, [512.0, 2016.0, -110.0], 180.0);
+        p1.pitch = 0.0;
+        p1.active_weapon_slot = 1; // Q1 Shotgun
+        assert!(e1m1_gp.fire_weapon(&mut p1, &e1m1_col));
+        let sw16 = e1m1_gp
+            .triggers
+            .iter()
+            .find(|t| t.target == "t4" && t.max_health > 0)
+            .expect("e1m1 alcove switch *16");
+        assert!(
+            sw16.cooldown > 0.0 || !sw16.enabled,
+            "Shooting e1m1 starting-room switch *16 with Q1 Shotgun must activate t4!"
+        );
+
+        // Shoot `*40` (`mins=(145,3057,-15), maxs=(175,3063,15)`, center `(160, 3060, 0)`) from `(160, 3000, -22)` (`eye_z = 0`)!
+        p1.origin = [160.0, 3000.0, -22.0];
+        p1.yaw = 90.0;
+        p1.pitch = 0.0;
+        p1.fire_cooldown = 0.0;
+        assert!(e1m1_gp.fire_weapon(&mut p1, &e1m1_col));
+        let sec_door = e1m1_gp
+            .movers
+            .iter()
+            .find(|m| m.targetname.as_deref() == Some("t18"))
+            .expect("e1m1 secret door t18");
+        assert!(
+            sec_door.secret_stage >= 1,
+            "Shooting e1m1 switch *40 with Q1 Shotgun must open secret door t18!"
+        );
+
+        // 2. Real `e1m2.bsp`:
+        //    (a) `trap_spikeshooter` (`targetname = t121`, `spawnflags = 1024 / 769`) emits `weapons/spike2.wav`!
+        //    (b) Double door `*49` + `*50` (`targetname = t122`, `"This door is opened elsewhere..."`) links BOTH halves,
+        //        opens BOTH halves when `t122` activates, and clears `message` permanently!
+        //    (c) Silver-key room contraption: stepping on floor button `*16` (`targetname = t71`, `target = t65`)
+        //        depresses `*16` (`alt_frame == true`), starts `func_train` blocks `*17` & `*18` (`t65`),
+        //        docks them permanently at `t64` & `t68` (`wait == -1`), and after `4.7s` (`*20` `trigger_once`)
+        //        opens BOTH halves of double door `*15`+`*19` AND all 5 iron cage bars `*23..*27` (`t73`)!
+        let e1m2_ent = pak.find("maps/e1m2.bsp").expect("e1m2.bsp entry");
+        let e1m2_bytes = pak.read(&pak_bytes, e1m2_ent).expect("read e1m2.bsp");
+        let e1m2_map =
+            quake_formats::q1_bsp::read_q1_bsp(&e1m2_bytes, "maps/e1m2.bsp").expect("parse e1m2");
+        let e1m2_dec = DecodedWorld::Q1(quake_formats::q1_bsp::adapt_q1_bsp_full(&e1m2_map));
+        let e1m2_col = WorldCollider::from_decoded(&e1m2_dec);
+        let mut e1m2_gp =
+            LevelGameplay::from_decoded(&e1m2_dec, GameFamily::Q1, ([-96.0, 288.0, 323.0], 90.0));
+        let mut p2 = PlayerController::new(GameFamily::Q1, [-96.0, 288.0, 323.0], 90.0);
+
+        // (a) Trigger `t121` nail trap and verify `weapons/spike2.wav` is emitted!
+        e1m2_gp.pending_sounds.clear();
+        e1m2_gp.activate_target("t121");
+        assert!(
+            e1m2_gp
+                .pending_sounds
+                .iter()
+                .any(|s| s.path == "weapons/spike2.wav"),
+            "e1m2 trap_spikeshooter (spawnflags 1024/769) must emit weapons/spike2.wav!"
+        );
+
+        // (b) Trigger `t122` (`item_key1` pickup target) -> BOTH `*49` and `*50` must open and clear `message`!
+        e1m2_gp.activate_target("t122");
+        let m49 = e1m2_gp
+            .movers
+            .iter()
+            .find(|m| m.model_index == 49)
+            .expect("*49");
+        let m50 = e1m2_gp
+            .movers
+            .iter()
+            .find(|m| m.model_index == 50)
+            .expect("*50");
+        assert_eq!(
+            m49.link_group, m50.link_group,
+            "*49 and *50 must share link_group"
+        );
+        assert_eq!(m49.state, MoverState::Opening);
+        assert_eq!(
+            m50.state,
+            MoverState::Opening,
+            "Right half *50 of double door must also open!"
+        );
+        assert!(
+            m49.message.is_none() && m50.message.is_none(),
+            "Opened door must clear 'This door is opened elsewhere...' permanently!"
+        );
+
+        // (c) Stand on `*16` (`(-96, 288, 323)`, feet at `299 == *16.maxs.z`):
+        //     Verify `*15` and `*19` are still CLOSED at t=0.5s (not prematurely auto-opened!),
+        //     `*16` depressed (`alt_frame == true`), `*17` & `*18` moving, and after `5.0s`
+        //     `*17` & `*18` docked (`train_finished == true`) and `*15`, `*19`, and `*23..*27` ALL OPEN!
+        let mut t = 0.0;
+        for _ in 0..36 {
+            t += 1.0 / 72.0;
+            e1m2_gp.step(1.0 / 72.0, t, &mut p2, &e1m2_col);
+        }
+        let btn16 = e1m2_gp
+            .movers
+            .iter()
+            .find(|m| m.model_index == 16)
+            .expect("*16 floor button");
+        assert!(
+            btn16.alt_frame && btn16.state != MoverState::Closed,
+            "Floor button *16 (targetname t71) must depress and switch to dark alt_frame on player step!"
+        );
+        let d19_early = e1m2_gp
+            .movers
+            .iter()
+            .find(|m| m.model_index == 19)
+            .expect("*19");
+        assert_eq!(
+            d19_early.state,
+            MoverState::Closed,
+            "Door *19 linked to t73 *15 must NOT open prematurely before 4.7s sequence finishes!"
+        );
+
+        // Advance past 4.7s (`360` more ticks = +5.0s -> total 5.5s).
+        for _ in 0..360 {
+            t += 1.0 / 72.0;
+            e1m2_gp.step(1.0 / 72.0, t, &mut p2, &e1m2_col);
+        }
+        for train_idx in [17usize, 18] {
+            let trn = e1m2_gp
+                .movers
+                .iter()
+                .find(|m| m.model_index == train_idx)
+                .expect("train");
+            assert!(
+                trn.train_finished && !trn.train_active,
+                "Train *{train_idx} must dock permanently at wait=-1 path_corner!"
+            );
+        }
+        for door_idx in [15usize, 19, 23, 24, 25, 26, 27] {
+            let dm = e1m2_gp
+                .movers
+                .iter()
+                .find(|m| m.model_index == door_idx)
+                .expect("t73 door/bar");
+            assert!(
+                matches!(dm.state, MoverState::Opening | MoverState::Open(_)),
+                "e1m2 t73 mover *{door_idx} failed to open! state={:?}",
+                dm.state
+            );
+        }
     }
 }

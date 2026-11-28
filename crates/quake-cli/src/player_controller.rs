@@ -749,10 +749,9 @@ impl WorldCollider {
 impl SpatialQuery for WorldCollider {
     fn trace(&self, start: Vec3, end: Vec3, profile: &TraceProfile) -> TraceOutcome {
         let mut best = self.unified.trace(start, end, profile);
-        if !self.dynamic_aabbs.is_empty()
-            && !profile.ignore_non_bsp
-            && profile.mask.intersects(ContentMask::SOLID)
-        {
+        // `dynamic_aabbs` are inline `SOLID_BSP` brush movers (doors, lifts, bridges);
+        // per `WinQuake/world.c:832`, `MOVE_NOMONSTERS` (`ignore_non_bsp`) still clips against `SOLID_BSP`!
+        if !self.dynamic_aabbs.is_empty() && profile.mask.intersects(ContentMask::SOLID) {
             let (smins, smaxs) = profile.shape.bounds();
             let sw_min = vec3(
                 start.x.min(end.x) + smins.x - 1.0,
@@ -1481,7 +1480,7 @@ impl PlayerController {
                 )
             }
             GrappleStyle::Q1Rogue => {
-                self.punch_pitch -= 2.0;
+                self.punch_pitch = self.punch_pitch.min(-2.0);
                 self.hook_sound_queue.push("weapons/chain1.wav");
                 (
                     [
@@ -1823,7 +1822,11 @@ impl PlayerController {
         self.shot_counter = self.shot_counter.wrapping_add(1);
         self.barrel_spin_timer = 1.0;
         self.weapon_kick = 1.0;
-        self.punch_pitch -= kick_pitch;
+        // Authentic `weapons.qc` (`self.punchangle_x = -2;`) & `p_weapon.c` (`kick_angles[0] = ...;`):
+        // assign temporary view punch rather than accumulating unboundedly across rapid-fire ticks!
+        if kick_pitch > 0.0 {
+            self.punch_pitch = self.punch_pitch.min(-kick_pitch);
+        }
     }
 
     /// Normalized `[0.0, 1.0)` progress through the active weapon firing animation.
