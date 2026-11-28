@@ -2886,8 +2886,8 @@ fn decode_q3_tga_icon(
 /// - Q3 (`pak0.pk3`): `bigchars`, `gfx/2d/numbers/zero_32b..nine_32b`, `minus_32b`, `icons/iconr_yellow`/`red`,
 ///   `gfx/2d/select`, `icons/noammo`, `models/players/<char>/icon_default`, `gfx/2d/crosshaira`, `icons/iconw_*`, `icons/icona_*` (`cgame/cg_draw.c`).
 fn load_level_hud_assets(
-    map_reader: &CatalogSceneAssetReader,
-    map_family: GameFamily,
+    hud_reader: &CatalogSceneAssetReader,
+    hud_family: GameFamily,
     weapon_reader: &CatalogSceneAssetReader,
     weapon_family: GameFamily,
     character_model: &str,
@@ -2900,11 +2900,11 @@ fn load_level_hud_assets(
 ) {
     let mut native = NativeHudAssets::default();
 
-    // 1. Load native `conchars`/`bigchars` font AND complete native HUD sprites from the map family.
-    let hud_font = match map_family {
+    // 1. Load native `conchars`/`bigchars` font AND complete native HUD sprites from the player character's family.
+    let hud_font = match hud_family {
         GameFamily::Q1 => (|| -> Option<HudBitmapFont> {
-            let wad_bytes = map_reader.read("gfx.wad").ok().flatten()?.bytes;
-            let pal_bytes = map_reader.read("gfx/palette.lmp").ok().flatten()?.bytes;
+            let wad_bytes = hud_reader.read("gfx.wad").ok().flatten()?.bytes;
+            let pal_bytes = hud_reader.read("gfx/palette.lmp").ok().flatten()?.bytes;
             let pal = quake_formats::palette::decode_palette(&pal_bytes).ok()?;
             let wad = quake_formats::wad::decode_wad(&wad_bytes, "gfx.wad").ok()?;
 
@@ -2926,7 +2926,7 @@ fn load_level_hud_assets(
             };
 
             let load_qpic_file = |rel_path: &str, transparent: Option<u8>| -> Option<HudIcon> {
-                let asset = map_reader.read(rel_path).ok().flatten()?;
+                let asset = hud_reader.read(rel_path).ok().flatten()?;
                 let qpic = quake_formats::indexed::decode_qpic(&asset.bytes, rel_path).ok()?;
                 let rgba = indexed_to_rgba(&qpic.indices, &pal, transparent);
                 register_hud_rgba(
@@ -3045,7 +3045,7 @@ fn load_level_hud_assets(
             })
         })(),
         GameFamily::Q2 => (|| -> Option<HudBitmapFont> {
-            let pal = map_reader
+            let pal = hud_reader
                 .read("pics/colormap.pcx")
                 .ok()
                 .flatten()
@@ -3057,30 +3057,30 @@ fn load_level_hud_assets(
             let p_ref = pal.as_deref();
             for d in 0..10 {
                 native.q2_nums[d] =
-                    decode_q2_pcx_icon(map_reader, images, &format!("pics/num_{d}.pcx"), p_ref);
+                    decode_q2_pcx_icon(hud_reader, images, &format!("pics/num_{d}.pcx"), p_ref);
                 native.q2_anums[d] =
-                    decode_q2_pcx_icon(map_reader, images, &format!("pics/anum_{d}.pcx"), p_ref);
+                    decode_q2_pcx_icon(hud_reader, images, &format!("pics/anum_{d}.pcx"), p_ref);
             }
             native.q2_nums[10] =
-                decode_q2_pcx_icon(map_reader, images, "pics/num_minus.pcx", p_ref);
+                decode_q2_pcx_icon(hud_reader, images, "pics/num_minus.pcx", p_ref);
             native.q2_anums[10] =
-                decode_q2_pcx_icon(map_reader, images, "pics/anum_minus.pcx", p_ref);
-            native.q2_field3 = decode_q2_pcx_icon(map_reader, images, "pics/field_3.pcx", p_ref);
-            native.q2_health = decode_q2_pcx_icon(map_reader, images, "pics/i_health.pcx", p_ref);
+                decode_q2_pcx_icon(hud_reader, images, "pics/anum_minus.pcx", p_ref);
+            native.q2_field3 = decode_q2_pcx_icon(hud_reader, images, "pics/field_3.pcx", p_ref);
+            native.q2_health = decode_q2_pcx_icon(hud_reader, images, "pics/i_health.pcx", p_ref);
             native.q2_armors = [
-                decode_q2_pcx_icon(map_reader, images, "pics/i_jacketarmor.pcx", p_ref),
-                decode_q2_pcx_icon(map_reader, images, "pics/i_combatarmor.pcx", p_ref),
-                decode_q2_pcx_icon(map_reader, images, "pics/i_bodyarmor.pcx", p_ref),
+                decode_q2_pcx_icon(hud_reader, images, "pics/i_jacketarmor.pcx", p_ref),
+                decode_q2_pcx_icon(hud_reader, images, "pics/i_combatarmor.pcx", p_ref),
+                decode_q2_pcx_icon(hud_reader, images, "pics/i_bodyarmor.pcx", p_ref),
             ];
             native.q2_powershield =
-                decode_q2_pcx_icon(map_reader, images, "pics/i_powershield.pcx", p_ref);
+                decode_q2_pcx_icon(hud_reader, images, "pics/i_powershield.pcx", p_ref);
             native.q2_powerups = [
-                decode_q2_pcx_icon(map_reader, images, "pics/p_quad.pcx", p_ref),
-                decode_q2_pcx_icon(map_reader, images, "pics/p_invulnerability.pcx", p_ref),
-                decode_q2_pcx_icon(map_reader, images, "pics/p_envirosuit.pcx", p_ref),
+                decode_q2_pcx_icon(hud_reader, images, "pics/p_quad.pcx", p_ref),
+                decode_q2_pcx_icon(hud_reader, images, "pics/p_invulnerability.pcx", p_ref),
+                decode_q2_pcx_icon(hud_reader, images, "pics/p_envirosuit.pcx", p_ref),
             ];
-            native.q2_crosshair = decode_q2_pcx_icon(map_reader, images, "pics/ch1.pcx", p_ref);
-            let icon = decode_q2_pcx_icon(map_reader, images, "pics/conchars.pcx", p_ref)?;
+            native.q2_crosshair = decode_q2_pcx_icon(hud_reader, images, "pics/ch1.pcx", p_ref);
+            let icon = decode_q2_pcx_icon(hud_reader, images, "pics/conchars.pcx", p_ref)?;
             Some(HudBitmapFont {
                 image: icon.image,
                 tinted: false,
@@ -3093,31 +3093,31 @@ fn load_level_hud_assets(
             ];
             for (i, n) in num_names.iter().enumerate() {
                 native.q3_nums[i] =
-                    decode_q3_tga_icon(map_reader, images, &format!("gfx/2d/numbers/{n}_32b.tga"));
+                    decode_q3_tga_icon(hud_reader, images, &format!("gfx/2d/numbers/{n}_32b.tga"));
             }
             native.q3_armor_yellow =
-                decode_q3_tga_icon(map_reader, images, "icons/iconr_yellow.tga");
-            native.q3_armor_red = decode_q3_tga_icon(map_reader, images, "icons/iconr_red.tga");
-            native.q3_select = decode_q3_tga_icon(map_reader, images, "gfx/2d/select.tga");
-            native.q3_noammo = decode_q3_tga_icon(map_reader, images, "icons/noammo.tga");
-            native.q3_flag_red = decode_q3_tga_icon(map_reader, images, "icons/iconf_red1.tga")
-                .or_else(|| decode_q3_tga_icon(map_reader, images, "icons/iconf_red.tga"));
-            native.q3_flag_blue = decode_q3_tga_icon(map_reader, images, "icons/iconf_blu1.tga")
-                .or_else(|| decode_q3_tga_icon(map_reader, images, "icons/iconf_blu.tga"));
+                decode_q3_tga_icon(hud_reader, images, "icons/iconr_yellow.tga");
+            native.q3_armor_red = decode_q3_tga_icon(hud_reader, images, "icons/iconr_red.tga");
+            native.q3_select = decode_q3_tga_icon(hud_reader, images, "gfx/2d/select.tga");
+            native.q3_noammo = decode_q3_tga_icon(hud_reader, images, "icons/noammo.tga");
+            native.q3_flag_red = decode_q3_tga_icon(hud_reader, images, "icons/iconf_red1.tga")
+                .or_else(|| decode_q3_tga_icon(hud_reader, images, "icons/iconf_red.tga"));
+            native.q3_flag_blue = decode_q3_tga_icon(hud_reader, images, "icons/iconf_blu1.tga")
+                .or_else(|| decode_q3_tga_icon(hud_reader, images, "icons/iconf_blu.tga"));
             for (idx, p) in quake_core::seats_fx_hud::Q3_FLAG_RED_PATHS
                 .iter()
                 .enumerate()
             {
-                native.q3_flags_red[idx] = decode_q3_tga_icon(map_reader, images, p);
+                native.q3_flags_red[idx] = decode_q3_tga_icon(hud_reader, images, p);
             }
             for (idx, p) in quake_core::seats_fx_hud::Q3_FLAG_BLUE_PATHS
                 .iter()
                 .enumerate()
             {
-                native.q3_flags_blue[idx] = decode_q3_tga_icon(map_reader, images, p);
+                native.q3_flags_blue[idx] = decode_q3_tga_icon(hud_reader, images, p);
             }
             native.q3_flag_neutral = decode_q3_tga_icon(
-                map_reader,
+                hud_reader,
                 images,
                 quake_core::seats_fx_hud::Q3_FLAG_NEUTRAL_PATH,
             );
@@ -3125,38 +3125,38 @@ fn load_level_hud_assets(
                 .iter()
                 .enumerate()
             {
-                native.q3_holdables[idx] = decode_q3_tga_icon(map_reader, images, p);
+                native.q3_holdables[idx] = decode_q3_tga_icon(hud_reader, images, p);
             }
             for (idx, p) in quake_core::seats_fx_hud::Q3_TA_RUNE_PATHS
                 .iter()
                 .enumerate()
             {
-                native.q3_ta_runes[idx] = decode_q3_tga_icon(map_reader, images, p);
+                native.q3_ta_runes[idx] = decode_q3_tga_icon(hud_reader, images, p);
             }
             for (idx, p) in quake_core::seats_fx_hud::Q3_MEDAL_PATHS.iter().enumerate() {
-                native.q3_medals[idx] = decode_q3_tga_icon(map_reader, images, p);
+                native.q3_medals[idx] = decode_q3_tga_icon(hud_reader, images, p);
             }
             for (idx, p) in quake_core::seats_fx_hud::Q3_POWERUP_PATHS
                 .iter()
                 .enumerate()
             {
-                native.q3_powerup_icons[idx] = decode_q3_tga_icon(map_reader, images, p);
+                native.q3_powerup_icons[idx] = decode_q3_tga_icon(hud_reader, images, p);
             }
             for (idx, p) in quake_core::seats_fx_hud::Q3_CROSSHAIR_PATHS
                 .iter()
                 .enumerate()
             {
-                native.q3_crosshairs[idx] = decode_q3_tga_icon(map_reader, images, p);
+                native.q3_crosshairs[idx] = decode_q3_tga_icon(hud_reader, images, p);
             }
             // Q3 default crosshair is index 4 (`crosshaire.tga`), falling back to `crosshaira.tga`.
             native.q3_crosshair = native.q3_crosshairs[4]
                 .clone()
                 .or_else(|| native.q3_crosshairs[0].clone());
             let head_path = format!("models/players/{character_model}/icon_default.tga");
-            native.q3_head = decode_q3_tga_icon(map_reader, images, &head_path).or_else(|| {
-                decode_q3_tga_icon(map_reader, images, "models/players/sarge/icon_default.tga")
+            native.q3_head = decode_q3_tga_icon(hud_reader, images, &head_path).or_else(|| {
+                decode_q3_tga_icon(hud_reader, images, "models/players/sarge/icon_default.tga")
             });
-            let icon = decode_q3_tga_icon(map_reader, images, "gfx/2d/bigchars.tga")?;
+            let icon = decode_q3_tga_icon(hud_reader, images, "gfx/2d/bigchars.tga")?;
             Some(HudBitmapFont {
                 image: icon.image,
                 tinted: true,
@@ -3456,16 +3456,121 @@ fn default_map_for_product(product: &str) -> String {
     preferred_maps_for_product(product)[0].to_string()
 }
 
+/// Build a single-product [`CatalogSceneAssetReader`] isolated to `product_id`'s own
+/// head [`quake_content::catalog_index::SyncCatalogProduct`] (with `base_product = None`
+/// and no `root_archives`) so add-on `mapdb.json` and start-map lookups never fall through
+/// to base `id1` / `baseq2` / `baseq3`!
+fn head_only_catalog_reader(
+    catalog: &quake_content::catalog_index::SyncInstalledCatalog,
+    product_id: &str,
+) -> Option<(
+    quake_content::catalog_index::SyncCatalogProduct,
+    CatalogSceneAssetReader,
+)> {
+    let mut head = catalog.product(product_id).ok()?.clone();
+    head.base_product = None;
+    let isolated = quake_content::catalog_index::SyncInstalledCatalog {
+        corpus_root: catalog.corpus_root.clone(),
+        generation: catalog.generation,
+        products: vec![head.clone()],
+        root_archives: Vec::new(),
+    };
+    let reader = CatalogSceneAssetReader::from_catalog(&isolated, product_id).ok()?;
+    Some((head, reader))
+}
+
+/// Parse ordered `(map_path, title)` entries from an add-on's own `mapdb.json`
+/// (supporting both Q1 Nightdive `episodes[].dir` / `maps[].bsp` and Q2 `parse_authored_starts`).
+fn parse_addon_mapdb_maps(bytes: &[u8], campaign_or_slug: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let clean_slug = campaign_or_slug
+        .strip_prefix("addon-")
+        .unwrap_or(campaign_or_slug);
+    if let Ok(authored) = quake_content::start_maps::parse_authored_starts(bytes, clean_slug) {
+        for s in authored.starts {
+            if !out
+                .iter()
+                .any(|(p, _): &(String, String)| p.eq_ignore_ascii_case(&s.path))
+            {
+                out.push((s.path, s.title));
+            }
+        }
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        if let Some(maps) = val.get("maps").and_then(|v| v.as_array()) {
+            for pass_any_mode in [false, true] {
+                for row in maps {
+                    let Some(obj) = row.as_object() else {
+                        continue;
+                    };
+                    if !pass_any_mode {
+                        let sp = obj.get("sp").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let dm = obj.get("dm").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let ctf = obj.get("ctf").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if !sp && !dm && !ctf {
+                            continue;
+                        }
+                    }
+                    let Some(raw_bsp) = obj.get("bsp").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let last = raw_bsp.split('+').next_back().unwrap_or("").trim();
+                    let name = last
+                        .strip_prefix('*')
+                        .unwrap_or(last)
+                        .split('$')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let norm = normalize_map_name(name);
+                    let title = obj
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty() && !t.starts_with('$'))
+                        .unwrap_or("")
+                        .to_string();
+                    if !out.iter().any(|(p, _)| p.eq_ignore_ascii_case(&norm)) {
+                        out.push((norm, title));
+                    }
+                }
+                if !out.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_non_level_brush_bsp(lower_path: &str, is_submodel_pass: bool) -> bool {
+    if !lower_path.ends_with(".bsp") {
+        return true;
+    }
+    let file = lower_path.rsplit('/').next().unwrap_or(lower_path);
+    if file.starts_with("b_") || lower_path.contains("/bmodel/") || lower_path.contains("bmodel") {
+        return true;
+    }
+    if is_submodel_pass && (file.starts_with("bm_") || file.starts_with("test_")) {
+        return true;
+    }
+    false
+}
+
 /// Resolve a guaranteed playable map path for `product_id` using a pre-discovered catalog.
 pub fn resolve_default_map_for_catalog(
     catalog: &quake_content::catalog_index::SyncInstalledCatalog,
     product_id: &str,
 ) -> Option<String> {
     let reader = CatalogSceneAssetReader::from_catalog(catalog, product_id).ok()?;
-    resolve_playable_map(&reader, product_id, "").ok()
+    resolve_playable_map(catalog, &reader, product_id, "").ok()
 }
 
 fn resolve_playable_map(
+    catalog: &quake_content::catalog_index::SyncInstalledCatalog,
     reader: &CatalogSceneAssetReader,
     product: &str,
     requested: &str,
@@ -3474,6 +3579,41 @@ fn resolve_playable_map(
         let normalized = normalize_map_name(requested);
         if reader.read(&normalized)?.is_some() {
             return Ok(normalized);
+        }
+    }
+    // Crucial add-on start-map resolution: inspect ONLY the head `SyncCatalogProduct`
+    // (before `base_product`) so add-ons without their own `maps/start.bsp` never fall
+    // through to base `id1`'s vanilla `maps/start.bsp`!
+    if product.contains("-addon-") {
+        if let Some((head, head_reader)) = head_only_catalog_reader(catalog, product) {
+            if let Some(asset) = head_reader.read("mapdb.json").ok().flatten() {
+                for (cand_path, _) in parse_addon_mapdb_maps(&asset.bytes, &head.campaign) {
+                    if head_reader.read(&cand_path)?.is_some() {
+                        return Ok(cand_path);
+                    }
+                }
+            }
+            if head
+                .maps
+                .iter()
+                .any(|m| m.path.eq_ignore_ascii_case("maps/start.bsp"))
+                && head_reader.read("maps/start.bsp")?.is_some()
+            {
+                return Ok("maps/start.bsp".to_string());
+            }
+            let mut own_paths: Vec<String> = head.maps.iter().map(|m| m.path.clone()).collect();
+            own_paths.sort_by_key(|a| a.to_ascii_lowercase());
+            for skip_bm in [true, false] {
+                for path in &own_paths {
+                    let lower = path.to_ascii_lowercase();
+                    if is_non_level_brush_bsp(&lower, skip_bm) {
+                        continue;
+                    }
+                    if head_reader.read(path)?.is_some() {
+                        return Ok(path.clone());
+                    }
+                }
+            }
         }
     }
     if product.starts_with("q3-") {
@@ -3509,21 +3649,42 @@ fn discover_catalog_products(
     user_root: Option<&str>,
     cached_catalog: Option<&quake_content::catalog_index::SyncInstalledCatalog>,
 ) -> Vec<CatalogProductInfo> {
-    let owned_catalog;
-    let catalog = if let Some(c) = cached_catalog {
-        Some(c)
-    } else if !corpus_root.is_empty() {
-        owned_catalog = quake_content::catalog_index::discover_installed_content_sync(
-            corpus_root,
-            user_root,
-            quake_content::catalog_products::EXPECTED_PRODUCTS,
-            0,
-        )
-        .ok();
-        owned_catalog.as_ref()
-    } else {
-        None
+    let home_fallback;
+    let effective_user_root = match user_root {
+        Some(u) if !u.is_empty() => Some(u),
+        _ => {
+            home_fallback = quake_content::user_data::home_directory().map(|h| {
+                quake_content::user_data::default_user_content_root(&h)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            home_fallback.as_deref()
+        }
     };
+    let mut owned_catalog: Option<quake_content::catalog_index::SyncInstalledCatalog> =
+        if let Some(c) = cached_catalog {
+            Some(c.clone())
+        } else if !corpus_root.is_empty() {
+            quake_content::catalog_index::discover_installed_content_sync(
+                corpus_root,
+                effective_user_root,
+                quake_content::catalog_products::EXPECTED_PRODUCTS,
+                0,
+            )
+            .ok()
+        } else {
+            None
+        };
+    let discovered_addons = if let Some(cat) = owned_catalog.as_mut() {
+        quake_content::catalog_index::append_discovered_addons_sync(
+            cat,
+            corpus_root,
+            effective_user_root,
+        )
+    } else {
+        Vec::new()
+    };
+    let catalog = owned_catalog.as_ref();
 
     let installed_ids: HashSet<String> = catalog
         .map(|c| {
@@ -3553,7 +3714,7 @@ fn discover_catalog_products(
         if installed {
             if let Some(cat) = catalog {
                 if let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, exp.id) {
-                    if let Ok(resolved) = resolve_playable_map(&reader, exp.id, "") {
+                    if let Ok(resolved) = resolve_playable_map(cat, &reader, exp.id, "") {
                         def_map = resolved;
                     }
                     // 1. Seed `maps` and `map_labels` in canonical singleplayer campaign order
@@ -3656,6 +3817,105 @@ fn discover_catalog_products(
             models,
             skins_by_model,
         });
+    }
+
+    // Append discovered Nightdive & user add-ons in both Classic & Rerelease editions!
+    if let Some(cat) = catalog {
+        for addon in discovered_addons {
+            if entries.iter().any(|e| e.id == addon.expectation_id) {
+                continue;
+            }
+            let family = product_family(&addon.expectation_id);
+            let mut def_map = default_map_for_product(&addon.expectation_id);
+            let mut maps = Vec::new();
+            let mut map_labels: HashMap<String, String> = HashMap::new();
+            let mut models = Vec::new();
+            let mut skins_by_model: HashMap<String, Vec<String>> = HashMap::new();
+
+            if let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, &addon.expectation_id) {
+                if let Ok(resolved) = resolve_playable_map(cat, &reader, &addon.expectation_id, "")
+                {
+                    def_map = resolved;
+                }
+                if let Some((head, head_reader)) =
+                    head_only_catalog_reader(cat, &addon.expectation_id)
+                {
+                    if let Some(asset) = head_reader.read("mapdb.json").ok().flatten() {
+                        for (mpath, mtitle) in parse_addon_mapdb_maps(&asset.bytes, &addon.slug) {
+                            if head_reader.read(&mpath).ok().flatten().is_some() {
+                                if !maps
+                                    .iter()
+                                    .any(|existing: &String| existing.eq_ignore_ascii_case(&mpath))
+                                {
+                                    maps.push(mpath.clone());
+                                }
+                                let short = mpath
+                                    .strip_prefix("maps/")
+                                    .unwrap_or(&mpath)
+                                    .strip_suffix(".bsp")
+                                    .unwrap_or(&mpath);
+                                if !mtitle.is_empty() && mtitle != short {
+                                    let label = format!("{short} · {mtitle}");
+                                    map_labels.insert(mpath, label);
+                                }
+                            }
+                        }
+                    }
+                    let mut extra_maps = Vec::new();
+                    for m in &head.maps {
+                        let lower = m.path.to_ascii_lowercase();
+                        if is_non_level_brush_bsp(&lower, true) || lower.contains("/test/") {
+                            continue;
+                        }
+                        if !maps
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&m.path))
+                            && !extra_maps
+                                .iter()
+                                .any(|existing: &String| existing.eq_ignore_ascii_case(&m.path))
+                        {
+                            extra_maps.push(m.path.clone());
+                        }
+                    }
+                    extra_maps.sort();
+                    maps.extend(extra_maps);
+                }
+                if let Some(pos) = maps.iter().position(|m| m.eq_ignore_ascii_case(&def_map)) {
+                    let first = maps.remove(pos);
+                    def_map = first.clone();
+                    maps.insert(0, first);
+                }
+                discover_character_models(&reader, family, &mut models, &mut skins_by_model);
+            }
+            if maps.is_empty() {
+                maps.push(def_map.clone());
+            }
+            if models.is_empty() {
+                match family {
+                    GameFamily::Q1 => models.push("player".to_string()),
+                    GameFamily::Q2 => {
+                        models.push("male".to_string());
+                        skins_by_model.insert("male".into(), vec!["grunt".into()]);
+                    }
+                    GameFamily::Q3 => {
+                        models.push("sarge".to_string());
+                        skins_by_model.insert("sarge".into(), vec!["default".into()]);
+                    }
+                }
+            }
+            entries.push(CatalogProductInfo {
+                id: addon.expectation_id,
+                title: addon.title,
+                family,
+                edition: addon.edition,
+                installed: true,
+                default_map: def_map,
+                maps,
+                map_labels,
+                models,
+                skins_by_model,
+            });
+        }
     }
     entries
 }
@@ -4183,12 +4443,29 @@ fn ensure_catalog<'a>(
         return Ok(c);
     }
     if cached.is_none() {
-        let discovered = quake_content::catalog_index::discover_installed_content_sync(
+        let home_fallback;
+        let effective_user_root = match user_root {
+            Some(u) if !u.is_empty() => Some(u),
+            _ => {
+                home_fallback = quake_content::user_data::home_directory().map(|h| {
+                    quake_content::user_data::default_user_content_root(&h)
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                home_fallback.as_deref()
+            }
+        };
+        let mut discovered = quake_content::catalog_index::discover_installed_content_sync(
             corpus_root,
-            user_root,
+            effective_user_root,
             quake_content::catalog_products::EXPECTED_PRODUCTS,
             0,
         )?;
+        let _ = quake_content::catalog_index::append_discovered_addons_sync(
+            &mut discovered,
+            corpus_root,
+            effective_user_root,
+        );
         *cached = Some(discovered);
     }
     Ok(cached.as_ref().expect("catalog just populated"))
@@ -4408,7 +4685,8 @@ fn load_level_with_catalog_full(
     let enemy_reader = CatalogSceneAssetReader::from_catalog(catalog, enemy_product_id)?;
     let weapon_reader = CatalogSceneAssetReader::from_catalog(catalog, weapons_product_id)?;
     let char_reader = CatalogSceneAssetReader::from_catalog(catalog, character_product_id)?;
-    let normalized_map = resolve_playable_map(&map_reader_scene, map_product_id, clean_map_arg)?;
+    let normalized_map =
+        resolve_playable_map(catalog, &map_reader_scene, map_product_id, clean_map_arg)?;
     let asset = map_reader_scene
         .read(&normalized_map)?
         .ok_or_else(|| format!("Map not found for rendering: {normalized_map}"))?;
@@ -4717,9 +4995,11 @@ fn load_level_with_catalog_full(
             .map(|a| (kex_path.as_str(), a.bytes.as_slice())),
     );
     player.active_weapon_slot = gameplay.initial_weapon_slot;
+    // HUD follows the chosen player character (`char_reader` / `char_family`) while weapon/ammo
+    // icons load from `weapon_reader` / `weapon_family`!
     let (hud_font, weapon_icons, ammo_icons, native_hud) = load_level_hud_assets(
-        &map_reader,
-        map_family,
+        &char_reader,
+        char_family,
         &weapon_reader,
         weapon_family,
         &resolved_char_model,
@@ -4798,8 +5078,9 @@ fn load_level_with_catalog_full(
         ),
         _ => (Vec::new(), Vec::new(), Vec::new()),
     };
-    let is_rerelease_prod = gameplay.title_preset.rules.rerelease_features;
-    let seat_fam = match map_family {
+    let is_rerelease_prod = character_product_id.contains("-rerelease-")
+        || (char_family == map_family && gameplay.title_preset.rules.rerelease_features);
+    let seat_fam = match char_family {
         GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
         GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
         GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
@@ -9086,44 +9367,54 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             for snap in &enemy_snaps {
                 lvl.enemy_model_cache
                     .ensure_loaded(&lvl.enemy_reader, &snap.model);
-                if load_q2_md5 && snap.model.ends_with(".md2") {
+                let effective_enemy_model: &str = if snap.model.ends_with("/lower.md3")
+                    && lvl.enemy_model_cache.get(&snap.model).is_none()
+                {
+                    let fallback_bot = "models/players/sarge/lower.md3";
+                    lvl.enemy_model_cache
+                        .ensure_loaded(&lvl.enemy_reader, fallback_bot);
+                    fallback_bot
+                } else {
+                    &snap.model
+                };
+                if load_q2_md5 && effective_enemy_model.ends_with(".md2") {
                     lvl.enemy_model_cache.ensure_md5_replacement(
                         &lvl.enemy_reader,
-                        &snap.model,
+                        effective_enemy_model,
                         "q2",
                     );
-                } else if use_q1_md5 && snap.model.ends_with(".mdl") {
+                } else if use_q1_md5 && effective_enemy_model.ends_with(".mdl") {
                     lvl.enemy_model_cache.ensure_md5_replacement(
                         &lvl.enemy_reader,
-                        &snap.model,
+                        effective_enemy_model,
                         "q1",
                     );
                 }
                 // Preload Hipnotic Armagon upper torso (`progs/armabody.mdl`), Shambler lightning
                 // charge (`progs/s_light.mdl`), Q2 Jorg seated Makron (`boss3/rider/tris.md2`),
                 // and Q2 Rogue turret base.
-                if snap.model.eq_ignore_ascii_case("progs/armalegs.mdl") {
+                if effective_enemy_model.eq_ignore_ascii_case("progs/armalegs.mdl") {
                     lvl.enemy_model_cache
                         .ensure_loaded(&lvl.enemy_reader, "progs/armabody.mdl");
-                } else if snap.model.to_ascii_lowercase().contains("shambler")
-                    && snap.model.to_ascii_lowercase().ends_with(".mdl")
+                } else if effective_enemy_model
+                    .to_ascii_lowercase()
+                    .contains("shambler")
+                    && effective_enemy_model.to_ascii_lowercase().ends_with(".mdl")
                 {
                     lvl.enemy_model_cache
                         .ensure_loaded(&lvl.enemy_reader, "progs/s_light.mdl");
-                } else if snap
-                    .model
+                } else if effective_enemy_model
                     .eq_ignore_ascii_case("models/monsters/boss3/jorg/tris.md2")
                 {
                     lvl.enemy_model_cache
                         .ensure_loaded(&lvl.enemy_reader, "models/monsters/boss3/rider/tris.md2");
-                } else if snap
-                    .model
+                } else if effective_enemy_model
                     .eq_ignore_ascii_case("models/monsters/turret/tris.md2")
                 {
                     lvl.enemy_model_cache
                         .ensure_loaded(&lvl.enemy_reader, "models/monsters/turretbase/tris.md2");
                 }
-                if let Some(base_dir) = snap.model.strip_suffix("/lower.md3") {
+                if let Some(base_dir) = effective_enemy_model.strip_suffix("/lower.md3") {
                     lvl.enemy_model_cache
                         .ensure_q3_anim_cfg(&lvl.enemy_reader, base_dir);
                     let upper_path = format!("{base_dir}/upper.md3");
@@ -9152,7 +9443,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     };
                     for (part_model, primary_skin, fallback_skin) in [
                         (
-                            snap.model.as_str(),
+                            effective_enemy_model,
                             format!("{base_dir}/lower_{skin_suffix}.skin"),
                             format!("{base_dir}/lower_default.skin"),
                         ),
@@ -9525,9 +9816,19 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 if !entity_in_view(snap.origin, 96.0) {
                     continue;
                 }
+                let resolved_snap_model: &str = if snap.model.ends_with("/lower.md3")
+                    && lvl
+                        .enemy_model_cache
+                        .get_with_md5(&snap.model, enemy_md5_views.as_ref())
+                        .is_none()
+                {
+                    "models/players/sarge/lower.md3"
+                } else {
+                    &snap.model
+                };
                 let Some(decoded) = lvl
                     .enemy_model_cache
-                    .get_with_md5(&snap.model, enemy_md5_views.as_ref())
+                    .get_with_md5(resolved_snap_model, enemy_md5_views.as_ref())
                 else {
                     continue;
                 };
@@ -9553,7 +9854,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 // Full 3-part Q3 MD3 bot assembly (`lower.md3` -> `tag_torso` -> `upper.md3` -> `tag_head` -> `head.md3` + `tag_weapon` -> equipped weapon)!
                 // Driven by authentic parsed `animation.cfg`, `q3_pose::calculate_player_pose` (hierarchical
                 // legs/torso/head swing angles + pain twitch), plus `tag_barrel`/`tag_flash` attachments!
-                if let Some(base_dir) = snap.model.strip_suffix("/lower.md3") {
+                if let Some(base_dir) = resolved_snap_model.strip_suffix("/lower.md3") {
                     if snap.anim_state != Some(EnemyAnimState::Death) {
                         q3_bot_shadow_origins.push(snap.origin);
                         if lvl.visibility_world.point_in_liquid(Vec3 {
@@ -9652,7 +9953,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     enemy_entities.push(SceneEntity {
                         opacity: 1.0,
                         actor_slot: None,
-                        resource_id: snap.model.clone(),
+                        resource_id: resolved_snap_model.to_string(),
                         model: decoded.clone(),
                         transform: legs_xform.clone(),
                         previous_origin: origin,
@@ -11834,10 +12135,13 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         // Q1 underwater surface warp runs on 3D `SURF_UNDERWATER` geometry in `scene_world.rs`).
         display.set_underwater_warp(0.0, 0.0);
         if let Some(lvl) = &level {
-            let is_rr = lvl.gameplay.title_preset.rules.rerelease_features;
+            let char_fam = lvl.gameplay.char_family;
+            let hud_is_rr = lvl.character_product.contains("-rerelease-")
+                || (char_fam == lvl.map_family
+                    && lvl.gameplay.title_preset.rules.rerelease_features);
             for tint in build_view_blend_batches(
-                lvl.map_family,
-                is_rr,
+                char_fam,
+                hud_is_rr,
                 lvl.player.eye_liquid,
                 lvl.player.waterlevel,
                 lvl.gameplay.air_remaining(),
@@ -11856,10 +12160,11 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         let turntable_req = if ui.is_menu() {
             ui.menus.desired_turntable_preview()
         } else if let Some(lvl) = &level {
-            if lvl.map_family == GameFamily::Q3 && ui.menus.settings.hud_style == "native" {
+            if lvl.gameplay.char_family == GameFamily::Q3 && ui.menus.settings.hud_style == "native"
+            {
                 Some(crate::ui::turntable::CharacterPreviewRequest::character(
                     lvl.character_product.clone(),
-                    product_family(&lvl.character_product),
+                    lvl.gameplay.char_family,
                     lvl.character_model.clone(),
                     "default".to_string(),
                     0,
@@ -11888,18 +12193,22 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         ui.ext_hud.profiler_open = ui.menus.settings.profiler_overlay;
         if let Some(lvl) = &level {
             let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
-            let is_rr = lvl.gameplay.title_preset.rules.rerelease_features;
+            let char_fam = lvl.gameplay.char_family;
+            let hud_is_rr = lvl.character_product.contains("-rerelease-")
+                || (char_fam == lvl.map_family
+                    && lvl.gameplay.title_preset.rules.rerelease_features);
             ui.ext_hud.map_family = lvl.map_family;
+            ui.ext_hud.hud_family = Some(char_fam);
             ui.ext_hud.weapon_family = lvl.weapon_family;
-            ui.ext_hud.is_rerelease = is_rr;
-            ui.ext_hud.q1_sbar_variant = if lvl.product.contains("hipnotic")
+            ui.ext_hud.is_rerelease = hud_is_rr;
+            ui.ext_hud.q1_sbar_variant = if lvl.character_product.contains("hipnotic")
                 || lvl.weapons_product.contains("hipnotic")
-                || lvl.map_product.contains("hipnotic")
+                || (char_fam == GameFamily::Q1 && lvl.product.contains("hipnotic"))
             {
                 quake_core::seats_fx_hud::Q1SbarVariant::Hipnotic
-            } else if lvl.product.contains("rogue")
+            } else if lvl.character_product.contains("rogue")
                 || lvl.weapons_product.contains("rogue")
-                || lvl.map_product.contains("rogue")
+                || (char_fam == GameFamily::Q1 && lvl.product.contains("rogue"))
             {
                 quake_core::seats_fx_hud::Q1SbarVariant::Rogue
             } else {
@@ -11910,7 +12219,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             ui.ext_hud.keys_mask = u32::from(lvl.gameplay.key_flags().bits());
             ui.ext_hud.q1_sigils = lvl.gameplay.sigils;
             ui.ext_hud.q1_eye_liquid_cshift =
-                if lvl.map_family == GameFamily::Q1 && lvl.player.eye_liquid.is_liquid() {
+                if char_fam == GameFamily::Q1 && lvl.player.eye_liquid.is_liquid() {
                     Some(crate::overlay_ui::q1_liquid_cshift_rgba(
                         lvl.player.eye_liquid,
                     ))
@@ -11934,8 +12243,8 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             ui.ext_hud.regen_timer = lvl.gameplay.regen_timer;
             ui.ext_hud.flight_timer = lvl.gameplay.flight_timer;
             ui.ext_hud.air_remaining = lvl.gameplay.air_remaining();
-            ui.ext_hud.q2_drowning_vignette = if is_rr
-                && lvl.map_family == GameFamily::Q2
+            ui.ext_hud.q2_drowning_vignette = if hud_is_rr
+                && char_fam == GameFamily::Q2
                 && lvl.player.waterlevel == 3
                 && lvl.gameplay.air_remaining() < 9.0
             {
@@ -12025,7 +12334,9 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             | AmmoPool::Q2Tesla => 50,
                             AmmoPool::Q2Trap | AmmoPool::Q2Nuke => 5,
                             AmmoPool::Q2Disruptor => {
-                                if is_rr {
+                                if lvl.weapons_product.contains("-rerelease-")
+                                    || lvl.gameplay.title_preset.rules.rerelease_features
+                                {
                                     12
                                 } else {
                                     100
@@ -12606,18 +12917,21 @@ fn apply_menu_effects(
                         if let Some(lvl) = level.as_mut() {
                             apply_settings_to_player(&ui.menus.settings, &mut lvl.player);
                             let clamped_seats = launch_seats.clamp(1, 4);
-                            let seat_fam = match lvl.map_family {
+                            let seat_fam = match lvl.gameplay.char_family {
                                 GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
                                 GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
                                 GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
                             };
+                            let seat_is_rr = lvl.character_product.contains("-rerelease-")
+                                || (lvl.gameplay.char_family == lvl.map_family
+                                    && lvl.gameplay.title_preset.rules.rerelease_features);
                             lvl.seat_states = (0..clamped_seats)
                                 .map(|idx| {
                                     quake_core::seats_fx_hud::SeatRuntimeState::new(
                                         idx,
                                         seat_fam,
                                         lvl.player.move_variant.is_quakeworld(),
-                                        lvl.gameplay.title_preset.rules.rerelease_features,
+                                        seat_is_rr,
                                     )
                                 })
                                 .collect();
@@ -14518,6 +14832,92 @@ fn execute_console_command(
                 Err(err) => ui.push_console(format!("weapons error: {err}")),
             }
         }
+        "character" => {
+            let Some(&arg) = parts.get(1) else {
+                ui.push_console("Usage: character <q1|q2|q3|product> [model]");
+                return;
+            };
+            let char_prod = match arg.to_ascii_lowercase().as_str() {
+                "q1" => "q1-classic-id1",
+                "q1-rerelease" => "q1-rerelease-id1",
+                "q2" => "q2-classic-baseq2",
+                "q2-rerelease" => "q2-rerelease-baseq2",
+                "q3" => "q3-baseq3",
+                _ => arg,
+            };
+            let char_mod = parts.get(2).copied();
+            let cur_prod = level
+                .as_ref()
+                .map(|l| l.product.clone())
+                .unwrap_or_else(|| char_prod.to_string());
+            let cur_weapons_prod = level.as_ref().map(|l| l.weapons_product.clone());
+            let cur_map_prod = level
+                .as_ref()
+                .map(|l| l.map_product.clone())
+                .unwrap_or_else(|| cur_prod.clone());
+            let cur_enemy_prod = level.as_ref().map(|l| l.enemy_product.clone());
+            let cur_overrides = level
+                .as_ref()
+                .map(|l| l.monster_overrides.clone())
+                .unwrap_or_default();
+            let cur_map = level
+                .as_ref()
+                .map(|l| l.map.clone())
+                .unwrap_or_else(|| default_map_for_product(&cur_map_prod));
+            let cur_move = level.as_ref().map(|l| l.movement_label.clone());
+            let cur_mode = level
+                .as_ref()
+                .map(|l| l.mode.clone())
+                .unwrap_or_else(|| "singleplayer".to_string());
+            let cur_rules = level
+                .as_ref()
+                .map(|l| l.rules.clone())
+                .unwrap_or_else(|| "standard".to_string());
+            let cur_skill = level.as_ref().map(|l| l.gameplay.skill).unwrap_or(1);
+            let res = match ensure_catalog(owned_catalog, preloaded_catalog, corpus_root, user_root)
+            {
+                Ok(catalog) => transition_level_full_ext(
+                    catalog,
+                    &cur_prod,
+                    cur_weapons_prod.as_deref(),
+                    Some(&cur_map_prod),
+                    cur_enemy_prod.as_deref(),
+                    &cur_overrides,
+                    Some(char_prod),
+                    char_mod,
+                    cur_move.as_deref(),
+                    &cur_map,
+                    None,
+                    &cur_mode,
+                    &cur_rules,
+                    cur_skill,
+                    images,
+                    display,
+                    audio,
+                    level,
+                    input,
+                    sim,
+                ),
+                Err(err) => Err(err),
+            };
+            match res {
+                Ok(()) => {
+                    if let Some(lvl) = level.as_mut() {
+                        apply_settings_to_player(&ui.menus.settings, &mut lvl.player);
+                        ui.push_console(format!(
+                            "Switched character to {} ({}) -> {:?} HUD",
+                            lvl.character_product, lvl.character_model, lvl.gameplay.char_family
+                        ));
+                        ui.show_banner(format!(
+                            "CHARACTER: {} ({})",
+                            lvl.character_model, lvl.character_product
+                        ));
+                    }
+                    ui.set_mode(UiMode::Gameplay, true);
+                }
+                Err(err) => ui.push_console(format!("character error: {err}")),
+            }
+        }
         "monsters" | "enemies" => {
             let Some(&arg) = parts.get(1) else {
                 ui.push_console("Usage: monsters <q1|q2|q3|product>");
@@ -14865,7 +15265,7 @@ fn execute_console_command(
                 let clamped = n.clamp(1, 4);
                 ui.menus.custom.seats = clamped.to_string();
                 if let Some(lvl) = level.as_mut() {
-                    let fam = match lvl.map_family {
+                    let fam = match lvl.gameplay.char_family {
                         GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
                         GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
                         GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
@@ -15726,5 +16126,141 @@ mod model_anim_tests {
             localize_kex_text(&table, "Found $item_key."),
             "Found Silver Key."
         );
+    }
+
+    #[test]
+    fn addon_catalog_products_and_start_map_never_fall_through_to_base_id1_start() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("qa_graphical_addon_map_{stamp}"));
+        let id1_dir = temp_root.join("q1/id1");
+        let rr_id1_dir = temp_root.join("q1/rerelease/id1");
+        let addon_dir = temp_root.join("q1/customjam/maps");
+        std::fs::create_dir_all(&id1_dir).unwrap();
+        std::fs::create_dir_all(&rr_id1_dir).unwrap();
+        std::fs::create_dir_all(&addon_dir).unwrap();
+
+        let build_pak = |files: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut data = vec![0u8; 12];
+            let mut dir = Vec::with_capacity(files.len() * 64);
+            for (name, bytes) in files {
+                let offset = data.len() as u32;
+                let length = bytes.len() as u32;
+                data.extend_from_slice(bytes);
+                let mut entry = [0u8; 64];
+                entry[..name.len()].copy_from_slice(name.as_bytes());
+                entry[56..60].copy_from_slice(&offset.to_le_bytes());
+                entry[60..64].copy_from_slice(&length.to_le_bytes());
+                dir.extend_from_slice(&entry);
+            }
+            let dir_offset = data.len() as u32;
+            let dir_len = dir.len() as u32;
+            data[0..4].copy_from_slice(b"PACK");
+            data[4..8].copy_from_slice(&dir_offset.to_le_bytes());
+            data[8..12].copy_from_slice(&dir_len.to_le_bytes());
+            data.extend_from_slice(&dir);
+            data
+        };
+
+        let id1_pak = build_pak(&[("maps/start.bsp", b"ID1START"), ("progs.dat", b"PROGS")]);
+        std::fs::write(id1_dir.join("pak0.pak"), &id1_pak).unwrap();
+        std::fs::write(id1_dir.join("pak1.pak"), &id1_pak).unwrap();
+        std::fs::write(rr_id1_dir.join("pak0.pak"), &id1_pak).unwrap();
+        // Add-on has NO `maps/start.bsp` (only `b_bh25.bsp` box + `jam1.bsp`): must pick `maps/jam1.bsp`!
+        std::fs::write(addon_dir.join("b_bh25.bsp"), b"BOX").unwrap();
+        std::fs::write(addon_dir.join("jam1.bsp"), b"JAM1BSP").unwrap();
+
+        let products = discover_catalog_products(
+            temp_root.to_str().unwrap(),
+            Some(temp_root.to_str().unwrap()),
+            None,
+        );
+        let classic_jam = products
+            .iter()
+            .find(|p| p.id == "q1-classic-addon-customjam")
+            .expect("q1-classic-addon-customjam");
+        let rr_jam = products
+            .iter()
+            .find(|p| p.id == "q1-rerelease-addon-customjam")
+            .expect("q1-rerelease-addon-customjam");
+        assert_eq!(classic_jam.default_map, "maps/jam1.bsp");
+        assert_eq!(rr_jam.default_map, "maps/jam1.bsp");
+        assert!(!classic_jam.maps.iter().any(|m| m.contains("b_bh25")));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn character_family_drives_loaded_hud_assets_across_games() {
+        let Ok(catalog) = quake_content::catalog_index::discover_installed_content_sync(
+            "/home/buzzkill/Projects/qfiles",
+            None,
+            quake_content::catalog_products::EXPECTED_PRODUCTS,
+            0,
+        ) else {
+            return;
+        };
+        let (Ok(q1_reader), Ok(q2_reader), Ok(q3_reader)) = (
+            CatalogSceneAssetReader::from_catalog(&catalog, "q1-classic-id1"),
+            CatalogSceneAssetReader::from_catalog(&catalog, "q2-classic-baseq2"),
+            CatalogSceneAssetReader::from_catalog(&catalog, "q3-baseq3"),
+        ) else {
+            return;
+        };
+        let owner = Rc::new(RendererResourceOwner {
+            session: quake_contracts::identity::create_identity_owner("hud-test")
+                .session()
+                .clone(),
+            generation: 0,
+        });
+        let images = SceneImageRegistry::new(owner, MediaClock::system());
+
+        // 1. Q3 character (`sarge`) with Q1 weapons -> Q3 HUD (`q3_nums` + `q3_head`) + Q1 weapon/ammo icons!
+        let (font_q3, w_q1, a_q1, nh_q3) = load_level_hud_assets(
+            &q3_reader,
+            GameFamily::Q3,
+            &q1_reader,
+            GameFamily::Q1,
+            "sarge",
+            &images,
+        );
+        assert!(font_q3.is_some(), "expected Q3 bigchars HUD font");
+        assert!(nh_q3.q3_nums[0].is_some(), "expected Q3 HUD digits");
+        assert!(nh_q3.q3_head.is_some(), "expected Q3 Sarge head icon");
+        assert!(nh_q3.q1_sbar.is_none());
+        assert!(
+            w_q1.contains_key("ROCKET LAUNCHER") && a_q1.contains_key("ROCKET LAUNCHER"),
+            "expected Q1 weapon/ammo icons alongside Q3 character HUD"
+        );
+
+        // 2. Q2 character (`male`) with Q3 weapons -> Q2 HUD (`q2_nums` + `q2_health`) + Q3 weapon/ammo icons!
+        let (font_q2, w_q3, a_q3, nh_q2) = load_level_hud_assets(
+            &q2_reader,
+            GameFamily::Q2,
+            &q3_reader,
+            GameFamily::Q3,
+            "male",
+            &images,
+        );
+        assert!(font_q2.is_some(), "expected Q2 conchars HUD font");
+        assert!(nh_q2.q2_nums[0].is_some(), "expected Q2 HUD digits");
+        assert!(nh_q2.q2_health.is_some(), "expected Q2 health icon");
+        assert!(w_q3.contains_key("RAILGUN") && a_q3.contains_key("RAILGUN"));
+
+        // 3. Q1 character (`player`) with Q2 weapons -> Q1 HUD (`q1_sbar` + `q1_faces`) + Q2 weapon/ammo icons!
+        let (font_q1, w_q2, a_q2, nh_q1) = load_level_hud_assets(
+            &q1_reader,
+            GameFamily::Q1,
+            &q2_reader,
+            GameFamily::Q2,
+            "player",
+            &images,
+        );
+        assert!(font_q1.is_some(), "expected Q1 conchars HUD font");
+        assert!(nh_q1.q1_sbar.is_some(), "expected Q1 status bar");
+        assert!(nh_q1.q1_faces[4].is_some(), "expected Q1 Ranger face1");
+        assert!(w_q2.contains_key("HYPERBLASTER") && a_q2.contains_key("HYPERBLASTER"));
     }
 }

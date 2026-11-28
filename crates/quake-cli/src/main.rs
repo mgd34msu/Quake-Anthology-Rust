@@ -1702,7 +1702,7 @@ fn serving_frame_cap(options: &CliOptions) -> u64 {
 
 /// Count how many catalog products are `Installed` under `root`.
 fn count_installed_products(root: &str) -> usize {
-    let Ok(catalog) = quake_content::catalog_index::discover_installed_content_sync(
+    let Ok(mut catalog) = quake_content::catalog_index::discover_installed_content_sync(
         root,
         None,
         quake_content::catalog_products::EXPECTED_PRODUCTS,
@@ -1710,6 +1710,7 @@ fn count_installed_products(root: &str) -> usize {
     ) else {
         return 0;
     };
+    let _ = quake_content::catalog_index::append_discovered_addons_sync(&mut catalog, root, None);
     catalog
         .products
         .iter()
@@ -1933,12 +1934,17 @@ fn run_verify_suite(
     let user_root = quake_content::user_data::default_user_content_root(&home)
         .to_string_lossy()
         .into_owned();
-    let catalog = quake_content::catalog_index::discover_installed_content_sync(
+    let mut catalog = quake_content::catalog_index::discover_installed_content_sync(
         corpus_root,
         Some(&user_root),
         quake_content::catalog_products::EXPECTED_PRODUCTS,
         0,
     )?;
+    let _ = quake_content::catalog_index::append_discovered_addons_sync(
+        &mut catalog,
+        corpus_root,
+        Some(&user_root),
+    );
     let is_installed = |id: &str| {
         catalog.products.iter().any(|p| {
             p.expectation_id == id
@@ -2210,17 +2216,27 @@ fn run_list_content(corpus_root: &str) -> Result<(), String> {
     let user_root = quake_content::user_data::default_user_content_root(&home)
         .to_string_lossy()
         .into_owned();
-    let catalog = quake_content::catalog_index::discover_installed_content_sync(
+    let mut catalog = quake_content::catalog_index::discover_installed_content_sync(
         corpus_root,
         Some(&user_root),
         quake_content::catalog_products::EXPECTED_PRODUCTS,
         0,
     )?;
+    let discovered_addons = quake_content::catalog_index::append_discovered_addons_sync(
+        &mut catalog,
+        corpus_root,
+        Some(&user_root),
+    );
+    let addon_titles: std::collections::HashMap<&str, &str> = discovered_addons
+        .iter()
+        .map(|a| (a.expectation_id.as_str(), a.title.as_str()))
+        .collect();
     for product in &catalog.products {
         let title = quake_content::catalog_products::EXPECTED_PRODUCTS
             .iter()
             .find(|expectation| expectation.id == product.expectation_id)
             .map(|expectation| expectation.title)
+            .or_else(|| addon_titles.get(product.expectation_id.as_str()).copied())
             .unwrap_or("");
         let kind = match &product.availability {
             quake_content::catalog_index::SyncAvailability::Installed => "installed",
@@ -2524,6 +2540,26 @@ fn run_application(mut options: CliOptions) -> i32 {
             0,
         )
         .ok()
+        .map(|mut cat| {
+            let home_fallback;
+            let effective_user_root = match options.user_content_root.as_deref() {
+                Some(u) => Some(u),
+                None => {
+                    home_fallback = quake_content::user_data::home_directory().map(|h| {
+                        quake_content::user_data::default_user_content_root(&h)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                    home_fallback.as_deref()
+                }
+            };
+            let _ = quake_content::catalog_index::append_discovered_addons_sync(
+                &mut cat,
+                &options.app.corpus_root,
+                effective_user_root,
+            );
+            cat
+        })
     } else {
         None
     };

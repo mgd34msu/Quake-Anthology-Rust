@@ -38,6 +38,8 @@ use crate::ui::turntable::{CharacterPreviewRequest, TurntablePreviewKind};
 pub const MENU_MAIN: &str = "menu:startup:main";
 pub const MENU_NATIVE_FAMILY: &str = "menu:startup:native-family";
 pub const MENU_NATIVE_CAMPAIGN: &str = "menu:startup:native-campaign";
+pub const MENU_HORDE: &str = "menu:startup:horde";
+pub const MENU_MULTIPLAYER: &str = "menu:startup:multiplayer";
 pub const MENU_NATIVE_DIFFICULTY: &str = "menu:startup:native-difficulty";
 pub const MENU_ARENA_SELECTION: &str = "menu:library:arena-selection";
 pub const MENU_SESSION: &str = "menu:startup:session";
@@ -191,6 +193,7 @@ pub struct NativePreset {
     pub label: String,
     pub family: GameFamily,
     pub edition: String, // "classic" | "rerelease"
+    pub mode: String,    // "singleplayer" | "deathmatch" | "coop"
     pub rules: String,
     pub default_skill: String,
     pub unavailable: Option<String>,
@@ -693,6 +696,10 @@ pub struct AnthologyMenus {
     pub native_family: GameFamily,
     pub native_edition: String,
     pub campaign_page: usize,
+    pub horde_family: GameFamily,
+    pub horde_page: usize,
+    pub mp_family: GameFamily,
+    pub mp_page: usize,
     pub native_preset_id: Option<String>,
     pub native_skill: String,
     pub native_arena: Option<String>,
@@ -824,6 +831,10 @@ impl AnthologyMenus {
             native_family: GameFamily::Q1,
             native_edition: "classic".to_string(),
             campaign_page: 0,
+            horde_family: GameFamily::Q1,
+            horde_page: 0,
+            mp_family: GameFamily::Q1,
+            mp_page: 0,
             native_preset_id: None,
             native_skill: "1".to_string(),
             native_arena: None,
@@ -947,6 +958,39 @@ impl AnthologyMenus {
                 self.native_family = GameFamily::Q3;
                 self.controller.open_menu(MENU_NATIVE_FAMILY);
                 self.controller.open_menu(MENU_NATIVE_CAMPAIGN);
+            }
+            "horde" | "horde-q1" | MENU_HORDE => {
+                self.horde_family = GameFamily::Q1;
+                self.horde_page = 0;
+                self.controller.open_menu(MENU_NATIVE_FAMILY);
+                self.controller.open_menu(MENU_HORDE);
+            }
+            "horde-q2" => {
+                self.horde_family = GameFamily::Q2;
+                self.horde_page = 0;
+                self.controller.open_menu(MENU_NATIVE_FAMILY);
+                self.controller.open_menu(MENU_HORDE);
+            }
+            "horde-q3" => {
+                self.horde_family = GameFamily::Q3;
+                self.horde_page = 0;
+                self.controller.open_menu(MENU_NATIVE_FAMILY);
+                self.controller.open_menu(MENU_HORDE);
+            }
+            "multiplayer" | "multiplayer-q1" | MENU_MULTIPLAYER => {
+                self.mp_family = GameFamily::Q1;
+                self.mp_page = 0;
+                self.controller.open_menu(MENU_MULTIPLAYER);
+            }
+            "multiplayer-q2" => {
+                self.mp_family = GameFamily::Q2;
+                self.mp_page = 0;
+                self.controller.open_menu(MENU_MULTIPLAYER);
+            }
+            "multiplayer-q3" => {
+                self.mp_family = GameFamily::Q3;
+                self.mp_page = 0;
+                self.controller.open_menu(MENU_MULTIPLAYER);
             }
             "difficulty" | MENU_NATIVE_DIFFICULTY => {
                 self.native_family = GameFamily::Q1;
@@ -1345,9 +1389,13 @@ impl AnthologyMenus {
                 || p.id.contains("dopa")
                 || p.id.contains("mg1")
                 || p.id.contains("mg3")
+                || p.id.contains("quake64")
                 || p.id.contains("xatrix")
                 || p.id.contains("mg2")
+                || p.id.contains("n64")
                 || p.id.contains("ctf")
+                || p.id.contains("quakeworld")
+                || p.id.contains("addon")
                 || p.id.contains("missionpack")
             {
                 rows.push(ModEntry {
@@ -1376,8 +1424,11 @@ impl AnthologyMenus {
                         && (p.id.contains("dopa")
                             || p.id.contains("mg1")
                             || p.id.contains("mg2")
+                            || p.id.contains("mg3")
+                            || p.id.contains("quake64")
                             || p.id.contains("n64")
-                            || p.id.contains("ctf"))
+                            || p.id.contains("ctf")
+                            || p.id.contains("addon"))
                     {
                         list.push(LibraryItem {
                             id: p.id.clone(),
@@ -1623,20 +1674,23 @@ impl AnthologyMenus {
     // -------------------------------------------------------------------------
 
     fn native_campaigns(&self) -> Vec<&NativePreset> {
-        let has_both_editions = self
+        let sp_presets: Vec<&NativePreset> = self
             .presets
             .iter()
-            .any(|p| p.family == self.native_family && p.edition == "classic")
-            && self
-                .presets
-                .iter()
-                .any(|p| p.family == self.native_family && p.edition == "rerelease");
+            .filter(|p| {
+                p.family == self.native_family
+                    && p.mode == "singleplayer"
+                    && p.rules == "standard"
+                    && self
+                        .find_product(&p.product_id)
+                        .is_none_or(|prod| !is_multiplayer_only_product(prod))
+            })
+            .collect();
+        let has_both_editions = sp_presets.iter().any(|p| p.edition == "classic")
+            && sp_presets.iter().any(|p| p.edition == "rerelease");
         let mut order: Vec<String> = Vec::new();
         let mut by_label: HashMap<String, Vec<&NativePreset>> = HashMap::new();
-        for p in &self.presets {
-            if p.family != self.native_family {
-                continue;
-            }
+        for p in sp_presets {
             if !by_label.contains_key(&p.label) {
                 order.push(p.label.clone());
             }
@@ -1660,9 +1714,51 @@ impl AnthologyMenus {
             .collect()
     }
 
+    pub fn horde_presets(&self) -> Vec<&NativePreset> {
+        let fam_horde: Vec<&NativePreset> = self
+            .presets
+            .iter()
+            .filter(|p| p.family == self.horde_family && p.rules == "horde")
+            .collect();
+        if self.horde_family == GameFamily::Q3 {
+            return fam_horde;
+        }
+        let has_both = fam_horde.iter().any(|p| p.edition == "classic")
+            && fam_horde.iter().any(|p| p.edition == "rerelease");
+        if has_both {
+            fam_horde
+                .into_iter()
+                .filter(|p| p.edition == self.native_edition)
+                .collect()
+        } else {
+            fam_horde
+        }
+    }
+
+    pub fn multiplayer_presets(&self) -> Vec<&NativePreset> {
+        let fam_mp: Vec<&NativePreset> = self
+            .presets
+            .iter()
+            .filter(|p| p.family == self.mp_family && (p.mode == "deathmatch" || p.mode == "coop"))
+            .collect();
+        if self.mp_family == GameFamily::Q3 {
+            return fam_mp;
+        }
+        let has_both = fam_mp.iter().any(|p| p.edition == "classic")
+            && fam_mp.iter().any(|p| p.edition == "rerelease");
+        if has_both {
+            fam_mp
+                .into_iter()
+                .filter(|p| p.edition == self.native_edition)
+                .collect()
+        } else {
+            fam_mp
+        }
+    }
+
     /// Resolve `"native"` / `"map"` enemy product for Custom Game: when `map_product` shares
     /// the same family as `self.custom.product`, prefer the installed edition matching
-    /// `self.custom.product` (unless the campaign only exists in Rerelease).
+    /// `self.custom.product`.
     fn resolve_native_enemy_product(&self, map_prod: &str) -> String {
         let Some(base_p) = self.find_product(&self.custom.product) else {
             return map_prod.to_string();
@@ -1683,10 +1779,7 @@ impl AnthologyMenus {
             } else {
                 String::new()
             };
-            if !candidate.is_empty()
-                && !(base_p.edition == "classic" && is_rerelease_exclusive_campaign(&candidate))
-                && self.find_product(&candidate).is_some_and(|c| c.installed)
-            {
+            if !candidate.is_empty() && self.find_product(&candidate).is_some_and(|c| c.installed) {
                 return candidate;
             }
         }
@@ -1694,24 +1787,47 @@ impl AnthologyMenus {
     }
 
     fn custom_rows(&self) -> Vec<SelectionRow> {
+        let choice_for_product = |p: &CatalogProductInfo,
+                                  include_edition: bool,
+                                  label_override: Option<String>|
+         -> SelectionChoice {
+            let label = label_override.unwrap_or_else(|| {
+                if (p.edition == "quakeworld" || p.id.contains("quakeworld"))
+                    && !p.title.to_ascii_lowercase().contains("quakeworld")
+                {
+                    format!("{} (QuakeWorld)", p.title)
+                } else {
+                    p.title.clone()
+                }
+            });
+            let edition = if include_edition && p.family != GameFamily::Q3 {
+                if p.edition == "rerelease" {
+                    Some("rerelease".to_string())
+                } else {
+                    // Map `"quakeworld"` (and `"classic"`) to `"classic"` with distinct labels
+                    // so `variant_key` stays unique and QuakeWorld never hides behind the 2-way toggle!
+                    Some("classic".to_string())
+                }
+            } else {
+                None
+            };
+            SelectionChoice {
+                id: p.id.clone(),
+                label,
+                group: Some(family_label(p.family).to_string()),
+                edition,
+                unavailable: if p.installed {
+                    None
+                } else {
+                    Some(format!("{} is not installed", p.title))
+                },
+            }
+        };
         let product_choices = |include_edition: bool| -> Vec<SelectionChoice> {
             self.products
                 .iter()
-                .map(|p| SelectionChoice {
-                    id: p.id.clone(),
-                    label: p.title.clone(),
-                    group: Some(family_label(p.family).to_string()),
-                    edition: if include_edition && p.family != GameFamily::Q3 {
-                        Some(p.edition.clone())
-                    } else {
-                        None
-                    },
-                    unavailable: if p.installed {
-                        None
-                    } else {
-                        Some(format!("{} is not installed", p.title))
-                    },
-                })
+                .filter(|p| p.edition != "demo" || p.installed)
+                .map(|p| choice_for_product(p, include_edition, None))
                 .collect()
         };
 
@@ -1786,50 +1902,17 @@ impl AnthologyMenus {
             .find_product(&self.custom.map_product)
             .map(|p| p.title.clone())
             .unwrap_or_else(|| current_title.clone());
-        let base_product_choices = || -> Vec<SelectionChoice> {
-            self.products
-                .iter()
-                .filter(|p| {
-                    matches!(
-                        p.id.as_str(),
-                        "q1-classic-id1"
-                            | "q1-rerelease-id1"
-                            | "q2-classic-baseq2"
-                            | "q2-rerelease-baseq2"
-                            | "q3-baseq3"
-                    )
-                })
-                .map(|p| SelectionChoice {
-                    id: p.id.clone(),
-                    label: p.title.clone(),
-                    group: Some(family_label(p.family).to_string()),
-                    edition: if p.family != GameFamily::Q3 {
-                        Some(p.edition.clone())
-                    } else {
-                        None
-                    },
-                    unavailable: if p.installed {
-                        None
-                    } else {
-                        Some(format!("{} is not installed", p.title))
-                    },
-                })
-                .collect()
-        };
         let monster_product_choices = || -> Vec<SelectionChoice> {
             self.products
                 .iter()
-                .filter(|p| !p.id.contains("ctf") && !p.id.contains("quakeworld"))
-                .map(|p| SelectionChoice {
-                    id: p.id.clone(),
-                    label: p.title.clone(),
-                    group: Some(family_label(p.family).to_string()),
-                    edition: Some(p.edition.clone()),
-                    unavailable: if p.installed {
-                        None
+                .filter(|p| !is_multiplayer_only_product(p) && (p.edition != "demo" || p.installed))
+                .map(|p| {
+                    let lbl = if p.family == GameFamily::Q3 {
+                        Some(format!("{} bots", p.title))
                     } else {
-                        Some(format!("{} is not installed", p.title))
-                    },
+                        None
+                    };
+                    choice_for_product(p, true, lbl)
                 })
                 .collect()
         };
@@ -1844,21 +1927,16 @@ impl AnthologyMenus {
             list.extend(product_choices(true));
             list
         };
-        let enemy_choices = if map_family == GameFamily::Q3 {
-            let mut c = vec![SelectionChoice {
-                id: "native".into(),
-                label: format!("{map_title} enemies"),
-                group: None,
-                edition: None,
-                unavailable: None,
-            }];
-            c.extend(base_product_choices());
-            c
-        } else {
+        let enemy_choices = {
+            let native_lbl = if map_family == GameFamily::Q3 {
+                format!("{map_title} bots")
+            } else {
+                format!("{current_title} authored monsters")
+            };
             let mut c = vec![
                 SelectionChoice {
                     id: "native".into(),
-                    label: format!("{current_title} authored monsters"),
+                    label: native_lbl,
                     group: None,
                     edition: None,
                     unavailable: None,
@@ -1874,24 +1952,10 @@ impl AnthologyMenus {
             c.extend(monster_product_choices());
             c
         };
-        let mut char_choices = base_product_choices();
+        let mut char_choices = product_choices(true);
         if !char_choices.iter().any(|c| c.id == self.custom.character) {
             if let Some(p) = self.find_product(&self.custom.character) {
-                char_choices.push(SelectionChoice {
-                    id: p.id.clone(),
-                    label: p.title.clone(),
-                    group: Some(family_label(p.family).to_string()),
-                    edition: if p.family != GameFamily::Q3 {
-                        Some(p.edition.clone())
-                    } else {
-                        None
-                    },
-                    unavailable: if p.installed {
-                        None
-                    } else {
-                        Some(format!("{} is not installed", p.title))
-                    },
-                });
+                char_choices.push(choice_for_product(p, true, None));
             }
         }
 
@@ -1988,14 +2052,44 @@ impl AnthologyMenus {
             });
         }
 
-        let mut mv_choices = base_product_choices();
-        mv_choices.push(SelectionChoice {
-            id: "q1-quakeworld".into(),
-            label: "QuakeWorld".into(),
-            group: Some("Quake".into()),
-            edition: Some("classic".into()),
+        let mut mv_choices: Vec<SelectionChoice> = [
+            ("q1-classic-id1", "Quake (NetQuake 72Hz)"),
+            ("q1-quakeworld", "QuakeWorld (72Hz Bunnyhop)"),
+            ("q2-classic-baseq2", "Quake II (Classic 10Hz)"),
+            ("q2-rerelease-baseq2", "Quake II (Rerelease 40Hz)"),
+            ("q2-rerelease-n64", "Quake II 64"),
+            ("q3-baseq3", "Quake III Arena (125Hz Strafe)"),
+        ]
+        .into_iter()
+        .map(|(id, label)| SelectionChoice {
+            id: id.into(),
+            label: label.into(),
+            group: None,
+            edition: None,
             unavailable: None,
-        });
+        })
+        .collect();
+        if self.custom.movement == "q1-rerelease-id1" {
+            mv_choices.push(SelectionChoice {
+                id: "q1-rerelease-id1".into(),
+                label: "Quake (Rerelease 72Hz)".into(),
+                group: None,
+                edition: None,
+                unavailable: None,
+            });
+        } else if !mv_choices.iter().any(|c| c.id == self.custom.movement) {
+            let fallback_lbl = self
+                .find_product(&self.custom.movement)
+                .map(|p| p.title.clone())
+                .unwrap_or_else(|| self.custom.movement.clone());
+            mv_choices.push(SelectionChoice {
+                id: self.custom.movement.clone(),
+                label: fallback_lbl,
+                group: None,
+                edition: None,
+                unavailable: None,
+            });
+        }
         rows.extend([
             SelectionRow {
                 id: "movement".into(),
@@ -2058,11 +2152,16 @@ impl AnthologyMenus {
                 value: self.custom.rules.clone(),
                 choices: vec![
                     ("standard", "Standard"),
-                    ("tag", "Tag"),
-                    ("deathball", "DeathBall"),
                     ("horde", "Horde"),
                     ("ctf", "Capture the Flag"),
+                    ("threewave", "ThreeWave CTF"),
                     ("lmctf", "Loki's Minions CTF"),
+                    ("1fctf", "One-Flag CTF"),
+                    ("obelisk", "Overload"),
+                    ("harvester", "Harvester"),
+                    ("tourney", "Tournament (1v1)"),
+                    ("tag", "Tag"),
+                    ("deathball", "DeathBall"),
                 ]
                 .into_iter()
                 .map(|(id, label)| SelectionChoice {
@@ -2234,31 +2333,18 @@ impl AnthologyMenus {
     fn apply_custom_choice(&mut self, field: &str, value: &str) {
         match field {
             "product" => {
-                // Exact TS `StartupSelectionModel.select("product")`: update `product`,
-                // `map_product`, and `map` (default authored start map), and reset `enemies`
-                // to `"native"` for Q3 — NEVER overwrite customized movement/weapons/character!
+                // Update `product`, `map_product`, and `map` (default authored start map) —
+                // NEVER overwrite customized movement/weapons/character/enemies!
                 self.custom.product = value.to_string();
                 self.custom.map_product = value.to_string();
                 if let Some(p) = self.find_product(value).cloned() {
                     self.custom.map = p.default_map.clone();
-                    if p.family == GameFamily::Q3 {
-                        self.custom.enemies = "native".to_string();
-                    }
                 }
             }
             "mapProduct" => {
                 self.custom.map_product = value.to_string();
                 if let Some(p) = self.find_product(value).cloned() {
                     self.custom.map = p.default_map.clone();
-                    if p.family != GameFamily::Q3
-                        && self.custom.enemies != "native"
-                        && self.custom.enemies != "custom"
-                        && self
-                            .find_product(&self.custom.enemies)
-                            .is_some_and(|e| e.family == GameFamily::Q3)
-                    {
-                        self.custom.enemies = "native".to_string();
-                    }
                 }
             }
             "map" => self.custom.map = value.to_string(),
@@ -2440,10 +2526,11 @@ impl AnthologyMenus {
                 title: String::new(),
                 controls: vec![
                     btn("play-game", "Play a game", 0, false),
-                    btn("load", "Load Game", 1, false),
-                    btn("options", "Options", 2, false),
-                    btn("library", "Library", 3, false),
-                    btn("quit", "Quit", 4, false),
+                    btn("multiplayer", "Multiplayer", 1, false),
+                    btn("load", "Load Game", 2, false),
+                    btn("options", "Options", 3, false),
+                    btn("library", "Library", 4, false),
+                    btn("quit", "Quit", 5, false),
                 ],
                 scroll: None,
             },
@@ -2457,13 +2544,26 @@ impl AnthologyMenus {
                 .iter()
                 .enumerate()
                 {
-                    let has = self.presets.iter().any(|p| p.family == *fam);
+                    let has = self.presets.iter().any(|p| {
+                        p.family == *fam
+                            && p.mode == "singleplayer"
+                            && p.rules == "standard"
+                            && self
+                                .find_product(&p.product_id)
+                                .is_none_or(|prod| !is_multiplayer_only_product(prod))
+                    });
                     controls.push(
                         btn(&format!("game:{}", family_code(*fam)), label, i, true)
                             .with_enabled(!self.busy && has),
                     );
                 }
-                controls.push(btn("custom", "Custom game", 3, true));
+                let has_horde = self.presets.iter().any(|p| p.rules == "horde");
+                controls.push(
+                    btn("horde", "Horde mode", 3, true)
+                        .with_enabled(!self.busy && (has_horde || self.products.is_empty())),
+                );
+                controls.push(btn("multiplayer", "Multiplayer", 4, true));
+                controls.push(btn("custom", "Custom game", 5, true));
                 controls.push(back_wide());
                 UiMenu {
                     id: id.into(),
@@ -2476,9 +2576,17 @@ impl AnthologyMenus {
                 let fam_presets: Vec<&NativePreset> = self
                     .presets
                     .iter()
-                    .filter(|p| p.family == self.native_family)
+                    .filter(|p| {
+                        p.family == self.native_family
+                            && p.mode == "singleplayer"
+                            && p.rules == "standard"
+                            && self
+                                .find_product(&p.product_id)
+                                .is_none_or(|prod| !is_multiplayer_only_product(prod))
+                    })
                     .collect();
-                let has_toggle = fam_presets.iter().any(|p| p.edition == "classic")
+                let has_toggle = self.native_family != GameFamily::Q3
+                    && fam_presets.iter().any(|p| p.edition == "classic")
                     && fam_presets.iter().any(|p| p.edition == "rerelease");
                 let offset = usize::from(has_toggle);
                 let campaigns = self.native_campaigns();
@@ -2536,9 +2644,211 @@ impl AnthologyMenus {
                     scroll: None,
                 }
             }
+            MENU_HORDE => {
+                let show_edition = self.horde_family != GameFamily::Q3;
+                let start_row = 1 + usize::from(show_edition);
+                let presets = self.horde_presets();
+                let per_page = 8 - start_row;
+                let pages = presets.len().div_ceil(per_page).max(1);
+                let page = self.horde_page.min(pages - 1);
+
+                let mut controls = Vec::new();
+                for (idx, preset) in presets
+                    .iter()
+                    .skip(page * per_page)
+                    .take(per_page)
+                    .enumerate()
+                {
+                    let label = if preset.unavailable.is_some() {
+                        format!("{} (unavailable)", preset.label)
+                    } else {
+                        preset.label.clone()
+                    };
+                    controls.push(
+                        btn(
+                            &format!("preset:{}", preset.id),
+                            &label,
+                            start_row + idx,
+                            true,
+                        )
+                        .with_enabled(!self.busy && preset.unavailable.is_none()),
+                    );
+                }
+                for (fam, lbl, rx, rw) in [
+                    (GameFamily::Q1, "Quake", 64.0, 165.0),
+                    (GameFamily::Q2, "Quake II", 237.0, 166.0),
+                    (GameFamily::Q3, "Quake III", 411.0, 165.0),
+                ] {
+                    let text = if self.horde_family == fam {
+                        format!("> {lbl}")
+                    } else {
+                        lbl.to_string()
+                    };
+                    controls.push(
+                        UiControl::button(
+                            format!("ui:startup:horde-family:{}", family_code(fam)),
+                            text,
+                            UiRect::new(rx, 114.0, rw, 29.0),
+                        )
+                        .with_enabled(!self.busy),
+                    );
+                }
+                if show_edition {
+                    for (i, (ed, lbl)) in [("classic", "Classic"), ("rerelease", "Rerelease")]
+                        .iter()
+                        .enumerate()
+                    {
+                        let text = if self.native_edition == *ed {
+                            format!("> {lbl}")
+                        } else {
+                            (*lbl).to_string()
+                        };
+                        controls.push(
+                            UiControl::button(
+                                format!("ui:startup:edition-{ed}"),
+                                text,
+                                UiRect::new(if i == 0 { 64.0 } else { 328.0 }, 147.0, 248.0, 29.0),
+                            )
+                            .with_enabled(!self.busy),
+                        );
+                    }
+                }
+                if pages > 1 {
+                    controls.push(btn(
+                        "horde-page",
+                        &format!("More Horde maps ({}/{pages})", page + 1),
+                        8,
+                        true,
+                    ));
+                }
+                controls.push(back_wide());
+                UiMenu {
+                    id: id.into(),
+                    title: String::new(),
+                    controls,
+                    scroll: None,
+                }
+            }
+            MENU_MULTIPLAYER => {
+                let show_edition = self.mp_family != GameFamily::Q3;
+                let start_row = 1 + usize::from(show_edition);
+                let presets = self.multiplayer_presets();
+                // Rows `start_row..8` span `y = 147..374` (`180..374` with edition toggle),
+                // leaving clean vertical clearance above the utility row at `y = 382.0`.
+                let max_without_pager = 8 - start_row;
+                let needs_pager = presets.len() > max_without_pager;
+                let per_page = if needs_pager {
+                    max_without_pager - 1
+                } else {
+                    max_without_pager
+                };
+                let pages = presets.len().div_ceil(per_page.max(1)).max(1);
+                let page = self.mp_page.min(pages - 1);
+
+                let mut controls = Vec::new();
+                for (idx, preset) in presets
+                    .iter()
+                    .skip(page * per_page)
+                    .take(per_page)
+                    .enumerate()
+                {
+                    let label = if preset.unavailable.is_some() {
+                        format!("{} (unavailable)", preset.label)
+                    } else {
+                        preset.label.clone()
+                    };
+                    controls.push(
+                        btn(
+                            &format!("preset:{}", preset.id),
+                            &label,
+                            start_row + idx,
+                            true,
+                        )
+                        .with_enabled(!self.busy && preset.unavailable.is_none()),
+                    );
+                }
+                for (fam, lbl, rx, rw) in [
+                    (GameFamily::Q1, "Quake", 64.0, 165.0),
+                    (GameFamily::Q2, "Quake II", 237.0, 166.0),
+                    (GameFamily::Q3, "Quake III", 411.0, 165.0),
+                ] {
+                    let text = if self.mp_family == fam {
+                        format!("> {lbl}")
+                    } else {
+                        lbl.to_string()
+                    };
+                    controls.push(
+                        UiControl::button(
+                            format!("ui:startup:mp-family:{}", family_code(fam)),
+                            text,
+                            UiRect::new(rx, 114.0, rw, 29.0),
+                        )
+                        .with_enabled(!self.busy),
+                    );
+                }
+                if show_edition {
+                    for (i, (ed, lbl)) in [("classic", "Classic"), ("rerelease", "Rerelease")]
+                        .iter()
+                        .enumerate()
+                    {
+                        let text = if self.native_edition == *ed {
+                            format!("> {lbl}")
+                        } else {
+                            (*lbl).to_string()
+                        };
+                        controls.push(
+                            UiControl::button(
+                                format!("ui:startup:edition-{ed}"),
+                                text,
+                                UiRect::new(if i == 0 { 64.0 } else { 328.0 }, 147.0, 248.0, 29.0),
+                            )
+                            .with_enabled(!self.busy),
+                        );
+                    }
+                }
+                if needs_pager {
+                    controls.push(btn(
+                        "mp-page",
+                        &format!("More modes ({}/{pages})", page + 1),
+                        7,
+                        true,
+                    ));
+                }
+                for (idx, (cid, lbl)) in [
+                    ("ui:startup:browse", "Find servers"),
+                    ("ui:startup:local-lobby", "Local lobbies"),
+                    ("ui:startup:hosting", "Host a game"),
+                    ("ui:startup:custom", "Custom"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    controls.push(
+                        UiControl::button(
+                            *cid,
+                            *lbl,
+                            UiRect::new(64.0 + idx as f32 * 130.0, 382.0, 122.0, 25.0),
+                        )
+                        .with_enabled(!self.busy),
+                    );
+                }
+                controls.push(back_wide());
+                UiMenu {
+                    id: id.into(),
+                    title: String::new(),
+                    controls,
+                    scroll: None,
+                }
+            }
             MENU_ARENA_SELECTION => {
+                let arena_prod = self
+                    .native_preset_id
+                    .as_deref()
+                    .and_then(|pid| self.presets.iter().find(|p| p.id == pid))
+                    .map(|p| p.product_id.as_str())
+                    .unwrap_or("q3-baseq3");
                 let arenas = self
-                    .find_product("q3-baseq3")
+                    .find_product(arena_prod)
                     .map(|p| p.maps.clone())
                     .unwrap_or_else(|| vec!["maps/q3dm0.bsp".into(), "maps/q3dm1.bsp".into()]);
                 let pages = arenas.len().div_ceil(7).max(1);
@@ -2588,7 +2898,7 @@ impl AnthologyMenus {
                         };
                         controls.push(btn(&format!("difficulty:{did}"), &txt, i, true));
                     }
-                    if p.id == "q3-missionpack" {
+                    if p.product_id == "q3-missionpack" {
                         let teams: Vec<UiChoice> = ["Stroggs", "Pagans", "Crusaders", "Intruders"]
                             .iter()
                             .map(|t| UiChoice::new(*t, *t))
@@ -6105,6 +6415,48 @@ impl AnthologyMenus {
                 self.controller.open_menu(MENU_NATIVE_FAMILY);
                 return;
             }
+            "ui:startup:horde" => {
+                self.status.clear();
+                self.horde_page = 0;
+                if !self
+                    .presets
+                    .iter()
+                    .any(|p| p.family == self.horde_family && p.rules == "horde")
+                {
+                    if let Some(first_fam) = [GameFamily::Q1, GameFamily::Q2, GameFamily::Q3]
+                        .into_iter()
+                        .find(|&f| {
+                            self.presets
+                                .iter()
+                                .any(|p| p.family == f && p.rules == "horde")
+                        })
+                    {
+                        self.horde_family = first_fam;
+                    }
+                }
+                self.controller.open_menu(MENU_HORDE);
+                return;
+            }
+            "ui:startup:multiplayer" => {
+                self.status.clear();
+                self.mp_page = 0;
+                if !self.presets.iter().any(|p| {
+                    p.family == self.mp_family && (p.mode == "deathmatch" || p.mode == "coop")
+                }) {
+                    if let Some(first_fam) = [GameFamily::Q1, GameFamily::Q2, GameFamily::Q3]
+                        .into_iter()
+                        .find(|&f| {
+                            self.presets.iter().any(|p| {
+                                p.family == f && (p.mode == "deathmatch" || p.mode == "coop")
+                            })
+                        })
+                    {
+                        self.mp_family = first_fam;
+                    }
+                }
+                self.controller.open_menu(MENU_MULTIPLAYER);
+                return;
+            }
             "ui:startup:load" => {
                 self.status.clear();
                 self.save_page = 0;
@@ -6216,9 +6568,10 @@ impl AnthologyMenus {
                     other => Some(other.to_string()),
                 };
                 // Exact TS `StartupSelectionModel.options`: PvP rules imply deathmatch.
-                let eff_mode = match self.custom.rules.as_str() {
-                    "ctf" | "lmctf" | "tag" | "deathball" => "deathmatch".to_string(),
-                    _ => self.custom.mode.clone(),
+                let eff_mode = if is_deathmatch_rules(&self.custom.rules) {
+                    "deathmatch".to_string()
+                } else {
+                    self.custom.mode.clone()
                 };
                 let grapple = self.custom.grapple != "disabled" && self.custom.grapple != "off";
                 let seats = self.custom.seats.parse::<usize>().unwrap_or(1).clamp(1, 4);
@@ -6250,20 +6603,38 @@ impl AnthologyMenus {
                     .and_then(|pid| self.presets.iter().find(|p| p.id == pid))
                     .cloned()
                 {
-                    let launch_product = if is_rerelease_exclusive_campaign(&preset.product_id)
-                        && preset.product_id.contains("-classic-")
-                    {
-                        let rr = preset.product_id.replacen("-classic-", "-rerelease-", 1);
-                        if self.find_product(&rr).is_some_and(|p| p.installed) {
-                            rr
-                        } else {
-                            preset.product_id.clone()
-                        }
-                    } else {
-                        preset.product_id.clone()
-                    };
+                    let launch_product = preset.product_id.clone();
                     let map = self.native_arena.clone().unwrap_or_else(|| {
                         let prod = self.find_product(&launch_product);
+                        let pick_dm_map = |p: &CatalogProductInfo| -> Option<String> {
+                            p.maps
+                                .iter()
+                                .find(|m| {
+                                    let f = m.to_ascii_lowercase();
+                                    let base = f.rsplit('/').next().unwrap_or(&f);
+                                    matches!(
+                                        base,
+                                        "dm1.bsp"
+                                            | "dm2.bsp"
+                                            | "dm3.bsp"
+                                            | "dm4.bsp"
+                                            | "dm5.bsp"
+                                            | "dm6.bsp"
+                                    ) || base.starts_with("q2dm")
+                                        || (base.starts_with("q3dm") && base != "q3dm0.bsp")
+                                })
+                                .or_else(|| {
+                                    p.maps.iter().find(|m| {
+                                        let f = m.to_ascii_lowercase();
+                                        let base = f.rsplit('/').next().unwrap_or(&f);
+                                        base.starts_with("dm")
+                                            || base.starts_with("rdm")
+                                            || base.starts_with("xdm")
+                                            || base.starts_with("q3dm")
+                                    })
+                                })
+                                .cloned()
+                        };
                         let mode_map = prod.and_then(|p| match preset.rules.as_str() {
                             "horde" => p
                                 .maps
@@ -6274,23 +6645,25 @@ impl AnthologyMenus {
                                 .maps
                                 .iter()
                                 .find(|m| m.to_ascii_lowercase().contains("dball"))
-                                .cloned(),
-                            "tag" => p
+                                .cloned()
+                                .or_else(|| pick_dm_map(p)),
+                            "tag" => pick_dm_map(p),
+                            "ctf" | "threewave" | "lmctf" | "1fctf" | "obelisk" | "harvester" => p
                                 .maps
                                 .iter()
                                 .find(|m| {
-                                    let f = m.to_ascii_lowercase();
-                                    let base = f.rsplit('/').next().unwrap_or(&f);
-                                    base.starts_with("q2dm")
-                                        || base.starts_with("rdm")
-                                        || base.starts_with("dm")
+                                    let low = m.to_ascii_lowercase();
+                                    low.contains("ctf") || low.contains("mpterra")
                                 })
-                                .cloned(),
-                            "ctf" | "lmctf" => p
+                                .cloned()
+                                .or_else(|| pick_dm_map(p)),
+                            "tourney" => p
                                 .maps
                                 .iter()
-                                .find(|m| m.to_ascii_lowercase().contains("ctf"))
-                                .cloned(),
+                                .find(|m| m.to_ascii_lowercase().contains("tourney"))
+                                .cloned()
+                                .or_else(|| pick_dm_map(p)),
+                            "standard" if preset.mode == "deathmatch" => pick_dm_map(p),
                             _ => None,
                         });
                         mode_map
@@ -6298,14 +6671,19 @@ impl AnthologyMenus {
                             .unwrap_or_default()
                     });
                     let skill = self.native_skill.parse::<i32>().unwrap_or(1);
-                    let mode = if preset.family == GameFamily::Q3
-                        || matches!(preset.rules.as_str(), "ctf" | "lmctf" | "tag" | "deathball")
+                    let mode = if preset.rules == "horde" {
+                        "singleplayer"
+                    } else if preset.mode == "coop" {
+                        "coop"
+                    } else if preset.mode == "deathmatch"
+                        || preset.family == GameFamily::Q3
+                        || is_deathmatch_rules(&preset.rules)
                     {
                         "deathmatch"
                     } else {
-                        "singleplayer"
+                        preset.mode.as_str()
                     };
-                    let grapple = matches!(preset.rules.as_str(), "ctf" | "lmctf");
+                    let grapple = matches!(preset.rules.as_str(), "ctf" | "threewave" | "lmctf");
                     out.push(MenuEffect::LaunchGame {
                         product: launch_product.clone(),
                         weapons_product: None,
@@ -6329,9 +6707,43 @@ impl AnthologyMenus {
                 return;
             }
             "ui:startup:campaign-page" => {
+                let fam_presets: Vec<&NativePreset> = self
+                    .presets
+                    .iter()
+                    .filter(|p| {
+                        p.family == self.native_family
+                            && p.mode == "singleplayer"
+                            && p.rules == "standard"
+                            && self
+                                .find_product(&p.product_id)
+                                .is_none_or(|prod| !is_multiplayer_only_product(prod))
+                    })
+                    .collect();
+                let has_toggle = self.native_family != GameFamily::Q3
+                    && fam_presets.iter().any(|p| p.edition == "classic")
+                    && fam_presets.iter().any(|p| p.edition == "rerelease");
+                let per_page = 8 - usize::from(has_toggle);
                 let campaigns = self.native_campaigns();
-                let pages = campaigns.len().div_ceil(7).max(1);
+                let pages = campaigns.len().div_ceil(per_page).max(1);
                 self.campaign_page = (self.campaign_page + 1) % pages;
+                return;
+            }
+            "ui:startup:horde-page" => {
+                let per_page = 8 - (1 + usize::from(self.horde_family != GameFamily::Q3));
+                let pages = self.horde_presets().len().div_ceil(per_page).max(1);
+                self.horde_page = (self.horde_page + 1) % pages;
+                return;
+            }
+            "ui:startup:mp-page" => {
+                let max_without_pager = 8 - (1 + usize::from(self.mp_family != GameFamily::Q3));
+                let total = self.multiplayer_presets().len();
+                let per_page = if total > max_without_pager {
+                    max_without_pager - 1
+                } else {
+                    max_without_pager
+                };
+                let pages = total.div_ceil(per_page.max(1)).max(1);
+                self.mp_page = (self.mp_page + 1) % pages;
                 return;
             }
             "ui:startup:edition-classic" | "ui:startup:edition-rerelease" => {
@@ -6343,6 +6755,12 @@ impl AnthologyMenus {
                 if active_menu == MENU_NATIVE_CAMPAIGN {
                     self.native_edition = target_ed.into();
                     self.campaign_page = 0;
+                } else if active_menu == MENU_HORDE {
+                    self.native_edition = target_ed.into();
+                    self.horde_page = 0;
+                } else if active_menu == MENU_MULTIPLAYER {
+                    self.native_edition = target_ed.into();
+                    self.mp_page = 0;
                 } else if let Some(stage) = self.dropdown.as_ref().map(|d| d.stage.clone()) {
                     if let Some(dd) = self.dropdown.as_mut() {
                         dd.edition = Some(target_ed.into());
@@ -6716,10 +7134,7 @@ impl AnthologyMenus {
                 } else {
                     Some(self.custom.movement.clone())
                 };
-                let launch_mode = if matches!(
-                    self.custom.rules.as_str(),
-                    "ctf" | "lmctf" | "tag" | "deathball"
-                ) {
+                let launch_mode = if is_deathmatch_rules(&self.custom.rules) {
                     "deathmatch".to_string()
                 } else {
                     self.custom.mode.clone()
@@ -6841,8 +7256,14 @@ impl AnthologyMenus {
                 return;
             }
             "ui:arena:page" => {
+                let arena_prod = self
+                    .native_preset_id
+                    .as_deref()
+                    .and_then(|pid| self.presets.iter().find(|p| p.id == pid))
+                    .map(|p| p.product_id.as_str())
+                    .unwrap_or("q3-baseq3");
                 let arenas_len = self
-                    .find_product("q3-baseq3")
+                    .find_product(arena_prod)
                     .map(|p| p.maps.len())
                     .unwrap_or(1);
                 let pages = arenas_len.div_ceil(7).max(1);
@@ -6862,6 +7283,26 @@ impl AnthologyMenus {
             self.campaign_page = 0;
             self.status.clear();
             self.controller.open_menu(MENU_NATIVE_CAMPAIGN);
+            return;
+        }
+        if let Some(fam) = id.strip_prefix("ui:startup:horde-family:") {
+            self.horde_family = match fam {
+                "q2" => GameFamily::Q2,
+                "q3" => GameFamily::Q3,
+                _ => GameFamily::Q1,
+            };
+            self.horde_page = 0;
+            self.status.clear();
+            return;
+        }
+        if let Some(fam) = id.strip_prefix("ui:startup:mp-family:") {
+            self.mp_family = match fam {
+                "q2" => GameFamily::Q2,
+                "q3" => GameFamily::Q3,
+                _ => GameFamily::Q1,
+            };
+            self.mp_page = 0;
+            self.status.clear();
             return;
         }
         if let Some(pid) = id.strip_prefix("ui:startup:preset:") {
@@ -7396,6 +7837,16 @@ impl AnthologyMenus {
     ) {
         if active_menu == MENU_LIB_ADDONS {
             if let Some(p) = self.find_product(item_id).cloned() {
+                let mp_only = is_multiplayer_only_product(&p);
+                let rules = if p.id == "q1-classic-ctf" {
+                    "threewave"
+                } else if p.id.ends_with("-ctf") {
+                    "ctf"
+                } else if p.id.ends_with("-lmctf") {
+                    "lmctf"
+                } else {
+                    "standard"
+                };
                 out.push(MenuEffect::LaunchGame {
                     product: p.id.clone(),
                     weapons_product: None,
@@ -7406,10 +7857,15 @@ impl AnthologyMenus {
                     character_model: None,
                     movement_spec: None,
                     map: p.default_map,
-                    mode: "singleplayer".into(),
-                    rules: "standard".into(),
+                    mode: if mp_only {
+                        "deathmatch"
+                    } else {
+                        "singleplayer"
+                    }
+                    .into(),
+                    rules: rules.into(),
                     skill: 1,
-                    grapple: false,
+                    grapple: matches!(rules, "ctf" | "threewave" | "lmctf"),
                     seats: 1,
                     title: p.title,
                     hosting_kind: "offline".into(),
@@ -7560,6 +8016,8 @@ impl AnthologyMenus {
             MENU_MAIN => Some("QUAKE"),
             MENU_NATIVE_FAMILY => Some("Play a game"),
             MENU_NATIVE_CAMPAIGN => Some(family_label(self.native_family)),
+            MENU_HORDE => Some("Horde mode"),
+            MENU_MULTIPLAYER => Some("Multiplayer"),
             MENU_NATIVE_DIFFICULTY => Some("Difficulty"),
             MENU_SESSION => Some("Custom game"),
             MENU_ROSTER => Some("Custom roster"),
@@ -7643,9 +8101,17 @@ impl AnthologyMenus {
             let fam_presets: Vec<&NativePreset> = self
                 .presets
                 .iter()
-                .filter(|p| p.family == self.native_family)
+                .filter(|p| {
+                    p.family == self.native_family
+                        && p.mode == "singleplayer"
+                        && p.rules == "standard"
+                        && self
+                            .find_product(&p.product_id)
+                            .is_none_or(|prod| !is_multiplayer_only_product(prod))
+                })
                 .collect();
-            let has_toggle = fam_presets.iter().any(|p| p.edition == "classic")
+            let has_toggle = self.native_family != GameFamily::Q3
+                && fam_presets.iter().any(|p| p.edition == "classic")
                 && fam_presets.iter().any(|p| p.edition == "rerelease");
             let per_page = 8 - usize::from(has_toggle);
             let campaigns = self.native_campaigns();
@@ -7668,6 +8134,30 @@ impl AnthologyMenus {
                     TextAlign::Left,
                 );
             }
+        }
+        if active == MENU_HORDE && self.horde_presets().is_empty() {
+            draw_text_ui(
+                ui,
+                body_font,
+                "No installed content for this game.",
+                64.0,
+                196.0,
+                MENU_TEXT_BODY,
+                colors.text,
+                TextAlign::Left,
+            );
+        }
+        if active == MENU_MULTIPLAYER && self.multiplayer_presets().is_empty() {
+            draw_text_ui(
+                ui,
+                body_font,
+                "No installed multiplayer content for this game.",
+                64.0,
+                196.0,
+                MENU_TEXT_BODY,
+                colors.text,
+                TextAlign::Left,
+            );
         }
         if active == MENU_ROSTER {
             draw_text_ui(
@@ -8624,120 +9114,417 @@ fn difficulties_for_product(product: &str) -> Vec<(&'static str, &'static str)> 
     }
 }
 
-fn is_rerelease_exclusive_campaign(product_id: &str) -> bool {
-    let lower = product_id.to_ascii_lowercase();
-    lower.ends_with("-dopa")
-        || lower.ends_with("-mg1")
-        || lower.ends_with("-mg3")
-        || lower.ends_with("-quake64")
-        || lower.ends_with("-mg2")
-        || lower.ends_with("-n64")
+fn is_multiplayer_only_product(p: &CatalogProductInfo) -> bool {
+    let title_low = p.title.to_ascii_lowercase();
+    p.id.ends_with("-ctf")
+        || p.id.ends_with("-lmctf")
+        || p.edition == "quakeworld"
+        || p.id.contains("-quakeworld")
+        || p.id.ends_with("-addon-dmd")
+        || title_low.contains("deathmatch")
+        || title_low.contains("capture the flag")
+}
+
+fn is_deathmatch_rules(rules: &str) -> bool {
+    matches!(
+        rules,
+        "ctf"
+            | "threewave"
+            | "lmctf"
+            | "1fctf"
+            | "obelisk"
+            | "harvester"
+            | "tourney"
+            | "tag"
+            | "deathball"
+    )
 }
 
 fn build_native_presets(products: &[CatalogProductInfo]) -> Vec<NativePreset> {
-    // Exact TS `StartupSelectionModel.presets()` (`startup-selection.ts:560-602`):
-    // official classic/rerelease campaigns (excluding CTF/LMCTF) plus mode presets.
-    // Rerelease-exclusive campaigns (`dopa`, `mg1`, `mg3`, `quake64`, `mg2`, `n64`) only
-    // shipped in Nightdive's Rereleases, so skip synthetic `"classic"` duplicates and
-    // assign them to `"rerelease"`.
+    let is_installed = |id: &str| products.iter().any(|p| p.id == id && p.installed);
+
+    // 1. Pure Singleplayer Campaigns across ALL editions (Classic & Rerelease) and families (Q1, Q2, Q3).
+    // Never filter out or redirect `-classic-` editions of `dopa`, `mg1`, `mg3`, `quake64`, `mg2`, `n64`, or add-ons!
     let mut campaigns = Vec::new();
     for p in products {
         if !p.installed
             || (p.edition != "classic" && p.edition != "rerelease")
-            || p.id.ends_with("-ctf")
-            || p.id.ends_with("-lmctf")
+            || is_multiplayer_only_product(p)
         {
             continue;
         }
-        let mut effective_id = p.id.clone();
-        let mut effective_edition = p.edition.clone();
-        if p.edition == "classic" && is_rerelease_exclusive_campaign(&p.id) {
-            let rr_id = p.id.replacen("-classic-", "-rerelease-", 1);
-            if products
-                .iter()
-                .any(|cand| cand.id == rr_id && cand.installed)
-            {
-                continue;
-            }
-            effective_edition = "rerelease".to_string();
-            if products.iter().any(|cand| cand.id == rr_id) {
-                effective_id = rr_id;
-            }
-        }
         let def_skill = if p.family == GameFamily::Q3 { "2" } else { "1" };
         campaigns.push(NativePreset {
-            id: effective_id.clone(),
-            product_id: effective_id,
+            id: p.id.clone(),
+            product_id: p.id.clone(),
             label: p.title.clone(),
             family: p.family,
-            edition: effective_edition,
+            edition: p.edition.clone(),
+            mode: "singleplayer".into(),
             rules: "standard".into(),
             default_skill: def_skill.into(),
             unavailable: None,
         });
     }
-    let mut modes = Vec::new();
+
+    // 2. Unified Horde Mode presets across Quake, Quake II, AND Quake III (both Classic and Rerelease).
+    // Put `Dimension of the Machine` (`-mg1`) first when available on Q1 since it has authored `horde1..4.bsp` maps!
+    let mut horde_ordered: Vec<&NativePreset> = Vec::with_capacity(campaigns.len());
     for c in &campaigns {
-        if c.family == GameFamily::Q1
-            && (c.product_id.ends_with("-mg1") || c.product_id.ends_with("-dopa"))
-        {
-            modes.push(NativePreset {
-                id: format!("{}:horde", c.id),
-                product_id: c.product_id.clone(),
-                label: format!("{} — Horde", c.label),
-                family: c.family,
-                edition: c.edition.clone(),
-                rules: "horde".into(),
+        if c.family == GameFamily::Q1 && c.product_id.ends_with("-mg1") {
+            horde_ordered.push(c);
+        }
+    }
+    for c in &campaigns {
+        if !(c.family == GameFamily::Q1 && c.product_id.ends_with("-mg1")) {
+            horde_ordered.push(c);
+        }
+    }
+    let mut horde_presets = Vec::with_capacity(horde_ordered.len());
+    for c in horde_ordered {
+        horde_presets.push(NativePreset {
+            id: format!("{}:horde", c.id),
+            product_id: c.product_id.clone(),
+            label: format!("{} — Horde", c.label),
+            family: c.family,
+            edition: c.edition.clone(),
+            mode: "singleplayer".into(),
+            rules: "horde".into(),
+            default_skill: c.default_skill.clone(),
+            unavailable: None,
+        });
+    }
+
+    // 3. Dedicated Multiplayer Hub presets across Quake, Quake II, and Quake III (Classic & Rerelease).
+    let mut mp_presets = Vec::new();
+
+    // Quake (`GameFamily::Q1`)
+    for ed in ["classic", "rerelease"] {
+        let id1_id = format!("q1-{ed}-id1");
+        if is_installed(&id1_id) {
+            mp_presets.push(NativePreset {
+                id: format!("{id1_id}:dm"),
+                product_id: id1_id.clone(),
+                label: "Quake — Deathmatch".into(),
+                family: GameFamily::Q1,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
+                rules: "standard".into(),
                 default_skill: "1".into(),
                 unavailable: None,
             });
         }
-        if c.family == GameFamily::Q3 {
-            modes.push(NativePreset {
-                id: format!("{}:horde", c.id),
-                product_id: c.product_id.clone(),
-                label: format!("{} — Horde", c.label),
-                family: c.family,
-                edition: c.edition.clone(),
-                rules: "horde".into(),
-                default_skill: c.default_skill.clone(),
-                unavailable: None,
-            });
-            modes.push(NativePreset {
-                id: format!("{}:ctf", c.id),
-                product_id: c.product_id.clone(),
-                label: format!("{} — Capture the Flag", c.label),
-                family: c.family,
-                edition: c.edition.clone(),
-                rules: "ctf".into(),
-                default_skill: c.default_skill.clone(),
+        if ed == "classic" {
+            for p in products {
+                if p.installed
+                    && p.family == GameFamily::Q1
+                    && (p.edition == "quakeworld" || p.id.contains("quakeworld"))
+                {
+                    let lbl = if p.id == "q1-quakeworld" {
+                        "QuakeWorld — Deathmatch".to_string()
+                    } else {
+                        format!("{} — Deathmatch", p.title)
+                    };
+                    mp_presets.push(NativePreset {
+                        id: format!("{}:dm", p.id),
+                        product_id: p.id.clone(),
+                        label: lbl,
+                        family: GameFamily::Q1,
+                        edition: "classic".into(),
+                        mode: "deathmatch".into(),
+                        rules: "standard".into(),
+                        default_skill: "1".into(),
+                        unavailable: None,
+                    });
+                }
+            }
+        }
+        let q1_ctf_id = format!("q1-{ed}-ctf");
+        if is_installed(&q1_ctf_id) || is_installed(&id1_id) {
+            let prod_id = if is_installed(&q1_ctf_id) {
+                q1_ctf_id
+            } else {
+                id1_id.clone()
+            };
+            let (lbl, rules) = if ed == "classic" {
+                ("Threewave Capture the Flag", "threewave")
+            } else {
+                ("Capture the Flag", "ctf")
+            };
+            mp_presets.push(NativePreset {
+                id: format!("{prod_id}:{rules}"),
+                product_id: prod_id,
+                label: lbl.into(),
+                family: GameFamily::Q1,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
+                rules: rules.into(),
+                default_skill: "1".into(),
                 unavailable: None,
             });
         }
-        modes.push(NativePreset {
-            id: format!("{}:tag", c.id),
-            product_id: c.product_id.clone(),
-            label: format!("{} — Tag", c.label),
-            family: c.family,
-            edition: c.edition.clone(),
-            rules: "tag".into(),
-            default_skill: c.default_skill.clone(),
-            unavailable: None,
-        });
-        if c.family == GameFamily::Q2 {
-            modes.push(NativePreset {
-                id: format!("{}:deathball", c.id),
-                product_id: c.product_id.clone(),
-                label: format!("{} — DeathBall", c.label),
-                family: c.family,
-                edition: c.edition.clone(),
+        for p in products {
+            if p.installed
+                && p.family == GameFamily::Q1
+                && p.edition == ed
+                && is_multiplayer_only_product(p)
+                && !p.id.ends_with("-ctf")
+                && !p.id.ends_with("-lmctf")
+                && !p.id.contains("quakeworld")
+            {
+                mp_presets.push(NativePreset {
+                    id: format!("{}:dm", p.id),
+                    product_id: p.id.clone(),
+                    label: p.title.clone(),
+                    family: GameFamily::Q1,
+                    edition: ed.into(),
+                    mode: "deathmatch".into(),
+                    rules: "standard".into(),
+                    default_skill: "1".into(),
+                    unavailable: None,
+                });
+            }
+        }
+        if is_installed(&id1_id) {
+            mp_presets.push(NativePreset {
+                id: format!("{id1_id}:tag"),
+                product_id: id1_id.clone(),
+                label: "Quake — Tag".into(),
+                family: GameFamily::Q1,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
+                rules: "tag".into(),
+                default_skill: "1".into(),
+                unavailable: None,
+            });
+        }
+        let q1_rogue_id = format!("q1-{ed}-rogue");
+        if is_installed(&q1_rogue_id) {
+            mp_presets.push(NativePreset {
+                id: format!("{q1_rogue_id}:tag"),
+                product_id: q1_rogue_id,
+                label: "Dissolution of Eternity — Tag".into(),
+                family: GameFamily::Q1,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
+                rules: "tag".into(),
+                default_skill: "1".into(),
+                unavailable: None,
+            });
+        }
+        if is_installed(&id1_id) {
+            mp_presets.push(NativePreset {
+                id: format!("{id1_id}:deathball"),
+                product_id: id1_id.clone(),
+                label: "Quake — DeathBall".into(),
+                family: GameFamily::Q1,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
                 rules: "deathball".into(),
-                default_skill: c.default_skill.clone(),
+                default_skill: "1".into(),
+                unavailable: None,
+            });
+        }
+        for c in &campaigns {
+            if c.family == GameFamily::Q1 && c.edition == ed {
+                mp_presets.push(NativePreset {
+                    id: format!("{}:coop", c.id),
+                    product_id: c.product_id.clone(),
+                    label: format!("{} — Co-op", c.label),
+                    family: GameFamily::Q1,
+                    edition: ed.into(),
+                    mode: "coop".into(),
+                    rules: "standard".into(),
+                    default_skill: "1".into(),
+                    unavailable: None,
+                });
+            }
+        }
+    }
+
+    // Quake II (`GameFamily::Q2`)
+    for ed in ["classic", "rerelease"] {
+        let base_id = format!("q2-{ed}-baseq2");
+        if is_installed(&base_id) {
+            mp_presets.push(NativePreset {
+                id: format!("{base_id}:dm"),
+                product_id: base_id.clone(),
+                label: "Quake II — Deathmatch".into(),
+                family: GameFamily::Q2,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
+                rules: "standard".into(),
+                default_skill: "1".into(),
+                unavailable: None,
+            });
+        }
+        let q2_ctf_id = format!("q2-{ed}-ctf");
+        if is_installed(&q2_ctf_id) || is_installed(&base_id) {
+            let prod_id = if is_installed(&q2_ctf_id) {
+                q2_ctf_id
+            } else {
+                base_id.clone()
+            };
+            mp_presets.push(NativePreset {
+                id: format!("{prod_id}:ctf"),
+                product_id: prod_id,
+                label: "Quake II — Capture the Flag".into(),
+                family: GameFamily::Q2,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
+                rules: "ctf".into(),
+                default_skill: "1".into(),
+                unavailable: None,
+            });
+        }
+        let q2_lmctf_id = format!("q2-{ed}-lmctf");
+        if is_installed(&q2_lmctf_id) || is_installed(&base_id) {
+            let prod_id = if is_installed(&q2_lmctf_id) {
+                q2_lmctf_id
+            } else {
+                base_id.clone()
+            };
+            mp_presets.push(NativePreset {
+                id: format!("{prod_id}:lmctf"),
+                product_id: prod_id,
+                label: "Loki's Minions CTF".into(),
+                family: GameFamily::Q2,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
+                rules: "lmctf".into(),
+                default_skill: "1".into(),
+                unavailable: None,
+            });
+        }
+        for p in products {
+            if p.installed
+                && p.family == GameFamily::Q2
+                && p.edition == ed
+                && is_multiplayer_only_product(p)
+                && !p.id.ends_with("-ctf")
+                && !p.id.ends_with("-lmctf")
+            {
+                mp_presets.push(NativePreset {
+                    id: format!("{}:dm", p.id),
+                    product_id: p.id.clone(),
+                    label: p.title.clone(),
+                    family: GameFamily::Q2,
+                    edition: ed.into(),
+                    mode: "deathmatch".into(),
+                    rules: "standard".into(),
+                    default_skill: "1".into(),
+                    unavailable: None,
+                });
+            }
+        }
+        let q2_rogue_id = format!("q2-{ed}-rogue");
+        if is_installed(&q2_rogue_id) || is_installed(&base_id) {
+            let (tag_prod, prefix) = if is_installed(&q2_rogue_id) {
+                (q2_rogue_id, "Ground Zero")
+            } else {
+                (base_id.clone(), "Quake II")
+            };
+            mp_presets.push(NativePreset {
+                id: format!("{tag_prod}:tag"),
+                product_id: tag_prod.clone(),
+                label: format!("{prefix} — Tag"),
+                family: GameFamily::Q2,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
+                rules: "tag".into(),
+                default_skill: "1".into(),
+                unavailable: None,
+            });
+            mp_presets.push(NativePreset {
+                id: format!("{tag_prod}:deathball"),
+                product_id: tag_prod,
+                label: format!("{prefix} — DeathBall"),
+                family: GameFamily::Q2,
+                edition: ed.into(),
+                mode: "deathmatch".into(),
+                rules: "deathball".into(),
+                default_skill: "1".into(),
+                unavailable: None,
+            });
+        }
+        for c in &campaigns {
+            if c.family == GameFamily::Q2 && c.edition == ed {
+                mp_presets.push(NativePreset {
+                    id: format!("{}:coop", c.id),
+                    product_id: c.product_id.clone(),
+                    label: format!("{} — Co-op", c.label),
+                    family: GameFamily::Q2,
+                    edition: ed.into(),
+                    mode: "coop".into(),
+                    rules: "standard".into(),
+                    default_skill: "1".into(),
+                    unavailable: None,
+                });
+            }
+        }
+    }
+
+    // Quake III (`GameFamily::Q3`)
+    if is_installed("q3-baseq3") {
+        for (slug, lbl, rules) in [
+            ("ffa", "Quake III Arena — Free For All", "standard"),
+            ("tourney", "Quake III Arena — Tournament (1v1)", "tourney"),
+            ("ctf", "Quake III Arena — Capture the Flag", "ctf"),
+        ] {
+            mp_presets.push(NativePreset {
+                id: format!("q3-baseq3:{slug}"),
+                product_id: "q3-baseq3".into(),
+                label: lbl.into(),
+                family: GameFamily::Q3,
+                edition: "classic".into(),
+                mode: "deathmatch".into(),
+                rules: rules.into(),
+                default_skill: "2".into(),
                 unavailable: None,
             });
         }
     }
-    campaigns.extend(modes);
+    if is_installed("q3-missionpack") {
+        for (slug, lbl, rules) in [
+            ("ctf", "Team Arena — Capture the Flag", "ctf"),
+            ("1fctf", "Team Arena — One-Flag CTF", "1fctf"),
+            ("obelisk", "Team Arena — Overload", "obelisk"),
+            ("harvester", "Team Arena — Harvester", "harvester"),
+        ] {
+            mp_presets.push(NativePreset {
+                id: format!("q3-missionpack:{slug}"),
+                product_id: "q3-missionpack".into(),
+                label: lbl.into(),
+                family: GameFamily::Q3,
+                edition: "classic".into(),
+                mode: "deathmatch".into(),
+                rules: rules.into(),
+                default_skill: "2".into(),
+                unavailable: None,
+            });
+        }
+    }
+    if is_installed("q3-baseq3") {
+        for (slug, lbl, rules) in [
+            ("tag", "Quake III Arena — Tag", "tag"),
+            ("deathball", "Quake III Arena — DeathBall", "deathball"),
+        ] {
+            mp_presets.push(NativePreset {
+                id: format!("q3-baseq3:{slug}"),
+                product_id: "q3-baseq3".into(),
+                label: lbl.into(),
+                family: GameFamily::Q3,
+                edition: "classic".into(),
+                mode: "deathmatch".into(),
+                rules: rules.into(),
+                default_skill: "2".into(),
+                unavailable: None,
+            });
+        }
+    }
+
+    campaigns.extend(horde_presets);
+    campaigns.extend(mp_presets);
     campaigns
 }
 
@@ -9056,74 +9843,644 @@ mod tests {
     }
 
     #[test]
-    fn rerelease_exclusive_campaigns_filter_to_rerelease_tab_and_custom_game_preserves_product() {
+    fn all_campaigns_appear_in_both_classic_and_rerelease_and_separate_horde_and_multiplayer() {
         let mut prods = test_products();
-        prods.push(CatalogProductInfo {
-            id: "q1-classic-mg1".into(),
-            title: "Dimension of the Machine".into(),
-            family: GameFamily::Q1,
-            edition: "classic".into(),
-            installed: true,
-            default_map: "maps/mg1.bsp".into(),
-            maps: vec!["maps/mg1.bsp".into()],
-            map_labels: HashMap::new(),
-            models: vec!["player".into()],
-            skins_by_model: HashMap::new(),
-        });
-        prods.push(CatalogProductInfo {
-            id: "q1-rerelease-mg1".into(),
-            title: "Dimension of the Machine".into(),
-            family: GameFamily::Q1,
-            edition: "rerelease".into(),
-            installed: true,
-            default_map: "maps/mg1.bsp".into(),
-            maps: vec!["maps/mg1.bsp".into()],
-            map_labels: HashMap::new(),
-            models: vec!["player".into()],
-            skins_by_model: HashMap::new(),
-        });
-        prods.push(CatalogProductInfo {
-            id: "q2-rerelease-baseq2".into(),
-            title: "Quake II".into(),
-            family: GameFamily::Q2,
-            edition: "rerelease".into(),
-            installed: true,
-            default_map: "maps/base1.bsp".into(),
-            maps: vec!["maps/base1.bsp".into()],
-            map_labels: HashMap::new(),
-            models: vec!["male".into()],
-            skins_by_model: HashMap::new(),
-        });
+        let extra_specs = [
+            (
+                "q1-classic-hipnotic",
+                "Scourge of Armagon",
+                GameFamily::Q1,
+                "classic",
+                "maps/start.bsp",
+            ),
+            (
+                "q1-rerelease-hipnotic",
+                "Scourge of Armagon",
+                GameFamily::Q1,
+                "rerelease",
+                "maps/start.bsp",
+            ),
+            (
+                "q1-classic-rogue",
+                "Dissolution of Eternity",
+                GameFamily::Q1,
+                "classic",
+                "maps/start.bsp",
+            ),
+            (
+                "q1-rerelease-rogue",
+                "Dissolution of Eternity",
+                GameFamily::Q1,
+                "rerelease",
+                "maps/start.bsp",
+            ),
+            (
+                "q1-classic-dopa",
+                "Dimension of the Past",
+                GameFamily::Q1,
+                "classic",
+                "maps/start.bsp",
+            ),
+            (
+                "q1-rerelease-dopa",
+                "Dimension of the Past",
+                GameFamily::Q1,
+                "rerelease",
+                "maps/start.bsp",
+            ),
+            (
+                "q1-classic-mg1",
+                "Dimension of the Machine",
+                GameFamily::Q1,
+                "classic",
+                "maps/mg1.bsp",
+            ),
+            (
+                "q1-rerelease-mg1",
+                "Dimension of the Machine",
+                GameFamily::Q1,
+                "rerelease",
+                "maps/mg1.bsp",
+            ),
+            (
+                "q1-classic-mg3",
+                "Dawn of the Machine",
+                GameFamily::Q1,
+                "classic",
+                "maps/mg3.bsp",
+            ),
+            (
+                "q1-rerelease-mg3",
+                "Dawn of the Machine",
+                GameFamily::Q1,
+                "rerelease",
+                "maps/mg3.bsp",
+            ),
+            (
+                "q1-classic-quake64",
+                "Quake 64",
+                GameFamily::Q1,
+                "classic",
+                "maps/start.bsp",
+            ),
+            (
+                "q1-rerelease-quake64",
+                "Quake 64",
+                GameFamily::Q1,
+                "rerelease",
+                "maps/start.bsp",
+            ),
+            (
+                "q1-classic-ctf",
+                "Threewave Capture the Flag",
+                GameFamily::Q1,
+                "classic",
+                "maps/ctfstart.bsp",
+            ),
+            (
+                "q1-rerelease-ctf",
+                "Capture the Flag",
+                GameFamily::Q1,
+                "rerelease",
+                "maps/ctf1.bsp",
+            ),
+            (
+                "q1-classic-addon-dmd",
+                "Deathmatch Dimension",
+                GameFamily::Q1,
+                "classic",
+                "maps/dmd1.bsp",
+            ),
+            (
+                "q1-quakeworld",
+                "QuakeWorld",
+                GameFamily::Q1,
+                "quakeworld",
+                "maps/dm4.bsp",
+            ),
+            (
+                "q2-rerelease-baseq2",
+                "Quake II",
+                GameFamily::Q2,
+                "rerelease",
+                "maps/base1.bsp",
+            ),
+            (
+                "q2-classic-xatrix",
+                "The Reckoning",
+                GameFamily::Q2,
+                "classic",
+                "maps/xswamp.bsp",
+            ),
+            (
+                "q2-rerelease-xatrix",
+                "The Reckoning",
+                GameFamily::Q2,
+                "rerelease",
+                "maps/xswamp.bsp",
+            ),
+            (
+                "q2-classic-rogue",
+                "Ground Zero",
+                GameFamily::Q2,
+                "classic",
+                "maps/rmine1.bsp",
+            ),
+            (
+                "q2-rerelease-rogue",
+                "Ground Zero",
+                GameFamily::Q2,
+                "rerelease",
+                "maps/rmine1.bsp",
+            ),
+            (
+                "q2-classic-mg2",
+                "Call of the Machine",
+                GameFamily::Q2,
+                "classic",
+                "maps/mguhub.bsp",
+            ),
+            (
+                "q2-rerelease-mg2",
+                "Call of the Machine",
+                GameFamily::Q2,
+                "rerelease",
+                "maps/mguhub.bsp",
+            ),
+            (
+                "q2-classic-n64",
+                "Quake II 64",
+                GameFamily::Q2,
+                "classic",
+                "maps/q64/rtest.bsp",
+            ),
+            (
+                "q2-rerelease-n64",
+                "Quake II 64",
+                GameFamily::Q2,
+                "rerelease",
+                "maps/q64/rtest.bsp",
+            ),
+            (
+                "q2-classic-ctf",
+                "Capture the Flag",
+                GameFamily::Q2,
+                "classic",
+                "maps/q2ctf1.bsp",
+            ),
+            (
+                "q2-rerelease-ctf",
+                "Capture the Flag",
+                GameFamily::Q2,
+                "rerelease",
+                "maps/q2ctf1.bsp",
+            ),
+            (
+                "q2-classic-lmctf",
+                "Loki's Minions CTF",
+                GameFamily::Q2,
+                "classic",
+                "maps/lmctf09.bsp",
+            ),
+            (
+                "q2-rerelease-lmctf",
+                "Loki's Minions CTF",
+                GameFamily::Q2,
+                "rerelease",
+                "maps/lmctf09.bsp",
+            ),
+            (
+                "q3-missionpack",
+                "Team Arena",
+                GameFamily::Q3,
+                "classic",
+                "maps/mpq3ctf1.bsp",
+            ),
+        ];
+        // Add DM maps to `q1-classic-id1` and `q2-classic-baseq2` to verify DM vs Co-op map selection
+        prods[0].maps.push("maps/dm3.bsp".into());
+        prods[2].maps.push("maps/q2dm1.bsp".into());
+        for (id, title, family, edition, def_map) in extra_specs {
+            let mut maps = vec![def_map.to_string()];
+            if id.ends_with("-mg1") {
+                maps.push("maps/horde1.bsp".into());
+            }
+            let models = match family {
+                GameFamily::Q1 => vec!["player".into()],
+                GameFamily::Q2 => vec!["male".into()],
+                GameFamily::Q3 => vec!["james".into()],
+            };
+            prods.push(CatalogProductInfo {
+                id: id.into(),
+                title: title.into(),
+                family,
+                edition: edition.into(),
+                installed: true,
+                default_map: def_map.into(),
+                maps,
+                map_labels: HashMap::new(),
+                models,
+                skins_by_model: HashMap::new(),
+            });
+        }
 
         let mut menus = AnthologyMenus::new(prods, AllSettings::default(), "q2-rerelease-baseq2");
         let ctx = test_ctx(false);
+
+        // 1. ALL Q1 & Q2 campaigns (`dopa`, `mg1`, `mg3`, `quake64`, `mg2`, `n64`) appear in BOTH Classic AND Rerelease,
+        //    and ZERO multiplayer/Horde modes clutter `native_campaigns()`!
         menus.native_family = GameFamily::Q1;
         menus.native_edition = "classic".into();
-        let classic_ids: Vec<&str> = menus
+        let q1_classic: Vec<(&str, &str)> = menus
             .native_campaigns()
             .into_iter()
-            .map(|p| p.product_id.as_str())
+            .map(|p| (p.product_id.as_str(), p.label.as_str()))
             .collect();
-        assert!(!classic_ids.contains(&"q1-classic-mg1"));
-        assert!(!classic_ids.contains(&"q1-rerelease-mg1"));
+        let q1_classic_ids: Vec<&str> = q1_classic.iter().map(|(id, _)| *id).collect();
+        for expected in [
+            "q1-classic-id1",
+            "q1-classic-hipnotic",
+            "q1-classic-rogue",
+            "q1-classic-dopa",
+            "q1-classic-mg1",
+            "q1-classic-mg3",
+            "q1-classic-quake64",
+        ] {
+            assert!(
+                q1_classic_ids.contains(&expected),
+                "missing {expected} from Classic Q1 campaigns: {q1_classic_ids:?}"
+            );
+        }
+        for (pid, lbl) in &q1_classic {
+            let low = lbl.to_ascii_lowercase();
+            assert!(
+                !low.contains("tag")
+                    && !low.contains("deathball")
+                    && !low.contains("capture the flag")
+                    && !low.contains("horde")
+                    && !low.contains("deathmatch")
+                    && !pid.contains("quakeworld")
+                    && !pid.ends_with("-ctf"),
+                "unexpected non-campaign entry in Q1 campaigns: {pid} ({lbl})"
+            );
+        }
 
         menus.native_edition = "rerelease".into();
-        let rr_ids: Vec<&str> = menus
+        let q1_rr_ids: Vec<&str> = menus
             .native_campaigns()
             .into_iter()
             .map(|p| p.product_id.as_str())
             .collect();
-        assert!(rr_ids.contains(&"q1-rerelease-mg1"));
+        for expected in [
+            "q1-rerelease-id1",
+            "q1-rerelease-dopa",
+            "q1-rerelease-mg1",
+            "q1-rerelease-mg3",
+            "q1-rerelease-quake64",
+        ] {
+            assert!(
+                q1_rr_ids.contains(&expected),
+                "missing {expected} from Rerelease Q1"
+            );
+        }
 
-        // Custom Game keeps `product == self.custom.product` while passing `weapons_product` separately
-        // and matching `enemy_product` edition when `enemies == "native"`!
+        menus.native_family = GameFamily::Q2;
+        menus.native_edition = "classic".into();
+        let q2_classic_ids: Vec<&str> = menus
+            .native_campaigns()
+            .into_iter()
+            .map(|p| p.product_id.as_str())
+            .collect();
+        for expected in [
+            "q2-classic-baseq2",
+            "q2-classic-xatrix",
+            "q2-classic-rogue",
+            "q2-classic-mg2",
+            "q2-classic-n64",
+        ] {
+            assert!(
+                q2_classic_ids.contains(&expected),
+                "missing {expected} from Classic Q2"
+            );
+        }
+        assert!(!q2_classic_ids.contains(&"q2-classic-ctf"));
+        assert!(!q2_classic_ids_contains_mp(&q2_classic_ids));
+
+        menus.native_edition = "rerelease".into();
+        let q2_rr_ids: Vec<&str> = menus
+            .native_campaigns()
+            .into_iter()
+            .map(|p| p.product_id.as_str())
+            .collect();
+        for expected in [
+            "q2-rerelease-baseq2",
+            "q2-rerelease-mg2",
+            "q2-rerelease-n64",
+        ] {
+            assert!(
+                q2_rr_ids.contains(&expected),
+                "missing {expected} from Rerelease Q2"
+            );
+        }
+
+        // Launching Classic Dimension of the Past MUST launch `q1-classic-dopa` (never redirected to rerelease)!
+        menus.native_family = GameFamily::Q1;
+        menus.native_edition = "classic".into();
+        let mut out = Vec::new();
+        menus.handle_button(
+            MENU_NATIVE_CAMPAIGN,
+            "ui:startup:preset:q1-classic-dopa",
+            &ctx,
+            &mut out,
+        );
+        assert_eq!(menus.active_menu_id(), Some(MENU_NATIVE_DIFFICULTY));
+        menus.handle_button(
+            MENU_NATIVE_DIFFICULTY,
+            "ui:startup:play-preset",
+            &ctx,
+            &mut out,
+        );
+        assert!(matches!(
+            out.first(),
+            Some(MenuEffect::LaunchGame { product, mode, rules, .. })
+                if product == "q1-classic-dopa" && mode == "singleplayer" && rules == "standard"
+        ));
+
+        // 2. Unified `MENU_HORDE` exposes Horde Mode across Quake, Quake II, AND Quake III in Classic & Rerelease!
+        menus.open_for_capture("horde", None, &ctx);
+        assert_eq!(menus.active_menu_id(), Some(MENU_HORDE));
+        menus.native_edition = "classic".into();
+        menus.horde_family = GameFamily::Q1;
+        let q1_horde = menus.horde_presets();
+        assert_eq!(
+            q1_horde.first().map(|p| p.product_id.as_str()),
+            Some("q1-classic-mg1"),
+            "Dimension of the Machine must appear first in Q1 Horde"
+        );
+        assert!(q1_horde.iter().any(|p| p.product_id == "q1-classic-id1"));
+        menus.native_edition = "rerelease".into();
+        assert!(menus
+            .horde_presets()
+            .iter()
+            .any(|p| p.product_id == "q1-rerelease-mg1"));
+        menus.horde_family = GameFamily::Q2;
+        assert!(menus
+            .horde_presets()
+            .iter()
+            .any(|p| p.product_id == "q2-rerelease-baseq2"));
+        menus.horde_family = GameFamily::Q3;
+        let q3_horde = menus.horde_presets();
+        assert!(q3_horde.iter().any(|p| p.product_id == "q3-baseq3"));
+        assert!(q3_horde.iter().any(|p| p.product_id == "q3-missionpack"));
+
+        // Launching Q3 Horde opens `MENU_NATIVE_DIFFICULTY` with `mode == "singleplayer"` and `rules == "horde"`!
+        out.clear();
+        menus.handle_button(
+            MENU_HORDE,
+            "ui:startup:preset:q3-baseq3:horde",
+            &ctx,
+            &mut out,
+        );
+        assert_eq!(menus.active_menu_id(), Some(MENU_NATIVE_DIFFICULTY));
+        menus.handle_button(
+            MENU_NATIVE_DIFFICULTY,
+            "ui:startup:play-preset",
+            &ctx,
+            &mut out,
+        );
+        assert!(matches!(
+            out.first(),
+            Some(MenuEffect::LaunchGame { product, mode, rules, .. })
+                if product == "q3-baseq3" && mode == "singleplayer" && rules == "horde"
+        ));
+
+        // 3. Dedicated `MENU_MULTIPLAYER` exposes all Multiplayer games & modes across Q1, Q2, and Q3!
+        menus.open_for_capture("multiplayer", None, &ctx);
+        assert_eq!(menus.active_menu_id(), Some(MENU_MULTIPLAYER));
+        menus.native_edition = "classic".into();
+        menus.mp_family = GameFamily::Q1;
+        let q1_mp_labels: Vec<&str> = menus
+            .multiplayer_presets()
+            .into_iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        for expected_lbl in [
+            "Quake — Deathmatch",
+            "QuakeWorld — Deathmatch",
+            "Threewave Capture the Flag",
+            "Deathmatch Dimension",
+            "Quake — Tag",
+            "Dissolution of Eternity — Tag",
+            "Quake — DeathBall",
+            "Quake — Co-op",
+        ] {
+            assert!(
+                q1_mp_labels.contains(&expected_lbl),
+                "missing {expected_lbl:?} from Q1 Multiplayer: {q1_mp_labels:?}"
+            );
+        }
+
+        // Verify Q1 Deathmatch picks `maps/dm3.bsp` while Q1 Co-op picks `maps/start.bsp`!
+        out.clear();
+        menus.handle_button(
+            MENU_MULTIPLAYER,
+            "ui:startup:preset:q1-classic-id1:dm",
+            &ctx,
+            &mut out,
+        );
+        menus.handle_button(
+            MENU_NATIVE_DIFFICULTY,
+            "ui:startup:play-preset",
+            &ctx,
+            &mut out,
+        );
+        assert!(matches!(
+            out.first(),
+            Some(MenuEffect::LaunchGame { map, mode, rules, .. })
+                if map == "maps/dm3.bsp" && mode == "deathmatch" && rules == "standard"
+        ));
+        out.clear();
+        menus.handle_button(
+            MENU_MULTIPLAYER,
+            "ui:startup:preset:q1-classic-id1:coop",
+            &ctx,
+            &mut out,
+        );
+        menus.handle_button(
+            MENU_NATIVE_DIFFICULTY,
+            "ui:startup:play-preset",
+            &ctx,
+            &mut out,
+        );
+        assert!(matches!(
+            out.first(),
+            Some(MenuEffect::LaunchGame { map, mode, rules, .. })
+                if map == "maps/start.bsp" && mode == "coop" && rules == "standard"
+        ));
+
+        menus.mp_family = GameFamily::Q2;
+        let q2_mp_labels: Vec<&str> = menus
+            .multiplayer_presets()
+            .into_iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        for expected_lbl in [
+            "Quake II — Deathmatch",
+            "Quake II — Capture the Flag",
+            "Loki's Minions CTF",
+            "Ground Zero — Tag",
+            "Ground Zero — DeathBall",
+            "Quake II — Co-op",
+        ] {
+            assert!(
+                q2_mp_labels.contains(&expected_lbl),
+                "missing {expected_lbl:?} from Q2 Multiplayer: {q2_mp_labels:?}"
+            );
+        }
+
+        menus.mp_family = GameFamily::Q3;
+        let q3_mp_rules: Vec<&str> = menus
+            .multiplayer_presets()
+            .into_iter()
+            .map(|p| p.rules.as_str())
+            .collect();
+        for expected_rule in [
+            "standard",
+            "tourney",
+            "ctf",
+            "1fctf",
+            "obelisk",
+            "harvester",
+            "tag",
+            "deathball",
+        ] {
+            assert!(
+                q3_mp_rules.contains(&expected_rule),
+                "missing rule {expected_rule} from Q3 Multiplayer: {q3_mp_rules:?}"
+            );
+        }
+
+        // 4. Unrestricted Custom Game (`MENU_SESSION`):
+        //    - Any monster roster on Q3 maps AND Q3 bots on Q1/Q2 maps (never reset!)
+        //    - All 6 movement physics profiles visible at once (including Q2 64 & Q2 Rerelease 40Hz)
+        //    - All 11 engine rulesets available and PvP rules imply `"deathmatch"`
+        //    - QuakeWorld visible in dropdown under both Classic and Rerelease toggles
         menus.open_for_capture("session", None, &ctx);
+        let rows = menus.custom_rows();
+        let prod_row = rows.iter().find(|r| r.id == "product").unwrap();
+        for ed in [Some("classic"), Some("rerelease")] {
+            let entries = dropdown_entries(prod_row, ed, &[]);
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| matches!(e, DropdownEntry::Choice(c) if c.id == "q1-quakeworld")),
+                "q1-quakeworld must remain visible in Custom Game dropdown when edition={ed:?}"
+            );
+        }
+
+        let mv_row = rows.iter().find(|r| r.id == "movement").unwrap();
+        let char_row = rows.iter().find(|r| r.id == "character").unwrap();
+        let char_ids: Vec<&str> = char_row.choices.iter().map(|c| c.id.as_str()).collect();
+        for expected_char in [
+            "q1-classic-id1",
+            "q1-quakeworld",
+            "q2-classic-baseq2",
+            "q2-classic-xatrix",
+            "q2-classic-rogue",
+            "q2-classic-ctf",
+            "q3-baseq3",
+            "q3-missionpack",
+        ] {
+            assert!(
+                char_ids.contains(&expected_char),
+                "missing character source {expected_char}: {char_ids:?}"
+            );
+        }
+        let mv_ids: Vec<&str> = mv_row.choices.iter().map(|c| c.id.as_str()).collect();
+        for expected_mv in [
+            "q1-classic-id1",
+            "q1-quakeworld",
+            "q2-classic-baseq2",
+            "q2-rerelease-baseq2",
+            "q2-rerelease-n64",
+            "q3-baseq3",
+        ] {
+            assert!(
+                mv_ids.contains(&expected_mv),
+                "missing movement profile {expected_mv}: {mv_ids:?}"
+            );
+        }
+        assert!(mv_row.choices.iter().all(|c| c.edition.is_none()));
+
+        let rules_row = rows.iter().find(|r| r.id == "rules").unwrap();
+        let rule_ids: Vec<&str> = rules_row.choices.iter().map(|c| c.id.as_str()).collect();
+        for expected_rule in [
+            "standard",
+            "horde",
+            "ctf",
+            "threewave",
+            "lmctf",
+            "1fctf",
+            "obelisk",
+            "harvester",
+            "tourney",
+            "tag",
+            "deathball",
+        ] {
+            assert!(
+                rule_ids.contains(&expected_rule),
+                "missing custom game rule {expected_rule}: {rule_ids:?}"
+            );
+        }
+
+        // Put Hipnotic monsters on a Q3 map -> must NOT be reset or restricted!
+        menus.apply_custom_choice("enemies", "q1-classic-hipnotic");
+        menus.apply_custom_choice("mapProduct", "q3-baseq3");
+        assert_eq!(menus.custom.enemies, "q1-classic-hipnotic");
+        let q3_enemy_choices = menus
+            .custom_rows()
+            .into_iter()
+            .find(|r| r.id == "enemies")
+            .unwrap()
+            .choices;
+        assert!(q3_enemy_choices
+            .iter()
+            .any(|c| c.id == "q1-classic-hipnotic"));
+        assert!(q3_enemy_choices.iter().any(|c| c.id == "q3-missionpack"));
+
+        // Put Team Arena bots on a Q1 map -> must NOT be reset!
+        menus.apply_custom_choice("enemies", "q3-missionpack");
+        menus.apply_custom_choice("mapProduct", "q1-classic-id1");
+        assert_eq!(menus.custom.enemies, "q3-missionpack");
+        menus.apply_custom_choice("rules", "harvester");
+        out.clear();
+        menus.handle_button(MENU_SESSION, "ui:startup:play", &ctx, &mut out);
+        match out.first() {
+            Some(MenuEffect::LaunchGame {
+                map_product,
+                enemy_product,
+                mode,
+                rules,
+                ..
+            }) => {
+                assert_eq!(map_product.as_deref(), Some("q1-classic-id1"));
+                assert_eq!(enemy_product.as_deref(), Some("q3-missionpack"));
+                assert_eq!(mode, "deathmatch");
+                assert_eq!(rules, "harvester");
+            }
+            other => panic!("expected LaunchGame, got {other:?}"),
+        }
+
+        // Also verify `enemies == "native"` still matches base product edition across Classic/Rerelease
+        menus.apply_custom_choice("product", "q2-rerelease-baseq2");
         menus.apply_custom_choice("mapProduct", "q2-classic-baseq2");
         menus.apply_custom_choice("weapons", "q1-classic-id1");
         menus.apply_custom_choice("enemies", "native");
-        menus.apply_custom_choice("grapple", "enabled");
+        menus.apply_custom_choice("rules", "standard");
+        menus.apply_custom_choice("mode", "singleplayer");
+        menus.apply_custom_choice("grapple", "slot");
         menus.apply_custom_choice("seats", "2");
-        let mut out = Vec::new();
+        out.clear();
         menus.handle_button(MENU_SESSION, "ui:startup:play", &ctx, &mut out);
         match out.first() {
             Some(MenuEffect::LaunchGame {
@@ -9144,6 +10501,11 @@ mod tests {
             }
             other => panic!("expected LaunchGame, got {other:?}"),
         }
+    }
+
+    fn q2_classic_ids_contains_mp(ids: &[&str]) -> bool {
+        ids.iter()
+            .any(|id| id.ends_with("-ctf") || id.ends_with("-lmctf"))
     }
 
     #[test]

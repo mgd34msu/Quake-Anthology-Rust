@@ -1122,6 +1122,9 @@ pub struct ProfilerStats {
 #[derive(Clone, Debug)]
 pub struct ExtendedHudState {
     pub map_family: GameFamily,
+    /// Player character family driving HUD layout, statusbar sprites, crosshair, and screen blends.
+    /// Defaults to `None` (falling back to `map_family` via `effective_hud_family()`).
+    pub hud_family: Option<GameFamily>,
     pub weapon_family: GameFamily,
     /// True only when running a Rerelease product (gates Rerelease HUD indicators off in Classic!).
     pub is_rerelease: bool,
@@ -1247,10 +1250,18 @@ pub struct ExtendedHudState {
     pub rerelease_poi_angle_deg: Option<f32>,
 }
 
+impl ExtendedHudState {
+    #[inline]
+    pub fn effective_hud_family(&self) -> GameFamily {
+        self.hud_family.unwrap_or(self.map_family)
+    }
+}
+
 impl Default for ExtendedHudState {
     fn default() -> Self {
         Self {
             map_family: GameFamily::Q1,
+            hud_family: None,
             weapon_family: GameFamily::Q1,
             is_rerelease: false,
             hud_style: "native".to_string(),
@@ -1464,6 +1475,14 @@ const CONSOLE_CATALOG: &[(&str, &str)] = &[
     (
         "weapons",
         "weapons <q1|q2|q3|product> - swap active weapon arsenal",
+    ),
+    (
+        "character",
+        "character <q1|q2|q3|product> [model] - swap player character and HUD family",
+    ),
+    (
+        "monsters",
+        "monsters <q1|q2|q3|product> - swap active enemy monster/bot roster",
     ),
     (
         "movement",
@@ -1952,7 +1971,7 @@ impl OverlayUiState {
         self.sync_ext_hud_from_settings();
 
         // Automatically trigger Q3 `WEAPON_SELECT_TIME` (`1400ms`) whenever active weapon slot changes.
-        if hud.in_game && self.ext_hud.map_family == GameFamily::Q3 {
+        if hud.in_game && self.ext_hud.effective_hud_family() == GameFamily::Q3 {
             match self.q3_last_weapon_slot {
                 None => {
                     self.q3_last_weapon_slot = Some(hud.weapon_slot);
@@ -2110,8 +2129,9 @@ impl OverlayUiState {
     ) {
         let app = self.menus.settings.appearance;
         let cb = self.ext_hud.colorblind_mode.as_str();
+        let hud_fam = self.ext_hud.effective_hud_family();
         if !app.reduced_flashes {
-            if self.ext_hud.map_family == GameFamily::Q1 {
+            if hud_fam == GameFamily::Q1 {
                 // Exact `WinQuake/view.c:255-257,316-408,442-505` composite `V_CalcBlend` cshifts:
                 // powerup (`Quad`/`Suit`/`Ring`/`Pent`), damage, bonus `{215,186,69,50}`, optional eye liquid.
                 let mut shifts: Vec<([f32; 3], f32)> = Vec::with_capacity(4);
@@ -2158,7 +2178,7 @@ impl OverlayUiState {
                 }
             } else {
                 if self.ext_hud.is_rerelease
-                    && self.ext_hud.map_family == GameFamily::Q2
+                    && hud_fam == GameFamily::Q2
                     && self.ext_hud.q2_drowning_vignette > 0.01
                 {
                     let da = self.ext_hud.q2_drowning_vignette.clamp(0.0, 0.75);
@@ -2250,7 +2270,7 @@ impl OverlayUiState {
                     scale,
                     hud,
                 ),
-                _ => match self.ext_hud.map_family {
+                _ => match hud_fam {
                     GameFamily::Q1 => {
                         self.draw_q1_sbar_hud(ui, assets, body_font, title_font, w, h, hud, now_ms)
                     }
@@ -2283,7 +2303,7 @@ impl OverlayUiState {
         }
 
         // 6. Tab Scoreboard (suppressed in Native Q1 singleplayer where `Sbar_SoloScoreboard` draws in the bottom bar)
-        let q1_native_solo_sb = self.ext_hud.map_family == GameFamily::Q1
+        let q1_native_solo_sb = hud_fam == GameFamily::Q1
             && style == "native"
             && self.ext_hud.scoreboard_rows.len() <= 1;
         if self.ext_hud.scoreboard_open && !q1_native_solo_sb {
@@ -2347,7 +2367,7 @@ impl OverlayUiState {
         // Q2: `pics/ch1.pcx`. Q1: `conchars` '+' glyph.
         if style == "classic" || style.is_empty() {
             if let Some(nh) = hud.native_hud {
-                match self.ext_hud.map_family {
+                match self.ext_hud.effective_hud_family() {
                     GameFamily::Q3 => {
                         let ch_idx = self.ext_hud.q3_crosshair_index % 10;
                         let ch_pic = nh.q3_crosshairs[ch_idx]
@@ -2720,6 +2740,41 @@ impl OverlayUiState {
                             if let Some(p) = nh.q1_hip_weapons[h_idx].as_ref() {
                                 draw_pic(ui, x0, y_ibar, (168 + h_idx * 24) as f32, 8.0, p);
                             }
+                        }
+                    }
+                }
+            } else if let Some(w_icons) = hud.weapon_icons {
+                // Cross-family weapons on Q1 Ranger HUD: render owned Q2/Q3 weapon icons along `ibar`.
+                let mut drawn = 0usize;
+                for slot in 0..hud.weapon_count.min(12) {
+                    let owned = (self.ext_hud.owned_weapons_mask & (1u32 << slot)) != 0
+                        || hud.weapon_slot == slot;
+                    if !owned {
+                        continue;
+                    }
+                    let wname = self
+                        .ext_hud
+                        .weapon_names
+                        .get(slot)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if let Some(icon) = w_icons.get(wname) {
+                        let tint = if hud.weapon_slot == slot {
+                            [1.0, 1.0, 1.0, 1.0]
+                        } else {
+                            [0.68, 0.68, 0.68, 0.90]
+                        };
+                        ui.draw_image(
+                            &icon.image,
+                            x0 + (4 + drawn * 22) as f32 * u,
+                            y_ibar + 8.0 * u,
+                            16.0 * u,
+                            16.0 * u,
+                            tint,
+                        );
+                        drawn += 1;
+                        if drawn >= 8 {
+                            break;
                         }
                     }
                 }
@@ -5087,7 +5142,8 @@ impl OverlayUiState {
         //    `secrets` (`160, 104` + `num_slash` at `232, 104` + `total` at `240, 104`),
         //    `kills` (`160, 144` + `num_slash` at `232, 144` + `total` at `240, 144`)
         //    directly over the live `info_intermission` camera view — ZERO modern card or prompt!
-        if self.ext_hud.map_family == GameFamily::Q1 {
+        let hud_fam = self.ext_hud.effective_hud_family();
+        if hud_fam == GameFamily::Q1 {
             if let Some(nh) = hud
                 .native_hud
                 .filter(|n| n.q1_complete.is_some() || n.q1_inter.is_some())
@@ -5163,7 +5219,7 @@ impl OverlayUiState {
         // 2. Quake 2 unit-end (`p_hud.c:MoveClientToIntermission`) / Quake 3 scoreboard overlay:
         //    Rendered directly over the intermission camera with native bitmap font when available
         //    (no fake Par Time or "PRESS FIRE OR SPACE TO CONTINUE" prompt).
-        let fam = match self.ext_hud.map_family {
+        let fam = match hud_fam {
             GameFamily::Q1 => quake_core::seats_fx_hud::GameEditionFamily::Q1,
             GameFamily::Q2 => quake_core::seats_fx_hud::GameEditionFamily::Q2,
             GameFamily::Q3 => quake_core::seats_fx_hud::GameEditionFamily::Q3,
@@ -5810,5 +5866,69 @@ mod tests {
         hud.weapon_slot = 2; // triggers 1400ms weapon select bar!
         let q3_batches = ui_q3.build_batches(&assets, 1280, 720, &hud, &ctx, 1100.0);
         assert!(!q3_batches.is_empty());
+    }
+
+    #[test]
+    fn hud_follows_player_character_family_independently_of_map_family() {
+        let assets = make_assets();
+        let ctx = sample_ctx();
+        let dummy_icon = HudIcon {
+            image: assets.white_image.clone(),
+            width: 24,
+            height: 24,
+            aspect: 1.0,
+        };
+        let mut nh = NativeHudAssets {
+            q1_sbar: Some(dummy_icon.clone()),
+            q1_ibar: Some(dummy_icon.clone()),
+            q2_health: Some(dummy_icon.clone()),
+            q3_head: Some(dummy_icon.clone()),
+            q3_armor_yellow: Some(dummy_icon.clone()),
+            ..NativeHudAssets::default()
+        };
+        nh.q1_nums[0] = Some(dummy_icon.clone());
+        nh.q1_nums[1] = Some(dummy_icon.clone());
+        nh.q1_nums[2] = Some(dummy_icon.clone());
+        nh.q2_nums[0] = Some(dummy_icon.clone());
+        nh.q2_nums[1] = Some(dummy_icon.clone());
+        nh.q3_nums[0] = Some(dummy_icon.clone());
+        nh.q3_nums[1] = Some(dummy_icon.clone());
+        nh.q3_nums[2] = Some(dummy_icon.clone());
+        nh.q3_crosshairs[4] = Some(dummy_icon);
+
+        let mut hud = sample_hud();
+        hud.in_game = true;
+        hud.native_hud = Some(&nh);
+
+        // 1. Q3 character (`hud_family = Some(Q3)`) playing on a Q1 map (`map_family = Q1`) -> Q3 HUD!
+        let mut ui = OverlayUiState::new(false, Vec::new(), AllSettings::default(), "");
+        ui.ext_hud.map_family = GameFamily::Q1;
+        ui.ext_hud.hud_family = Some(GameFamily::Q3);
+        ui.ext_hud.weapon_family = GameFamily::Q1;
+        assert_eq!(ui.ext_hud.effective_hud_family(), GameFamily::Q3);
+        hud.weapon_slot = 1;
+        let _ = ui.build_batches(&assets, 1280, 720, &hud, &ctx, 100.0);
+        hud.weapon_slot = 2;
+        let q3_on_q1 = ui.build_batches(&assets, 1280, 720, &hud, &ctx, 200.0);
+        assert!(!q3_on_q1.is_empty());
+        assert!(
+            ui.q3_weapon_select_until_ms > 1500.0,
+            "Q3 character on Q1 map must trigger Q3 WEAPON_SELECT_TIME HUD carousel"
+        );
+
+        // 2. Q2 character (`hud_family = Some(Q2)`) playing on a Q3 map (`map_family = Q3`) -> Q2 HUD!
+        ui.ext_hud.map_family = GameFamily::Q3;
+        ui.ext_hud.hud_family = Some(GameFamily::Q2);
+        assert_eq!(ui.ext_hud.effective_hud_family(), GameFamily::Q2);
+        let q2_on_q3 = ui.build_batches(&assets, 1280, 720, &hud, &ctx, 300.0);
+        assert!(!q2_on_q3.is_empty());
+
+        // 3. Q1 character (`hud_family = Some(Q1)`) playing on a Q2 map (`map_family = Q2`) -> Q1 HUD!
+        ui.ext_hud.map_family = GameFamily::Q2;
+        ui.ext_hud.hud_family = Some(GameFamily::Q1);
+        ui.ext_hud.weapon_family = GameFamily::Q3;
+        assert_eq!(ui.ext_hud.effective_hud_family(), GameFamily::Q1);
+        let q1_on_q2 = ui.build_batches(&assets, 1280, 720, &hud, &ctx, 400.0);
+        assert!(!q1_on_q2.is_empty());
     }
 }

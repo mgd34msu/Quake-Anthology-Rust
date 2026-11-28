@@ -2145,6 +2145,497 @@ pub fn discover_installed_content_sync(
     Ok(catalog)
 }
 
+/// Discovered Nightdive or user/corpus add-on metadata returned by [`append_discovered_addons_sync`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncDiscoveredAddon {
+    pub expectation_id: String,
+    pub title: String,
+    pub family: String,
+    pub edition: String,
+    pub slug: String,
+}
+
+fn is_canonical_catalog_directory(lower: &str) -> bool {
+    matches!(
+        lower,
+        "id1"
+            | "hipnotic"
+            | "rogue"
+            | "dopa"
+            | "mg1"
+            | "mg3"
+            | "ctf"
+            | "qw"
+            | "q64"
+            | "quake64"
+            | "baseq2"
+            | "xatrix"
+            | "lmctf"
+            | "mg2"
+            | "n64"
+            | "baseq3"
+            | "missionpack"
+            | "demota"
+            | "rerelease"
+            | "save"
+            | "saves"
+            | "console"
+            | "settings"
+            | "addons"
+            | "logs"
+            | "screenshots"
+    )
+}
+
+fn extract_mapdb_episode_title(bytes: &[u8], slug_lower: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let episodes = val.get("episodes")?.as_array()?;
+    for ep in episodes {
+        let obj = ep.as_object()?;
+        let dir_match = obj
+            .get("dir")
+            .or_else(|| obj.get("id"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|d| d.eq_ignore_ascii_case(slug_lower));
+        if dir_match || episodes.len() == 1 {
+            if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('$') {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Discover installed Nightdive (`addons.json` / Steam compatdata / Saved Games) and
+/// user/corpus sibling add-on directories across Q1, Q2, and Q3, appending Classic and
+/// Rerelease [`SyncCatalogProduct`] entries to `catalog.products` when the corresponding
+/// base game is installed and the add-on ships at least one `.bsp` map.
+pub fn append_discovered_addons_sync(
+    catalog: &mut SyncInstalledCatalog,
+    corpus_root: &str,
+    user_root: Option<&str>,
+) -> Vec<SyncDiscoveredAddon> {
+    let corpus = if corpus_root.is_empty() {
+        catalog.corpus_root.clone()
+    } else {
+        resolve_path(corpus_root)
+    };
+    if corpus.is_empty() {
+        return Vec::new();
+    }
+    let user = user_root.filter(|u| !u.is_empty()).map(resolve_path);
+
+    let is_base_installed = |base_id: &str| -> bool {
+        catalog
+            .products
+            .iter()
+            .any(|p| p.expectation_id == base_id && p.availability == SyncAvailability::Installed)
+    };
+    let q1_classic_ok = is_base_installed("q1-classic-id1");
+    let q1_rerelease_ok = is_base_installed("q1-rerelease-id1");
+    let q2_classic_ok = is_base_installed("q2-classic-baseq2");
+    let q2_rerelease_ok = is_base_installed("q2-rerelease-baseq2");
+    let q3_base_ok = is_base_installed("q3-baseq3");
+    if !q1_classic_ok && !q1_rerelease_ok && !q2_classic_ok && !q2_rerelease_ok && !q3_base_ok {
+        return Vec::new();
+    }
+
+    #[derive(Default)]
+    struct AddonCandidateDirs {
+        display_dir: String,
+        user_dir: Option<String>,
+        corpus_dir: Option<String>,
+        nightdive_dir: Option<String>,
+        title: Option<String>,
+    }
+
+    // Keyed by `(family, slug_lower)` in deterministic BTreeMap order.
+    let mut candidates: std::collections::BTreeMap<(String, String), AddonCandidateDirs> =
+        std::collections::BTreeMap::new();
+
+    if let Some(u) = &user {
+        if u != &corpus {
+            for addon in discover_sibling_directories_sync(&[u.as_str()]).into_values() {
+                let slug = addon.name.to_ascii_lowercase();
+                if is_canonical_catalog_directory(&slug) || !is_valid_addon_name(&addon.name) {
+                    continue;
+                }
+                let entry =
+                    candidates
+                        .entry((addon.family, slug))
+                        .or_insert_with(|| AddonCandidateDirs {
+                            display_dir: addon.name,
+                            ..AddonCandidateDirs::default()
+                        });
+                if entry.user_dir.is_none() {
+                    entry.user_dir = Some(addon.physical);
+                }
+            }
+            if let Some(q3_user_root) = crate::roots::game_root_in(
+                std::path::Path::new(u),
+                quake_contracts::content::GameFamily::Q3,
+            ) {
+                if let Ok(entries) = std::fs::read_dir(&q3_user_root) {
+                    for dir_entry in entries.flatten() {
+                        let name = dir_entry.file_name().to_string_lossy().into_owned();
+                        let slug = name.to_ascii_lowercase();
+                        if is_canonical_catalog_directory(&slug) || !is_valid_addon_name(&name) {
+                            continue;
+                        }
+                        let physical = dir_entry.path();
+                        if !physical.is_dir() {
+                            continue;
+                        }
+                        let entry =
+                            candidates
+                                .entry(("q3".to_string(), slug))
+                                .or_insert_with(|| AddonCandidateDirs {
+                                    display_dir: name,
+                                    ..AddonCandidateDirs::default()
+                                });
+                        if entry.user_dir.is_none() {
+                            entry.user_dir = Some(physical.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for addon in discover_sibling_directories_sync(&[corpus.as_str()]).into_values() {
+        let slug = addon.name.to_ascii_lowercase();
+        if is_canonical_catalog_directory(&slug) || !is_valid_addon_name(&addon.name) {
+            continue;
+        }
+        let entry = candidates
+            .entry((addon.family, slug))
+            .or_insert_with(|| AddonCandidateDirs {
+                display_dir: addon.name,
+                ..AddonCandidateDirs::default()
+            });
+        if entry.corpus_dir.is_none() {
+            entry.corpus_dir = Some(addon.physical);
+        }
+    }
+    if let Some(q3_corpus_root) = crate::roots::game_root_in(
+        std::path::Path::new(&corpus),
+        quake_contracts::content::GameFamily::Q3,
+    ) {
+        if let Ok(entries) = std::fs::read_dir(&q3_corpus_root) {
+            for dir_entry in entries.flatten() {
+                let name = dir_entry.file_name().to_string_lossy().into_owned();
+                let slug = name.to_ascii_lowercase();
+                if is_canonical_catalog_directory(&slug) || !is_valid_addon_name(&name) {
+                    continue;
+                }
+                let physical = dir_entry.path();
+                if !physical.is_dir() {
+                    continue;
+                }
+                let entry = candidates
+                    .entry(("q3".to_string(), slug))
+                    .or_insert_with(|| AddonCandidateDirs {
+                        display_dir: name,
+                        ..AddonCandidateDirs::default()
+                    });
+                if entry.corpus_dir.is_none() {
+                    entry.corpus_dir = Some(physical.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    let sibling_roots: Vec<&str> = match &user {
+        Some(u) => vec![u.as_str(), corpus.as_str()],
+        None => vec![corpus.as_str()],
+    };
+    let corpus_has_anchor = crate::roots::has_game_anchor(std::path::Path::new(&corpus))
+        || user
+            .as_deref()
+            .map(|u| crate::roots::has_game_anchor(std::path::Path::new(u)))
+            .unwrap_or(false);
+    let nightdive_roots = if corpus_has_anchor {
+        collect_nightdive_addon_roots_sync(&corpus, user.as_deref())
+    } else {
+        let mut local_only = Vec::new();
+        for anchor in &sibling_roots {
+            let p = std::path::Path::new(anchor);
+            for (fam, rel) in [
+                ("q1", "Saved Games/Nightdive Studios/Quake"),
+                ("q2", "Saved Games/Nightdive Studios/Quake II"),
+            ] {
+                let candidate = p.join(rel);
+                if candidate.is_dir() {
+                    local_only.push(crate::user_data::NightdiveAddonRoot {
+                        family: fam.to_string(),
+                        root: resolve_path(&candidate.to_string_lossy()),
+                    });
+                }
+            }
+        }
+        local_only
+    };
+    for steam in discover_addon_directories(&nightdive_roots).into_values() {
+        let slug = steam.name.to_ascii_lowercase();
+        if is_canonical_catalog_directory(&slug) || !is_valid_addon_name(&steam.name) {
+            continue;
+        }
+        let entry = candidates
+            .entry((steam.family, slug))
+            .or_insert_with(|| AddonCandidateDirs {
+                display_dir: steam.name,
+                ..AddonCandidateDirs::default()
+            });
+        if entry.nightdive_dir.is_none() {
+            entry.nightdive_dir = Some(steam.physical);
+        }
+        if entry.title.is_none() && steam.title.is_some() {
+            entry.title = steam.title;
+        }
+    }
+
+    // Also pull `addons.json` titles for corpus/user sibling add-ons even if the Nightdive
+    // Saved Games folder only holds `addons.json` without a duplicate directory copy.
+    let mut nightdive_titles: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+    for nr in &nightdive_roots {
+        for row in crate::q_catalog_addons::read_nightdive_addons(&nr.root) {
+            nightdive_titles
+                .entry((nr.family.clone(), row.game_directory.to_ascii_lowercase()))
+                .or_insert(row.title);
+        }
+    }
+
+    let scan_archive_maps_and_mapdb =
+        |archive: &SyncCatalogArchive, slug_lower: &str| -> (Vec<SyncContentMap>, Option<String>) {
+            let Ok(opened) =
+                crate::archive_open::open_archive_file(&archive.path, Some(&archive.format))
+            else {
+                return (Vec::new(), None);
+            };
+            let mut found_maps = Vec::new();
+            let mut mapdb_ordinal = None;
+            for entry in opened.entries().iter().filter(|e| !e.is_directory) {
+                let norm = entry.path.replace('\\', "/");
+                let lower = norm.to_ascii_lowercase();
+                if norm.len() > 5 && lower.starts_with("maps/") && lower.ends_with(".bsp") {
+                    found_maps.push(SyncContentMap {
+                        path: norm,
+                        source: archive.path.clone(),
+                        member_index: Some(entry.ordinal),
+                    });
+                } else if lower == "mapdb.json" {
+                    mapdb_ordinal = Some(entry.ordinal);
+                }
+            }
+            found_maps.sort_by(|a, b| a.path.cmp(&b.path));
+            let mapdb_title = mapdb_ordinal
+                .and_then(|ord| opened.read_entry(ord).ok())
+                .and_then(|bytes| extract_mapdb_episode_title(&bytes, slug_lower));
+            (found_maps, mapdb_title)
+        };
+
+    let mut discovered = Vec::new();
+    for ((family, slug), cand) in candidates {
+        let game_family = match family.as_str() {
+            "q1" => quake_contracts::content::GameFamily::Q1,
+            "q2" => quake_contracts::content::GameFamily::Q2,
+            "q3" => quake_contracts::content::GameFamily::Q3,
+            _ => continue,
+        };
+
+        let user_archives = cand
+            .user_dir
+            .as_deref()
+            .map(|d| scan_directory_archives_sync(d, &family))
+            .unwrap_or_default();
+        let corpus_archives = cand
+            .corpus_dir
+            .as_deref()
+            .map(|d| scan_directory_archives_sync(d, &family))
+            .unwrap_or_default();
+        let loose_user_maps = cand
+            .user_dir
+            .as_deref()
+            .map(loose_maps_sync)
+            .unwrap_or_default();
+        let loose_corpus_maps = cand
+            .corpus_dir
+            .as_deref()
+            .map(loose_maps_sync)
+            .unwrap_or_default();
+
+        // Use Nightdive directory when no corpus directory exists or corpus directory is empty.
+        let use_nightdive = cand.corpus_dir.is_none()
+            || (corpus_archives.is_empty() && loose_corpus_maps.is_empty());
+        let addon_root = if use_nightdive {
+            cand.nightdive_dir.clone()
+        } else {
+            None
+        };
+        let addon_archives = addon_root
+            .as_deref()
+            .map(|d| scan_directory_archives_sync(d, &family))
+            .unwrap_or_default();
+        let loose_addon_maps = addon_root
+            .as_deref()
+            .map(loose_maps_sync)
+            .unwrap_or_default();
+
+        // Populate `loose_root` with corpus directory (or fallback `addon_root` when corpus is absent)
+        // so both `CatalogSceneAssetReader` and `SharedSimulation` resolve loose add-on assets & maps.
+        let effective_loose_root = cand.corpus_dir.clone().or_else(|| addon_root.clone());
+
+        let mut all_archives = user_archives.clone();
+        all_archives.extend(corpus_archives.clone());
+        all_archives.extend(addon_archives.clone());
+
+        let mut maps = Vec::new();
+        let mut mapdb_title: Option<String> = None;
+        for root_dir in [
+            cand.user_dir.as_deref(),
+            cand.corpus_dir.as_deref(),
+            addon_root.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if mapdb_title.is_none() {
+                if let Ok(bytes) = std::fs::read(std::path::Path::new(root_dir).join("mapdb.json"))
+                {
+                    mapdb_title = extract_mapdb_episode_title(&bytes, &slug);
+                }
+            }
+        }
+        maps.extend(loose_user_maps);
+        maps.extend(loose_corpus_maps);
+        maps.extend(loose_addon_maps);
+        for archive in &all_archives {
+            let (arch_maps, arch_title) = scan_archive_maps_and_mapdb(archive, &slug);
+            if mapdb_title.is_none() && arch_title.is_some() {
+                mapdb_title = arch_title;
+            }
+            maps.extend(arch_maps);
+        }
+        maps.sort_by(|a, b| a.path.cmp(&b.path));
+        maps.dedup_by(|a, b| a.path.eq_ignore_ascii_case(&b.path) && a.source == b.source);
+
+        if maps.is_empty() {
+            continue;
+        }
+
+        let desc_title = [
+            cand.user_dir.as_deref(),
+            cand.corpus_dir.as_deref(),
+            cand.nightdive_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|d| read_mod_description_sync(std::path::Path::new(d)));
+
+        let title = cand
+            .title
+            .or_else(|| {
+                nightdive_titles
+                    .get(&(family.clone(), slug.clone()))
+                    .cloned()
+            })
+            .or(desc_title)
+            .or(mapdb_title)
+            .unwrap_or_else(|| cand.display_dir.clone());
+
+        let mut editions_to_emit: Vec<(&str, &str, String)> = Vec::new();
+        match family.as_str() {
+            "q1" => {
+                if q1_classic_ok {
+                    editions_to_emit.push((
+                        "classic",
+                        "q1-classic-id1",
+                        format!("q1/{}", cand.display_dir),
+                    ));
+                }
+                if q1_rerelease_ok {
+                    editions_to_emit.push((
+                        "rerelease",
+                        "q1-rerelease-id1",
+                        format!("q1/rerelease/{}", cand.display_dir),
+                    ));
+                }
+            }
+            "q2" => {
+                if q2_classic_ok {
+                    editions_to_emit.push((
+                        "classic",
+                        "q2-classic-baseq2",
+                        format!("q2/{}", cand.display_dir),
+                    ));
+                }
+                if q2_rerelease_ok {
+                    editions_to_emit.push((
+                        "rerelease",
+                        "q2-rerelease-baseq2",
+                        format!("q2/rerelease/{}", cand.display_dir),
+                    ));
+                }
+            }
+            "q3" if q3_base_ok => {
+                editions_to_emit.push((
+                    "classic",
+                    "q3-baseq3",
+                    format!("q3a/{}", cand.display_dir),
+                ));
+            }
+            _ => {}
+        }
+
+        for (edition, base_prod, content_directory) in editions_to_emit {
+            let expectation_id = format!("{family}-{edition}-addon-{slug}");
+            let campaign = format!("addon-{slug}");
+            let content_id = quake_contracts::content::create_content_id(
+                game_family,
+                edition,
+                &campaign,
+                "installed",
+            );
+            if !catalog
+                .products
+                .iter()
+                .any(|p| p.expectation_id == expectation_id || p.id == content_id)
+            {
+                catalog.products.push(SyncCatalogProduct {
+                    id: content_id,
+                    expectation_id: expectation_id.clone(),
+                    family: family.clone(),
+                    edition: edition.to_string(),
+                    campaign,
+                    content_directory,
+                    base_product: Some(base_prod.to_string()),
+                    archives: all_archives.clone(),
+                    loose_root: effective_loose_root.clone(),
+                    user_root: cand.user_dir.clone(),
+                    user_archives: user_archives.clone(),
+                    addon_root: addon_root.clone(),
+                    addon_archives: addon_archives.clone(),
+                    maps: maps.clone(),
+                    diagnostics: Vec::new(),
+                    availability: SyncAvailability::Installed,
+                });
+            }
+            discovered.push(SyncDiscoveredAddon {
+                expectation_id,
+                title: title.clone(),
+                family: family.clone(),
+                edition: edition.to_string(),
+                slug: slug.clone(),
+            });
+        }
+    }
+    discovered
+}
+
 /// Content sniff for one candidate mod directory; `None` when it
 /// holds nothing playable (`inspectModDirectory`).
 fn inspect_mod_dir(physical: &std::path::Path, _name: &str) -> Option<(Vec<String>, Vec<String>)> {
@@ -2697,6 +3188,89 @@ mod nightdive_addon_and_base_chain_tests {
         assert_eq!(rr_q64.availability, SyncAvailability::Installed);
         assert!(classic_q64.addon_root.is_some());
         assert_eq!(classic_q64.addon_archives.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn append_discovered_addons_sync_discovers_nightdive_and_user_addons_in_both_editions() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("qa_catalog_addons_{stamp}"));
+        let corpus = temp_root.join("corpus");
+        let user_root = temp_root.join("user");
+        let classic_id1 = corpus.join("q1/id1");
+        let rerelease_id1 = corpus.join("q1/rerelease/id1");
+        let nightdive_q1 = corpus.join("Saved Games/Nightdive Studios/Quake");
+        let nightdive_honey = nightdive_q1.join("honey");
+        let nightdive_q64 = nightdive_q1.join("q64");
+        let user_custom = user_root.join("q1/arcane");
+        let user_empty_save = user_root.join("q1/honey");
+
+        std::fs::create_dir_all(&classic_id1).unwrap();
+        std::fs::create_dir_all(&rerelease_id1).unwrap();
+        std::fs::create_dir_all(&nightdive_honey).unwrap();
+        std::fs::create_dir_all(&nightdive_q64).unwrap();
+        std::fs::create_dir_all(user_custom.join("maps")).unwrap();
+        std::fs::create_dir_all(&user_empty_save).unwrap();
+
+        let id1_pak = build_test_pak(&[("maps/start.bsp", b"BSP!"), ("progs.dat", b"PROGS")]);
+        let honey_pak = build_test_pak(&[("maps/honey.bsp", b"HONEYBSP")]);
+        let q64_pak = build_test_pak(&[("maps/start.bsp", b"Q64BSP")]);
+
+        std::fs::write(classic_id1.join("pak0.pak"), &id1_pak).unwrap();
+        std::fs::write(classic_id1.join("pak1.pak"), &id1_pak).unwrap();
+        std::fs::write(rerelease_id1.join("pak0.pak"), &id1_pak).unwrap();
+        std::fs::write(nightdive_honey.join("pak0.pak"), &honey_pak).unwrap();
+        std::fs::write(nightdive_q64.join("pak0.pak"), &q64_pak).unwrap();
+        std::fs::write(
+            nightdive_q1.join("addons.json"),
+            r#"{"addons":[{"id":"honey","gamedir":"honey","name":"Honey"},{"id":"q64","gamedir":"q64","name":"Quake 64"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(user_custom.join("maps/ad_sepulcher.bsp"), b"ADBSP").unwrap();
+
+        let mut catalog = discover_installed_content_sync(
+            corpus.to_str().unwrap(),
+            Some(user_root.to_str().unwrap()),
+            crate::catalog_products::EXPECTED_PRODUCTS,
+            0,
+        )
+        .expect("discover base catalog");
+
+        let addons = append_discovered_addons_sync(
+            &mut catalog,
+            corpus.to_str().unwrap(),
+            Some(user_root.to_str().unwrap()),
+        );
+        catalog.validate().expect("catalog identity remains unique");
+
+        // Canonical `q64` must be skipped; `honey` and `arcane` must appear in both classic & rerelease!
+        assert!(!addons.iter().any(|a| a.slug == "q64"));
+        let honey_classic = addons
+            .iter()
+            .find(|a| a.expectation_id == "q1-classic-addon-honey")
+            .expect("q1-classic-addon-honey");
+        let honey_rr = addons
+            .iter()
+            .find(|a| a.expectation_id == "q1-rerelease-addon-honey")
+            .expect("q1-rerelease-addon-honey");
+        assert_eq!(honey_classic.title, "Honey");
+        assert_eq!(honey_rr.title, "Honey");
+
+        let arcane_classic = catalog
+            .require("q1-classic-addon-arcane")
+            .expect("q1-classic-addon-arcane installed");
+        assert_eq!(
+            arcane_classic.base_product.as_deref(),
+            Some("q1-classic-id1")
+        );
+        assert!(arcane_classic
+            .maps
+            .iter()
+            .any(|m| m.path == "maps/ad_sepulcher.bsp"));
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

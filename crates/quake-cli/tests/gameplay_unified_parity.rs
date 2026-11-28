@@ -2357,3 +2357,355 @@ fn q2_classic_vs_rerelease_weapons_armor_surprise_barrels_and_monsters_parity() 
         "Q2 Rerelease barrel must explode at 0.75s"
     );
 }
+
+#[test]
+fn unified_horde_wave_progression_across_q1_q2_q3_and_expansions() {
+    let arena_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "info_player_deathmatch"
+            "origin" "320 0 24"
+            "angle" "180"
+        }
+        {
+            "classname" "info_player_deathmatch"
+            "origin" "-320 0 24"
+            "angle" "0"
+        }
+        {
+            "classname" "info_player_deathmatch"
+            "origin" "0 320 24"
+            "angle" "270"
+        }"#,
+        &[],
+    );
+    let collider = WorldCollider::empty();
+
+    // Verify Wave 1 -> Wave 2 -> Wave 3 progression on Q1, Q2, AND Q3 (even when started from `"deathmatch"`),
+    // ensuring Q3 Horde bots NEVER infinitely respawn when cleared and use `dm_spawns` when `horde_spawn_points` is empty!
+    for (fam, prod) in [
+        (GameFamily::Q1, "q1-rerelease-mg3"),
+        (GameFamily::Q1, "q1-classic-hipnotic"),
+        (GameFamily::Q1, "q1-classic-rogue"),
+        (GameFamily::Q2, "q2-classic-xatrix"),
+        (GameFamily::Q2, "q2-classic-rogue"),
+        (GameFamily::Q2, "q2-rerelease-mg2"),
+        (GameFamily::Q3, "q3-baseq3"),
+    ] {
+        let mut gp = make_session(
+            &arena_world,
+            fam,
+            prod,
+            "deathmatch",
+            ([0.0, 0.0, 24.0], 0.0),
+        );
+        let mut player = PlayerController::new(fam, [0.0, 0.0, 24.0], 0.0);
+        gp.set_match_rules("horde");
+        assert_eq!(gp.horde_wave(), 1, "{prod} must start on Horde Wave 1");
+        let wave1_alive = gp.active_enemy_positions().len();
+        assert!(wave1_alive >= 3, "{prod} Wave 1 must spawn >= 3 enemies");
+
+        // Eliminate all Wave 1 enemies via `kill_ai` and step past the 2.0s wave cooldown!
+        assert!(gp.execute_console_command("kill_ai", &mut player, &collider));
+        assert_eq!(
+            gp.active_enemy_positions().len(),
+            0,
+            "{prod} Wave 1 enemies must all die cleanly"
+        );
+        for step_i in 1..=50 {
+            gp.step(0.05, step_i as f64 * 0.05, &mut player, &collider);
+        }
+        assert_eq!(
+            gp.horde_wave(),
+            2,
+            "{prod} must advance cleanly to Horde Wave 2 without DM bot infinite respawn"
+        );
+        assert!(
+            gp.active_enemy_positions().len() >= 4,
+            "{prod} Wave 2 must spawn >= 4 enemies"
+        );
+
+        // Eliminate Wave 2 and verify Wave 3 spawns expansion-specific / higher-tier roster!
+        assert!(gp.execute_console_command("kill_ai", &mut player, &collider));
+        for step_i in 51..=100 {
+            gp.step(0.05, step_i as f64 * 0.05, &mut player, &collider);
+        }
+        assert_eq!(
+            gp.horde_wave(),
+            3,
+            "{prod} must advance cleanly to Horde Wave 3"
+        );
+        let renders = gp.render_entities();
+        match prod {
+            "q1-classic-hipnotic" => assert!(
+                renders.iter().any(|r| r.classname == "monster_scourge"),
+                "Hipnotic Horde Wave 3 must include monster_scourge"
+            ),
+            "q1-classic-rogue" => assert!(
+                renders
+                    .iter()
+                    .any(|r| r.classname == "monster_mummy" || r.classname == "monster_wrath"),
+                "Q1 Rogue Horde Wave 3 must include monster_mummy/monster_wrath"
+            ),
+            "q1-rerelease-mg3" => assert!(
+                renders
+                    .iter()
+                    .any(|r| r.classname == "monster_ranged_knight"),
+                "MG3 Horde Wave 3 must include monster_ranged_knight"
+            ),
+            "q2-classic-xatrix" => assert!(
+                renders.iter().any(|r| r.classname == "monster_gekk"),
+                "Xatrix Horde Wave 3 must include monster_gekk"
+            ),
+            "q2-classic-rogue" => assert!(
+                renders
+                    .iter()
+                    .any(|r| r.classname == "monster_stalker" || r.classname == "monster_daedalus"),
+                "Q2 Rogue Horde Wave 3 must include monster_stalker/monster_daedalus"
+            ),
+            "q2-rerelease-mg2" => assert!(
+                renders.iter().any(|r| r.classname == "monster_guncmdr"),
+                "MG2 Horde Wave 3 must include monster_guncmdr"
+            ),
+            "q3-baseq3" => assert!(
+                renders.iter().any(|r| r.model.ends_with("/lower.md3")),
+                "Q3 Horde Wave 3 must spawn Q3 MD3 bots"
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn offline_multiplayer_bots_across_q1_q2_q3_modes_and_nightmare_dm_guard() {
+    // Include an authored SP monster + explosive barrel + NO dm_spawns to verify:
+    // 1) SP monsters are suppressed in DM/CTF/Tag/DeathBall/Tourney while barrels remain,
+    // 2) Radial fallback spawns bots cleanly even when `dm_spawns` is empty,
+    // 3) Q1 uses `progs/player.mdl`, Q2 uses `players/male/tris.md2`, Q3 uses `models/players/*/lower.md3`!
+    let sp_map_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "monster_ogre"
+            "origin" "160 0 24"
+        }
+        {
+            "classname" "misc_explobox"
+            "origin" "0 200 24"
+        }
+        {
+            "classname" "trigger_setskill"
+            "model" "*1"
+            "message" "3"
+        }"#,
+        &[([-32.0, -32.0, 0.0], [32.0, 32.0, 64.0])],
+    );
+
+    for (fam, prod, expected_model_substr) in [
+        (GameFamily::Q1, "q1-rerelease-id1", "progs/player.mdl"),
+        (GameFamily::Q2, "q2-classic-baseq2", "players/male/tris.md2"),
+        (GameFamily::Q3, "q3-baseq3", "/lower.md3"),
+    ] {
+        for rules in ["standard", "ctf", "tag", "deathball", "tourney"] {
+            let mut gp = GameplaySession::from_decoded_mixed_full(
+                &sp_map_world,
+                fam,
+                fam,
+                prod,
+                &HashMap::new(),
+                fam,
+                prod,
+                fam,
+                &[],
+                "deathmatch",
+                3, // Nightmare skill in Deathmatch!
+                ([0.0, 0.0, 24.0], 0.0),
+            );
+            gp.apply_map_context(prod, "maps/dm_test.bsp");
+            gp.set_match_rules(rules);
+
+            // Nightmare 50 HP cap must NEVER apply in Deathmatch (`client.qc:96`: `if (skill == 3 && !deathmatch)`).
+            assert!(
+                gp.health >= 100,
+                "{prod} ({rules}) Deathmatch at skill=3 must NOT clamp player HP to 50 (got {})",
+                gp.health
+            );
+
+            let renders = gp.render_entities();
+            assert!(
+                !renders.iter().any(|r| r.classname == "monster_ogre"),
+                "{prod} ({rules}) must suppress authored SP monster_ogre in multiplayer"
+            );
+            let bots: Vec<_> = renders
+                .iter()
+                .filter(|r| r.classname.starts_with("bot_"))
+                .collect();
+            let expected_count = if rules == "tourney" { 1 } else { 3 };
+            assert_eq!(
+                bots.len(),
+                expected_count,
+                "{prod} ({rules}) must spawn {expected_count} offline bot opponent(s)"
+            );
+            assert!(
+                bots.iter().all(|b| b.model.contains(expected_model_substr)),
+                "{prod} ({rules}) bots must use {expected_model_substr}, got {:?}",
+                bots.iter().map(|b| &b.model).collect::<Vec<_>>()
+            );
+            if rules == "ctf" {
+                assert!(
+                    bots.iter().any(|b| b.team == 2),
+                    "{prod} CTF must assign Blue opponent team (2)"
+                );
+                assert!(
+                    bots.iter().any(|b| b.team == 1),
+                    "{prod} CTF must assign Red teammate (1)"
+                );
+            }
+        }
+    }
+
+    // Verify `trigger_setskill` ("3") on Q1 Rerelease `start.bsp` sets `skill = 3` WITHOUT clamping `health` mid-map!
+    let mut start_gp = GameplaySession::from_decoded_mixed_full(
+        &sp_map_world,
+        GameFamily::Q1,
+        GameFamily::Q1,
+        "q1-rerelease-id1",
+        &HashMap::new(),
+        GameFamily::Q1,
+        "q1-rerelease-id1",
+        GameFamily::Q1,
+        &[],
+        "singleplayer",
+        1,
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut start_player = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+    start_gp.step(0.05, 0.05, &mut start_player, &WorldCollider::empty());
+    assert_eq!(start_gp.skill, 3);
+    assert_eq!(
+        start_gp.health, 100,
+        "trigger_setskill on start.bsp must NOT clamp health to 50 before episode transition"
+    );
+}
+
+#[test]
+fn q3_bots_replace_monsters_cleanly_on_q1_and_q2_singleplayer_maps() {
+    let collider = WorldCollider::empty();
+
+    // 1. Q1 singleplayer campaign map with tiered Q1 monsters -> Q3 Arena Bots!
+    let q1_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "monster_army"
+            "origin" "200 0 24"
+        }
+        {
+            "classname" "monster_enforcer"
+            "origin" "300 80 24"
+        }
+        {
+            "classname" "monster_ogre"
+            "origin" "400 -80 24"
+        }
+        {
+            "classname" "monster_shambler"
+            "origin" "500 0 24"
+        }"#,
+        &[],
+    );
+    let mut gp_q1 = GameplaySession::from_decoded_mixed_full(
+        &q1_world,
+        GameFamily::Q1,
+        GameFamily::Q3,
+        "q3-baseq3",
+        &HashMap::new(),
+        GameFamily::Q1,
+        "q1-classic-id1",
+        GameFamily::Q1,
+        &[],
+        "singleplayer",
+        1,
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut p_q1 = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+    assert_eq!(
+        gp_q1.total_enemies, 4,
+        "All 4 Q1 monsters replaced by Q3 bots must count in total_enemies"
+    );
+    let r_q1 = gp_q1.render_entities();
+    assert_eq!(r_q1.len(), 4);
+    assert!(
+        r_q1.iter()
+            .all(|e| e.model.starts_with("models/players/") && e.model.ends_with("/lower.md3")),
+        "Every Q1 monster must map to a Q3 MD3 bot model: {:?}",
+        r_q1.iter().map(|e| &e.model).collect::<Vec<_>>()
+    );
+    let snap_q1 = gp_q1.capture_save_json(&p_q1, "q1", "q1", "q1", "e1m1");
+    let hps_q1: Vec<i64> = snap_q1["gameplay"]["enemies_health"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    assert_eq!(
+        hps_q1,
+        vec![100, 125, 150, 200],
+        "Q3 bot HP must scale cleanly by monster tier (100..200)"
+    );
+
+    // Clearing all Q3 bot enemies in singleplayer must NOT respawn them after > 2.5s!
+    assert!(gp_q1.execute_console_command("kill_ai", &mut p_q1, &collider));
+    for step_i in 1..=60 {
+        gp_q1.step(0.05, step_i as f64 * 0.05, &mut p_q1, &collider);
+    }
+    assert_eq!(
+        gp_q1.active_enemy_positions().len(),
+        0,
+        "Cleared Q3 bots on singleplayer map must NOT infinitely respawn"
+    );
+
+    // 2. Q2 singleplayer campaign map with Q2 Strogg monsters -> Q3 Arena Bots!
+    let q2_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "monster_soldier"
+            "origin" "220 0 24"
+        }
+        {
+            "classname" "monster_gunner"
+            "origin" "340 60 24"
+        }
+        {
+            "classname" "monster_gladiator"
+            "origin" "460 -60 24"
+        }"#,
+        &[],
+    );
+    let gp_q2 = GameplaySession::from_decoded_mixed_full(
+        &q2_world,
+        GameFamily::Q2,
+        GameFamily::Q3,
+        "q3-baseq3",
+        &HashMap::new(),
+        GameFamily::Q2,
+        "q2-classic-baseq2",
+        GameFamily::Q2,
+        &[],
+        "singleplayer",
+        1,
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    assert_eq!(gp_q2.total_enemies, 3);
+    let r_q2 = gp_q2.render_entities();
+    assert_eq!(r_q2.len(), 3);
+    assert!(r_q2
+        .iter()
+        .all(|e| e.model.starts_with("models/players/") && e.model.ends_with("/lower.md3")));
+}

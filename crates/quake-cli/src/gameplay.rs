@@ -4434,24 +4434,25 @@ pub fn resolve_title_preset_with_map_product(
             || p == "lmctf60";
         let is_rerelease = !explicit_classic
             && (p.contains("rerelease") || p == "mg1" || p == "mg3" || p == "mg2" || p == "q64");
+        let allow_nightmare_cap = is_rerelease && m != "deathmatch";
         match fam {
             GameFamily::Q1 => {
                 if p.contains("mg3") || p.contains("horde") {
                     let mut t = TitlePreset::mg3();
                     t.rules.rerelease_features = is_rerelease;
-                    t.rules.nightmare_hp_cap = is_rerelease.then_some(50);
+                    t.rules.nightmare_hp_cap = allow_nightmare_cap.then_some(50);
                     t
                 } else if p.contains("mg1") {
                     let mut t = TitlePreset::mg1();
                     t.rules.rerelease_features = is_rerelease;
-                    t.rules.nightmare_hp_cap = is_rerelease.then_some(50);
+                    t.rules.nightmare_hp_cap = allow_nightmare_cap.then_some(50);
                     t
                 } else if p.contains("hipnotic") {
                     let mut t = TitlePreset::hipnotic();
                     if is_rerelease {
                         t.id = "hipnotic_rerelease";
                         t.rules.rerelease_features = true;
-                        t.rules.nightmare_hp_cap = Some(50);
+                        t.rules.nightmare_hp_cap = allow_nightmare_cap.then_some(50);
                         t.rules.qc_max_builtin = Some(92);
                     }
                     t
@@ -4460,7 +4461,7 @@ pub fn resolve_title_preset_with_map_product(
                     if is_rerelease {
                         t.id = "rogue_rerelease";
                         t.rules.rerelease_features = true;
-                        t.rules.nightmare_hp_cap = Some(50);
+                        t.rules.nightmare_hp_cap = allow_nightmare_cap.then_some(50);
                         t.rules.qc_max_builtin = Some(92);
                     }
                     t
@@ -4469,7 +4470,7 @@ pub fn resolve_title_preset_with_map_product(
                     if is_rerelease {
                         t.id = "dopa_rerelease";
                         t.rules.rerelease_features = true;
-                        t.rules.nightmare_hp_cap = Some(50);
+                        t.rules.nightmare_hp_cap = allow_nightmare_cap.then_some(50);
                         t.rules.qc_max_builtin = Some(92);
                     }
                     t
@@ -4488,7 +4489,7 @@ pub fn resolve_title_preset_with_map_product(
                     if is_rerelease {
                         t.id = "q1_rerelease";
                         t.rules.rerelease_features = true;
-                        t.rules.nightmare_hp_cap = Some(50);
+                        t.rules.nightmare_hp_cap = allow_nightmare_cap.then_some(50);
                         t.rules.qc_max_builtin = Some(92);
                     }
                     t
@@ -4668,7 +4669,25 @@ impl LevelGameplay {
             enemy_product,
             mode,
         );
-        let is_dm = mode == "deathmatch";
+        let mode_lower = mode.trim().to_ascii_lowercase();
+        let is_dm = matches!(
+            mode_lower.as_str(),
+            "deathmatch"
+                | "ffa"
+                | "tdm"
+                | "ctf"
+                | "1fctf"
+                | "oneflag"
+                | "threewave"
+                | "lmctf"
+                | "obelisk"
+                | "overload"
+                | "harvester"
+                | "tourney"
+                | "1v1"
+                | "tag"
+                | "deathball"
+        );
         let is_coop = mode == "coop";
         let inhibit_skill_bit = match skill {
             0 => 256,  // SPAWNFLAG_NOT_EASY
@@ -6823,202 +6842,386 @@ impl LevelGameplay {
             }
         }
 
-        // Spawn active arena opponents on Q3 maps or when mixing Q3 bots onto arena maps.
-        // When `enemy_family != GameFamily::Q3` on a Q3 map (e.g. Q3 map × Q1/Q2 enemies),
-        // spawn real Q1/Q2 monsters at `dm_spawns` instead of Q3 MD3 bots (which don't exist in Q1/Q2 paks)!
-        let should_spawn_dm_opponents = !dm_spawns.is_empty()
-            && (family == GameFamily::Q3
-                || (enemy_family == GameFamily::Q3
-                    && enemies.iter().all(|e| e.explosive || e.crucified)));
-        if should_spawn_dm_opponents {
-            if enemy_family == GameFamily::Q3 {
-                let bot_names: Vec<String> = if !arena_bots.is_empty() {
-                    arena_bots
-                        .iter()
-                        .map(|b| b.trim().to_ascii_lowercase())
-                        .filter(|b| !b.is_empty())
-                        .collect()
-                } else {
-                    vec![
-                        "sarge".to_string(),
-                        "visor".to_string(),
-                        "grunt".to_string(),
-                    ]
-                };
-                let max_bots = if !arena_bots.is_empty() {
-                    bot_names.len()
-                } else {
-                    3
-                };
-                let mut spawned = 0usize;
-                for &(sp_origin, sp_yaw) in &dm_spawns {
-                    if spawned >= max_bots {
-                        break;
-                    }
-                    let dx = sp_origin[0] - spawn.0[0];
-                    let dy = sp_origin[1] - spawn.0[1];
-                    if dx * dx + dy * dy < 96.0 * 96.0 {
-                        continue;
-                    }
-                    let bot_name = &bot_names[spawned % bot_names.len()];
-                    let bot_model = format!("models/players/{bot_name}/lower.md3");
-                    let is_team_mode = mode.eq_ignore_ascii_case("tdm")
-                        || mode.eq_ignore_ascii_case("ctf")
-                        || mode.eq_ignore_ascii_case("lmctf");
-                    let bot_team = if is_team_mode {
-                        if spawned.is_multiple_of(2) {
-                            2
-                        } else {
-                            1
-                        } // Blue opponent first, then alternating Red ally!
-                    } else {
-                        0
-                    };
-                    let mut bot_ammo = [0i32; 16];
-                    bot_ammo[AmmoPool::Q3Machinegun.index()] = if is_team_mode { 50 } else { 100 };
-                    let bot_handicap = match skill {
-                        0 => 50,
-                        1 => 70,
-                        2 => 90,
-                        _ => 100,
-                    };
-                    enemies.push(WorldEnemy {
-                        actor_slot: 10 + enemies.len(),
-                        origin: [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
-                        prev_origin: [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
-                        spawn_origin: [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
-                        velocity: [0.0; 3],
-                        yaw: sp_yaw,
-                        prev_yaw: sp_yaw,
-                        model: bot_model,
-                        skin: 0,
-                        scale: 1.0,
-                        model_bank: SoundBank::Enemy,
-                        classname: format!("bot_{bot_name}"),
-                        health: bot_handicap + 25,
-                        max_health: bot_handicap,
-                        power_armor_type: 0,
-                        power_armor_power: 0,
-                        mins: [-15.0, -15.0, -24.0],
-                        maxs: [15.0, 15.0, 32.0],
-                        radius: 15.0,
-                        height: 32.0,
-                        speed: 320.0,
-                        attack_damage: 7,
-                        attack_style: EnemyAttackStyle::Q3Bot,
-                        attack_cooldown: 0.8 + spawned as f32 * 0.25,
-                        attack_anim_timer: 0.0,
-                        attack_counter: 0,
-                        ai_think_timer: (spawned as f32 * 0.03) % 0.1,
-                        attack_windup_timer: 0.0,
-                        attack_windup_pending: false,
-                        pain_timer: 0.0,
-                        pain_sound_cooldown: 0.0,
-                        idle_sound_timer: 6.0 + spawned as f32 * 3.0,
-                        alive: true,
-                        gibbed: false,
-                        dormant: false,
-                        crucified: false,
-                        targetname: None,
-                        death_target: None,
-                        item_drop: None,
-                        patrol_target: None,
-                        infight_target: None,
-                        ambush: false,
-                        flying: false,
-                        is_swimming: false,
-                        grounded: false,
-                        spawn_settled: false,
-                        leap_touch_active: false,
-                        explosive: false,
-                        is_bot: true,
-                        respawn_timer: 0.0,
-                        zombie_down_timer: 0.0,
-                        zombie_hits: 0,
-                        spawnflags: 0,
-                        anim_state: EnemyAnimState::Run,
-                        anim_timer: 0.0,
-                        alerted: true,
-                        strafe_dir: if spawned.is_multiple_of(2) { 1.0 } else { -1.0 },
-                        move_yaw: sp_yaw,
-                        repath_timer: 0.0,
-                        nav_path: Vec::new(),
-                        nav_repath_timer: 0.0,
-                        bot_team,
-                        // Start with Gauntlet (slot 0) + Machinegun (slot 1)!
-                        bot_weapons: (1u32 << 0) | (1u32 << 1),
-                        bot_ammo,
-                        bot_armor: 0,
-                        bot_active_weapon: 1,
-                        carrying_flag: None,
-                        bot_holdable: None,
-                        bot_ta_powerup: None,
-                        bot_health_decay_accum: 0.0,
-                        bot_underwater_timer: 0.0,
-                        bot_jump_cd: 0.0,
-                        bot_taunt_timer: 0.0,
-                        react_to_damage_time: 0.0,
-                        drown_air_timer: 12.0,
-                        world_hazard_tick: 0.0,
-                        boss_pain_stage: 0,
-                        healthtarget: None,
-                        itemtarget: None,
-                        combattarget: None,
-                        locked_aim_pos: None,
-                        pending_volley: Vec::new(),
-                        friendly: false,
-                        surprise_bonus_used: false,
-                        boss_explode_stage: 0,
-                        boss_explode_timer: 0.0,
-                        is_infected: false,
-                        is_spike_mine: false,
-                        disruptor_dot_ticks: 0,
-                        disruptor_dot_timer: 0.0,
-                        disruptor_dot_dmg: 0,
-                        surprise_time: -1.0,
-                        yaw_speed: 320.0,
-                        monster_armor: 0,
-                        monster_armor_ratio: 0.0,
-                        slam_cooldown: 0.0,
-                        corpse_solid_timer: 0.0,
-                    });
-                    spawned += 1;
-                }
+        // Offline Multiplayer Bots across Q1, Q2, AND Q3 when `is_dm` is true, plus Q3 arena
+        // singleplayer opponent spawning on Q3 maps when `!is_dm`!
+        if is_dm {
+            enemies.retain(|e| e.explosive || e.is_bot);
+            let bot_names: Vec<String> = if enemy_family == GameFamily::Q3 && !arena_bots.is_empty()
+            {
+                arena_bots
+                    .iter()
+                    .map(|b| b.trim().to_ascii_lowercase())
+                    .filter(|b| !b.is_empty())
+                    .collect()
             } else {
-                let roster: &[&str] = match enemy_family {
-                    GameFamily::Q1 => &["monster_army", "monster_knight", "monster_ogre"],
-                    GameFamily::Q2 => &[
-                        "monster_soldier_light",
-                        "monster_soldier",
-                        "monster_infantry",
-                        "monster_gunner",
-                    ],
-                    GameFamily::Q3 => &[],
-                };
-                let mut spawned = 0usize;
+                vec![
+                    "sarge".to_string(),
+                    "visor".to_string(),
+                    "grunt".to_string(),
+                ]
+            };
+            let is_team_mode = matches!(
+                mode_lower.as_str(),
+                "tdm"
+                    | "ctf"
+                    | "1fctf"
+                    | "oneflag"
+                    | "threewave"
+                    | "lmctf"
+                    | "obelisk"
+                    | "overload"
+                    | "harvester"
+            );
+            let max_bots = if matches!(mode_lower.as_str(), "tourney" | "1v1") {
+                1
+            } else if enemy_family == GameFamily::Q3 && !arena_bots.is_empty() {
+                bot_names.len()
+            } else {
+                3
+            };
+            let mut candidate_spawns: Vec<([f32; 3], f32)> = dm_spawns
+                .iter()
+                .copied()
+                .filter(|(sp_origin, _)| {
+                    let dx = sp_origin[0] - spawn.0[0];
+                    let dy = sp_origin[1] - spawn.0[1];
+                    dx * dx + dy * dy >= 96.0 * 96.0
+                })
+                .collect();
+            if candidate_spawns.len() < max_bots {
                 for &(sp_origin, sp_yaw) in &dm_spawns {
-                    if spawned >= 4 || roster.is_empty() {
+                    if candidate_spawns.len() >= max_bots {
                         break;
                     }
                     let dx = sp_origin[0] - spawn.0[0];
                     let dy = sp_origin[1] - spawn.0[1];
-                    if dx * dx + dy * dy < 96.0 * 96.0 {
-                        continue;
+                    if dx * dx + dy * dy >= 16.0 * 16.0
+                        && !candidate_spawns.iter().any(|(o, _)| *o == sp_origin)
+                    {
+                        candidate_spawns.push((sp_origin, sp_yaw));
                     }
-                    let cls = roster[spawned % roster.len()];
-                    if let Some(mut e) = classify_enemy(
-                        cls,
-                        [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
-                        sp_yaw,
-                        enemy_family,
-                        map_family,
-                        0,
-                        None,
-                    ) {
-                        e.actor_slot = 10 + enemies.len();
-                        e.alerted = true;
-                        enemies.push(e);
+                }
+            }
+            if candidate_spawns.len() < max_bots {
+                for k in 0..4 {
+                    if candidate_spawns.len() >= max_bots {
+                        break;
+                    }
+                    let ang = (k as f32 + 0.5) * std::f32::consts::FRAC_PI_2;
+                    let rx = spawn.0[0] + ang.cos() * 224.0;
+                    let ry = spawn.0[1] + ang.sin() * 224.0;
+                    let ryaw = (ang.to_degrees() + 180.0).rem_euclid(360.0);
+                    candidate_spawns.push(([rx, ry, spawn.0[2]], ryaw));
+                }
+            }
+            for (spawned, &(sp_origin, sp_yaw)) in
+                candidate_spawns.iter().take(max_bots).enumerate()
+            {
+                let bot_name = &bot_names[spawned % bot_names.len()];
+                let bot_model = match enemy_family {
+                    GameFamily::Q1 => "progs/player.mdl".to_string(),
+                    GameFamily::Q2 => "players/male/tris.md2".to_string(),
+                    GameFamily::Q3 => format!("models/players/{bot_name}/lower.md3"),
+                };
+                let bot_team = if is_team_mode {
+                    if spawned.is_multiple_of(2) {
+                        2
+                    } else {
+                        1
+                    } // Blue opponent first, then alternating Red ally!
+                } else {
+                    0
+                };
+                let mut bot_ammo = [0i32; 16];
+                bot_ammo[AmmoPool::Q3Machinegun.index()] = if is_team_mode { 50 } else { 100 };
+                let bot_handicap = match skill {
+                    0 => 50,
+                    1 => 70,
+                    2 => 90,
+                    _ => 100,
+                };
+                enemies.push(WorldEnemy {
+                    actor_slot: 10 + enemies.len(),
+                    origin: [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
+                    prev_origin: [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
+                    spawn_origin: [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
+                    velocity: [0.0; 3],
+                    yaw: sp_yaw,
+                    prev_yaw: sp_yaw,
+                    model: bot_model,
+                    skin: 0,
+                    scale: 1.0,
+                    model_bank: SoundBank::Enemy,
+                    classname: format!("bot_{bot_name}"),
+                    health: bot_handicap + 25,
+                    max_health: bot_handicap,
+                    power_armor_type: 0,
+                    power_armor_power: 0,
+                    mins: [-15.0, -15.0, -24.0],
+                    maxs: [15.0, 15.0, 32.0],
+                    radius: 15.0,
+                    height: 32.0,
+                    speed: 320.0,
+                    attack_damage: 7,
+                    attack_style: EnemyAttackStyle::Q3Bot,
+                    attack_cooldown: 0.8 + spawned as f32 * 0.25,
+                    attack_anim_timer: 0.0,
+                    attack_counter: 0,
+                    ai_think_timer: (spawned as f32 * 0.03) % 0.1,
+                    attack_windup_timer: 0.0,
+                    attack_windup_pending: false,
+                    pain_timer: 0.0,
+                    pain_sound_cooldown: 0.0,
+                    idle_sound_timer: 6.0 + spawned as f32 * 3.0,
+                    alive: true,
+                    gibbed: false,
+                    dormant: false,
+                    crucified: false,
+                    targetname: None,
+                    death_target: None,
+                    item_drop: None,
+                    patrol_target: None,
+                    infight_target: None,
+                    ambush: false,
+                    flying: false,
+                    is_swimming: false,
+                    grounded: false,
+                    spawn_settled: false,
+                    leap_touch_active: false,
+                    explosive: false,
+                    is_bot: true,
+                    respawn_timer: 0.0,
+                    zombie_down_timer: 0.0,
+                    zombie_hits: 0,
+                    spawnflags: 0,
+                    anim_state: EnemyAnimState::Run,
+                    anim_timer: 0.0,
+                    alerted: true,
+                    strafe_dir: if spawned.is_multiple_of(2) { 1.0 } else { -1.0 },
+                    move_yaw: sp_yaw,
+                    repath_timer: 0.0,
+                    nav_path: Vec::new(),
+                    nav_repath_timer: 0.0,
+                    bot_team,
+                    bot_weapons: (1u32 << 0) | (1u32 << 1),
+                    bot_ammo,
+                    bot_armor: 0,
+                    bot_active_weapon: 1,
+                    carrying_flag: None,
+                    bot_holdable: None,
+                    bot_ta_powerup: None,
+                    bot_health_decay_accum: 0.0,
+                    bot_underwater_timer: 0.0,
+                    bot_jump_cd: 0.0,
+                    bot_taunt_timer: 0.0,
+                    react_to_damage_time: 0.0,
+                    drown_air_timer: 12.0,
+                    world_hazard_tick: 0.0,
+                    boss_pain_stage: 0,
+                    healthtarget: None,
+                    itemtarget: None,
+                    combattarget: None,
+                    locked_aim_pos: None,
+                    pending_volley: Vec::new(),
+                    friendly: false,
+                    surprise_bonus_used: false,
+                    boss_explode_stage: 0,
+                    boss_explode_timer: 0.0,
+                    is_infected: false,
+                    is_spike_mine: false,
+                    disruptor_dot_ticks: 0,
+                    disruptor_dot_timer: 0.0,
+                    disruptor_dot_dmg: 0,
+                    surprise_time: -1.0,
+                    yaw_speed: 320.0,
+                    monster_armor: 0,
+                    monster_armor_ratio: 0.0,
+                    slam_cooldown: 0.0,
+                    corpse_solid_timer: 0.0,
+                });
+            }
+        } else {
+            let should_spawn_dm_opponents = !dm_spawns.is_empty()
+                && (family == GameFamily::Q3
+                    || (enemy_family == GameFamily::Q3
+                        && enemies.iter().all(|e| e.explosive || e.crucified)));
+            if should_spawn_dm_opponents {
+                if enemy_family == GameFamily::Q3 {
+                    let bot_names: Vec<String> = if !arena_bots.is_empty() {
+                        arena_bots
+                            .iter()
+                            .map(|b| b.trim().to_ascii_lowercase())
+                            .filter(|b| !b.is_empty())
+                            .collect()
+                    } else {
+                        vec![
+                            "sarge".to_string(),
+                            "visor".to_string(),
+                            "grunt".to_string(),
+                        ]
+                    };
+                    let max_bots = if !arena_bots.is_empty() {
+                        bot_names.len()
+                    } else {
+                        3
+                    };
+                    let mut spawned = 0usize;
+                    for &(sp_origin, sp_yaw) in &dm_spawns {
+                        if spawned >= max_bots {
+                            break;
+                        }
+                        let dx = sp_origin[0] - spawn.0[0];
+                        let dy = sp_origin[1] - spawn.0[1];
+                        if dx * dx + dy * dy < 96.0 * 96.0 {
+                            continue;
+                        }
+                        let bot_name = &bot_names[spawned % bot_names.len()];
+                        let bot_model = format!("models/players/{bot_name}/lower.md3");
+                        let mut bot_ammo = [0i32; 16];
+                        bot_ammo[AmmoPool::Q3Machinegun.index()] = 100;
+                        let bot_handicap = match skill {
+                            0 => 50,
+                            1 => 70,
+                            2 => 90,
+                            _ => 100,
+                        };
+                        enemies.push(WorldEnemy {
+                            actor_slot: 10 + enemies.len(),
+                            origin: [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
+                            prev_origin: [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
+                            spawn_origin: [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
+                            velocity: [0.0; 3],
+                            yaw: sp_yaw,
+                            prev_yaw: sp_yaw,
+                            model: bot_model,
+                            skin: 0,
+                            scale: 1.0,
+                            model_bank: SoundBank::Enemy,
+                            classname: format!("bot_{bot_name}"),
+                            health: bot_handicap + 25,
+                            max_health: bot_handicap,
+                            power_armor_type: 0,
+                            power_armor_power: 0,
+                            mins: [-15.0, -15.0, -24.0],
+                            maxs: [15.0, 15.0, 32.0],
+                            radius: 15.0,
+                            height: 32.0,
+                            speed: 320.0,
+                            attack_damage: 7,
+                            attack_style: EnemyAttackStyle::Q3Bot,
+                            attack_cooldown: 0.8 + spawned as f32 * 0.25,
+                            attack_anim_timer: 0.0,
+                            attack_counter: 0,
+                            ai_think_timer: (spawned as f32 * 0.03) % 0.1,
+                            attack_windup_timer: 0.0,
+                            attack_windup_pending: false,
+                            pain_timer: 0.0,
+                            pain_sound_cooldown: 0.0,
+                            idle_sound_timer: 6.0 + spawned as f32 * 3.0,
+                            alive: true,
+                            gibbed: false,
+                            dormant: false,
+                            crucified: false,
+                            targetname: None,
+                            death_target: None,
+                            item_drop: None,
+                            patrol_target: None,
+                            infight_target: None,
+                            ambush: false,
+                            flying: false,
+                            is_swimming: false,
+                            grounded: false,
+                            spawn_settled: false,
+                            leap_touch_active: false,
+                            explosive: false,
+                            is_bot: true,
+                            respawn_timer: 0.0,
+                            zombie_down_timer: 0.0,
+                            zombie_hits: 0,
+                            spawnflags: 0,
+                            anim_state: EnemyAnimState::Run,
+                            anim_timer: 0.0,
+                            alerted: true,
+                            strafe_dir: if spawned.is_multiple_of(2) { 1.0 } else { -1.0 },
+                            move_yaw: sp_yaw,
+                            repath_timer: 0.0,
+                            nav_path: Vec::new(),
+                            nav_repath_timer: 0.0,
+                            bot_team: 0,
+                            bot_weapons: (1u32 << 0) | (1u32 << 1),
+                            bot_ammo,
+                            bot_armor: 0,
+                            bot_active_weapon: 1,
+                            carrying_flag: None,
+                            bot_holdable: None,
+                            bot_ta_powerup: None,
+                            bot_health_decay_accum: 0.0,
+                            bot_underwater_timer: 0.0,
+                            bot_jump_cd: 0.0,
+                            bot_taunt_timer: 0.0,
+                            react_to_damage_time: 0.0,
+                            drown_air_timer: 12.0,
+                            world_hazard_tick: 0.0,
+                            boss_pain_stage: 0,
+                            healthtarget: None,
+                            itemtarget: None,
+                            combattarget: None,
+                            locked_aim_pos: None,
+                            pending_volley: Vec::new(),
+                            friendly: false,
+                            surprise_bonus_used: false,
+                            boss_explode_stage: 0,
+                            boss_explode_timer: 0.0,
+                            is_infected: false,
+                            is_spike_mine: false,
+                            disruptor_dot_ticks: 0,
+                            disruptor_dot_timer: 0.0,
+                            disruptor_dot_dmg: 0,
+                            surprise_time: -1.0,
+                            yaw_speed: 320.0,
+                            monster_armor: 0,
+                            monster_armor_ratio: 0.0,
+                            slam_cooldown: 0.0,
+                            corpse_solid_timer: 0.0,
+                        });
                         spawned += 1;
+                    }
+                } else {
+                    let roster: &[&str] = match enemy_family {
+                        GameFamily::Q1 => &["monster_army", "monster_knight", "monster_ogre"],
+                        GameFamily::Q2 => &[
+                            "monster_soldier_light",
+                            "monster_soldier",
+                            "monster_infantry",
+                            "monster_gunner",
+                        ],
+                        GameFamily::Q3 => &[],
+                    };
+                    let mut spawned = 0usize;
+                    for &(sp_origin, sp_yaw) in &dm_spawns {
+                        if spawned >= 4 || roster.is_empty() {
+                            break;
+                        }
+                        let dx = sp_origin[0] - spawn.0[0];
+                        let dy = sp_origin[1] - spawn.0[1];
+                        if dx * dx + dy * dy < 96.0 * 96.0 {
+                            continue;
+                        }
+                        let cls = roster[spawned % roster.len()];
+                        if let Some(mut e) = classify_enemy(
+                            cls,
+                            [sp_origin[0], sp_origin[1], sp_origin[2] + 4.0],
+                            sp_yaw,
+                            enemy_family,
+                            map_family,
+                            0,
+                            None,
+                        ) {
+                            e.actor_slot = 10 + enemies.len();
+                            e.alerted = true;
+                            enemies.push(e);
+                            spawned += 1;
+                        }
                     }
                 }
             }
@@ -7888,8 +8091,8 @@ impl LevelGameplay {
         }
         self.sync_enemies_with_preset_and_context();
         self.recompute_total_enemies();
-        // Q1 Rerelease Nightmare (`skill >= 3`) caps starting/max non-mega health at 50 (`TitlePreset::rules.nightmare_hp_cap`).
-        if skill >= 3 {
+        // Q1 Rerelease Nightmare (`skill >= 3` & `!deathmatch`, `quakec/client.qc:96`) caps starting/max non-mega health at 50.
+        if skill >= 3 && self.mode != "deathmatch" {
             if let Some(cap) = self.title_preset.rules.nightmare_hp_cap {
                 self.health = self.health.min(cap);
             }
@@ -7913,7 +8116,7 @@ impl LevelGameplay {
         let mn_low = map_name.to_ascii_lowercase();
         self.is_n64_map =
             mn_low.contains("q64/") || mp_low.contains("n64") || mp_low.contains("q64");
-        if self.skill >= 3 {
+        if self.skill >= 3 && self.mode != "deathmatch" {
             if let Some(cap) = self.title_preset.rules.nightmare_hp_cap {
                 self.health = self.health.min(cap);
             }
@@ -8075,7 +8278,7 @@ impl LevelGameplay {
     }
 
     fn effective_non_mega_hp_cap(&self) -> i32 {
-        if self.skill >= 3 {
+        if self.skill >= 3 && self.mode != "deathmatch" {
             if let Some(cap) = self.title_preset.rules.nightmare_hp_cap {
                 return cap + self.max_health_bonus;
             }
@@ -9334,10 +9537,19 @@ impl LevelGameplay {
                 }
                 // Authentic Q2/LMCTF (`g_ctf.c` / `lmctf60`): suppress singleplayer monsters in CTF/LMCTF!
                 self.enemies.retain(|e| e.is_bot || e.explosive);
+                let mut bot_ord = 0usize;
+                for e in &mut self.enemies {
+                    if e.is_bot && !e.explosive {
+                        if e.bot_team == 0 {
+                            e.bot_team = if bot_ord.is_multiple_of(2) { 2 } else { 1 };
+                        }
+                        bot_ord += 1;
+                    }
+                }
                 self.total_enemies = self
                     .enemies
                     .iter()
-                    .filter(|e| !e.explosive && !e.crucified)
+                    .filter(|e| !e.explosive && !e.crucified && !e.is_bot)
                     .count() as i32;
                 // Ensure both flags have valid home bases (from BSP flag entities or opposite spawns).
                 let red_home = self.red_flag_home.unwrap_or(self.spawn_origin);
@@ -9372,14 +9584,42 @@ impl LevelGameplay {
             }
             MatchRuleKind::Obelisk => {
                 self.engine_modes.add(ObeliskController::default());
+                let mut bot_ord = 0usize;
+                for e in &mut self.enemies {
+                    if e.is_bot && !e.explosive {
+                        if e.bot_team == 0 {
+                            e.bot_team = if bot_ord.is_multiple_of(2) { 2 } else { 1 };
+                        }
+                        bot_ord += 1;
+                    }
+                }
                 self.pending_banner = Some("OVERLOAD: DESTROY THE ENEMY OBELISK!".to_string());
             }
             MatchRuleKind::Harvester => {
                 self.engine_modes.add(HarvesterController::default());
+                let mut bot_ord = 0usize;
+                for e in &mut self.enemies {
+                    if e.is_bot && !e.explosive {
+                        if e.bot_team == 0 {
+                            e.bot_team = if bot_ord.is_multiple_of(2) { 2 } else { 1 };
+                        }
+                        bot_ord += 1;
+                    }
+                }
                 self.pending_banner = Some("HARVESTER: DELIVER ENEMY SKULLS!".to_string());
             }
             MatchRuleKind::Tourney => {
                 self.engine_modes.add(Tourney1v1Controller::new(15));
+                let mut seen_bots = 0usize;
+                self.enemies.retain(|e| {
+                    if e.is_bot && !e.explosive {
+                        seen_bots += 1;
+                        seen_bots <= 1
+                    } else {
+                        true
+                    }
+                });
+                self.recompute_total_enemies();
                 self.pending_banner = Some("TOURNAMENT 1V1!".to_string());
             }
             MatchRuleKind::Tag => {
@@ -9398,6 +9638,9 @@ impl LevelGameplay {
                 self.engine_modes.add(HordeController::new(1));
                 self.horde_wave = 1;
                 self.horde_wave_cooldown = 0.0;
+                // Remove infinite-respawn DM bots so Wave 1 spawns cleanly on DM / Q3 arena maps!
+                self.enemies.retain(|e| !e.is_bot || e.explosive);
+                self.recompute_total_enemies();
                 let alive_now = self
                     .enemies
                     .iter()
@@ -10253,7 +10496,7 @@ impl LevelGameplay {
                 e.skin
             };
             let weapon_model = if e.model.ends_with("/lower.md3") {
-                if e.is_bot {
+                if e.is_bot || e.attack_style == EnemyAttackStyle::Q3Bot {
                     let q3_specs = weapon_specs_for_product(&self.enemy_product, GameFamily::Q3);
                     Some(
                         q3_specs[e.bot_active_weapon % q3_specs.len()]
@@ -16441,12 +16684,9 @@ impl LevelGameplay {
                 TriggerKind::SetSkill(new_skill) => {
                     tr.cooldown = 1.0;
                     if self.skill != new_skill {
+                        // Authentic `quakec/triggers.qc:524`: `cvar_set("skill", ...)` sets `skill`
+                        // for the upcoming episode transition without clamping `self.health` mid-`start.bsp`!
                         self.skill = new_skill;
-                        if new_skill >= 3 {
-                            if let Some(cap) = self.title_preset.rules.nightmare_hp_cap {
-                                self.health = self.health.min(cap);
-                            }
-                        }
                         let label = match new_skill {
                             0 => "SKILL SET TO EASY",
                             1 => "SKILL SET TO NORMAL",
@@ -19349,7 +19589,7 @@ impl LevelGameplay {
                     [-200.0 + 400.0 * rx, -200.0 + 400.0 * ry, 100.0 + 100.0 * rz];
                 self.enemies[index].grounded = false;
             }
-            if is_bot_dead {
+            if is_bot_dead && self.match_rules != MatchRuleKind::Horde {
                 // Register dead bot corpse in `CorpseQueue` (`BODY_QUEUE_SIZE = 8`, gibbable at `<= -40`!).
                 self.corpse_queue.push_corpse(
                     EntityId(actor_slot as u32),
@@ -20343,7 +20583,7 @@ impl LevelGameplay {
                         }
                     }
                 }
-                if enemy.is_bot {
+                if enemy.is_bot && self.match_rules != MatchRuleKind::Horde {
                     enemy.respawn_timer -= dt;
                     if enemy.respawn_timer <= 0.0 {
                         let pick = dm_spawns
@@ -20967,7 +21207,7 @@ impl LevelGameplay {
                 (enemy.radius + 32.0).max(48.0)
             } else if enemy.attack_style == EnemyAttackStyle::ParasiteDrain {
                 120.0
-            } else if enemy.is_bot {
+            } else if enemy.is_bot || enemy.attack_style == EnemyAttackStyle::Q3Bot {
                 if enemy.bot_active_weapon == 0 {
                     0.0
                 } else {
@@ -21065,17 +21305,20 @@ impl LevelGameplay {
             } else {
                 enemy.speed
             };
+            let is_q3_bot_style = enemy.is_bot || enemy.attack_style == EnemyAttackStyle::Q3Bot;
             let can_locomote = eff_move_speed > 0.0
                 && enemy.pain_timer <= 0.0
                 && enemy.repath_timer <= 0.0
                 && vel_mag_sq <= 1.0
                 && (enemy.grounded || enemy.flying || enemy.is_swimming)
-                && (enemy.is_bot
+                && (is_q3_bot_style
                     || (melee_only && !enemy.attack_windup_pending)
                     || (enemy.attack_anim_timer <= 0.0 && !enemy.attack_windup_pending))
-                && (horiz_dist > desired_stop || enemy.is_bot || (enemy.flying && dz.abs() > 48.0));
+                && (horiz_dist > desired_stop
+                    || is_q3_bot_style
+                    || (enemy.flying && dz.abs() > 48.0));
 
-            if enemy.is_bot {
+            if is_q3_bot_style {
                 enemy.yaw = change_yaw(enemy.yaw, target_yaw, 320.0 * dt);
                 if can_locomote {
                     let base_angle = steer_dy.atan2(steer_dx);
@@ -21535,7 +21778,7 @@ impl LevelGameplay {
                             dist <= enemy.radius + 68.0
                         }));
                     // Authentic `CheckAttack` (`fight.qc`) & `M_CheckAttack` (`g_ai.c` vs `rerelease/g_ai.cpp`):
-                    let check_chance = if enemy.is_bot {
+                    let check_chance = if is_q3_bot_style {
                         1.0f32
                     } else if enemy_family == GameFamily::Q2 {
                         if is_rerelease {
@@ -21610,7 +21853,7 @@ impl LevelGameplay {
                     let roll01 = rand_signed() * 0.5 + 0.5;
                     if roll01 < check_chance {
                         // Authentic per-monster attack wind-up telegraph (`qsrc` frames × 0.1s):
-                        let windup = if enemy.is_bot {
+                        let windup = if is_q3_bot_style {
                             (0.22 - (self.skill.clamp(0, 4) as f32) * 0.03).max(0.08)
                         } else if is_melee_attack {
                             if is_q1_dog_enemy {
@@ -23933,15 +24176,51 @@ impl LevelGameplay {
                                     (enemy.bot_ammo[p.index()] - sp.ammo_cost).max(0);
                             }
                             enemy.attack_cooldown = (sp.cooldown * 1.15 * cd_scale).max(0.12);
+                            let bot_fire_sound = match enemy_family {
+                                GameFamily::Q3 => sp.fire_sound,
+                                GameFamily::Q2 => {
+                                    if sp.projectile.is_some() {
+                                        "weapons/rocklf1a.wav"
+                                    } else {
+                                        "weapons/machgf1b.wav"
+                                    }
+                                }
+                                GameFamily::Q1 => {
+                                    if sp.projectile.is_some() {
+                                        "weapons/sgun1.wav"
+                                    } else {
+                                        "weapons/guncock.wav"
+                                    }
+                                }
+                            };
                             new_sounds.push(GameplaySoundEvent::world(
                                 SoundBank::Enemy,
-                                sp.fire_sound,
+                                bot_fire_sound,
                                 enemy.origin,
                                 1,
                                 Some(enemy.actor_slot),
                                 0.85,
                             ));
-                            if let Some(proj) = sp.projectile {
+                            if let Some(mut proj) = sp.projectile {
+                                match enemy_family {
+                                    GameFamily::Q1 => {
+                                        proj.model = if proj.bounces {
+                                            "progs/grenade.mdl"
+                                        } else {
+                                            "progs/missile.mdl"
+                                        };
+                                        proj.hit_sound = "weapons/r_exp3.wav";
+                                    }
+                                    GameFamily::Q2 => {
+                                        proj.model = if proj.bounces {
+                                            "models/objects/grenade/tris.md2"
+                                        } else {
+                                            "models/objects/rocket/tris.md2"
+                                        };
+                                        proj.hit_sound = "weapons/rocklx1a.wav";
+                                    }
+                                    GameFamily::Q3 => {}
+                                }
                                 // Authentic Q3 `BotCheckAttack` radial self-damage prevention (`ai_dmq3.c`):
                                 // don't fire splash rockets/grenades/BFG point-blank into self/walls!
                                 let wall_clearance = collider
@@ -24926,22 +25205,97 @@ impl LevelGameplay {
 
     fn spawn_horde_wave(&mut self, wave: u32) {
         let count = (2 + wave as usize).min(12);
+        let ep_low = self.enemy_product.to_ascii_lowercase();
         let roster: &[&str] = match self.enemy_family {
-            GameFamily::Q1 => match wave {
-                1 => &["monster_army", "monster_dog"],
-                2 => &["monster_army", "monster_knight", "monster_enforcer"],
-                3 | 4 => &["monster_enforcer", "monster_ogre", "monster_demon1"],
-                _ => &["monster_hell_knight", "monster_ogre", "monster_shambler"],
+            GameFamily::Q1 => {
+                if ep_low.contains("hipnotic") {
+                    match wave {
+                        1 => &["monster_army", "monster_gremlin"],
+                        2 => &["monster_gremlin", "monster_knight", "monster_enforcer"],
+                        3 | 4 => &["monster_scourge", "monster_ogre", "monster_demon1"],
+                        _ => &["monster_scourge", "monster_hell_knight", "monster_shambler"],
+                    }
+                } else if ep_low.contains("rogue") {
+                    match wave {
+                        1 => &["monster_army", "monster_dog"],
+                        2 => &["monster_mummy", "monster_knight", "monster_enforcer"],
+                        3 | 4 => &["monster_mummy", "monster_wrath", "monster_ogre"],
+                        _ => &["monster_wrath", "monster_hell_knight", "monster_shambler"],
+                    }
+                } else if ep_low.contains("mg3") {
+                    match wave {
+                        1 => &["monster_army", "monster_demodog"],
+                        2 => &[
+                            "monster_demodog",
+                            "monster_ranged_knight",
+                            "monster_enforcer",
+                        ],
+                        3 | 4 => &["monster_ranged_knight", "monster_ogre", "monster_demon1"],
+                        _ => &[
+                            "monster_ranged_knight",
+                            "monster_hell_knight",
+                            "monster_super_shambler",
+                        ],
+                    }
+                } else {
+                    match wave {
+                        1 => &["monster_army", "monster_dog"],
+                        2 => &["monster_army", "monster_knight", "monster_enforcer"],
+                        3 | 4 => &["monster_enforcer", "monster_ogre", "monster_demon1"],
+                        _ => &["monster_hell_knight", "monster_ogre", "monster_shambler"],
+                    }
+                }
+            }
+            GameFamily::Q2 => {
+                if ep_low.contains("xatrix") {
+                    match wave {
+                        1 => &["monster_soldier_light", "monster_soldier_ripper"],
+                        2 => &["monster_soldier_ripper", "monster_gekk", "monster_infantry"],
+                        3 | 4 => &["monster_gekk", "monster_gunner", "monster_chick"],
+                        _ => &["monster_gladb", "monster_tank"],
+                    }
+                } else if ep_low.contains("rogue") {
+                    match wave {
+                        1 => &["monster_soldier_light", "monster_stalker"],
+                        2 => &["monster_stalker", "monster_soldier_ss", "monster_infantry"],
+                        3 | 4 => &["monster_stalker", "monster_daedalus", "monster_gunner"],
+                        _ => &["monster_daedalus", "monster_gladiator", "monster_tank"],
+                    }
+                } else if ep_low.contains("mg2") {
+                    match wave {
+                        1 => &["monster_soldier_light", "monster_soldier"],
+                        2 => &["monster_soldier_ss", "monster_infantry", "monster_guncmdr"],
+                        3 | 4 => &["monster_guncmdr", "monster_berserk", "monster_chick"],
+                        _ => &["monster_guncmdr", "monster_arachnid", "monster_tank"],
+                    }
+                } else {
+                    match wave {
+                        1 => &["monster_soldier_light", "monster_soldier"],
+                        2 => &["monster_soldier_ss", "monster_infantry"],
+                        3 | 4 => &["monster_gunner", "monster_berserk", "monster_chick"],
+                        _ => &["monster_gladiator", "monster_tank"],
+                    }
+                }
+            }
+            GameFamily::Q3 => match wave {
+                1 => &["bot_sarge", "bot_grunt", "bot_visor"],
+                2 => &["bot_visor", "bot_major", "bot_anarki", "bot_slash"],
+                _ => &["bot_major", "bot_anarki", "bot_uriel", "bot_xaero"],
             },
-            GameFamily::Q2 => match wave {
-                1 => &["monster_soldier_light", "monster_soldier"],
-                2 => &["monster_soldier_ss", "monster_infantry"],
-                3 | 4 => &["monster_gunner", "monster_berserk", "monster_chick"],
-                _ => &["monster_gladiator", "monster_tank"],
-            },
-            GameFamily::Q3 => &["bot_sarge", "bot_visor", "bot_grunt"],
         };
         let mut points = self.horde_spawn_points.clone();
+        if points.is_empty() && !self.dm_spawns.is_empty() {
+            for &(sp, _) in &self.dm_spawns {
+                let dx = sp[0] - self.spawn_origin[0];
+                let dy = sp[1] - self.spawn_origin[1];
+                if dx * dx + dy * dy >= 64.0 * 64.0 {
+                    points.push(sp);
+                }
+            }
+            if points.is_empty() {
+                points.extend(self.dm_spawns.iter().map(|&(sp, _)| sp));
+            }
+        }
         if points.is_empty() {
             for k in 0..4 {
                 let ang = (k as f32) * std::f32::consts::FRAC_PI_2;
@@ -24969,8 +25323,19 @@ impl LevelGameplay {
                 None,
             ) {
                 enemy.actor_slot = 10 + self.enemies.len();
+                // Horde enemies must NOT be infinite-respawn DM bots so clearing a wave advances cleanly!
+                enemy.is_bot = false;
                 enemy.alerted = true;
                 enemy.anim_state = EnemyAnimState::Run;
+                let rules = self.title_preset.rules;
+                Self::apply_enemy_edition_rules(
+                    &mut enemy,
+                    self.enemy_family,
+                    rules.rerelease_features,
+                    self.is_n64_map,
+                    self.skill,
+                    &rules,
+                );
                 self.enemies.push(enemy);
                 spawned += 1;
             }
@@ -25251,7 +25616,7 @@ impl LevelGameplay {
             self.push_caption("[Player died]", 2.5);
             self.health = if self.char_family == GameFamily::Q3 {
                 125
-            } else if self.skill >= 3 {
+            } else if self.skill >= 3 && self.mode != "deathmatch" {
                 self.title_preset.rules.nightmare_hp_cap.unwrap_or(100)
             } else {
                 100
@@ -28095,27 +28460,55 @@ fn monster_sounds(family: GameFamily, classname: &str) -> MonsterSoundSet {
                 death: "soldier/soldeth1.wav",
             },
         },
-        GameFamily::Q3 => match classname {
-            "bot_visor" => MonsterSoundSet {
+        GameFamily::Q3 => match q3_bot_character_for_classname(classname) {
+            "visor" => MonsterSoundSet {
                 sight: "sound/player/visor/taunt.wav",
                 idle: "",
                 attack: "sound/weapons/machinegun/machgf1b.wav",
                 pain: "sound/player/visor/pain50_1.wav",
                 death: "sound/player/visor/death1.wav",
             },
-            "bot_grunt" => MonsterSoundSet {
+            "grunt" => MonsterSoundSet {
                 sight: "sound/player/grunt/taunt.wav",
                 idle: "",
                 attack: "sound/weapons/rocket/rocklf1a.wav",
                 pain: "sound/player/grunt/pain50_1.wav",
                 death: "sound/player/grunt/death1.wav",
             },
-            "bot_major" => MonsterSoundSet {
+            "major" => MonsterSoundSet {
                 sight: "sound/player/major/taunt.wav",
                 idle: "",
                 attack: "sound/weapons/machinegun/machgf1b.wav",
                 pain: "sound/player/major/pain50_1.wav",
                 death: "sound/player/major/death1.wav",
+            },
+            "anarki" => MonsterSoundSet {
+                sight: "sound/player/anarki/taunt.wav",
+                idle: "",
+                attack: "sound/weapons/plasma/hyprbf1a.wav",
+                pain: "sound/player/anarki/pain50_1.wav",
+                death: "sound/player/anarki/death1.wav",
+            },
+            "slash" => MonsterSoundSet {
+                sight: "sound/player/slash/taunt.wav",
+                idle: "",
+                attack: "sound/weapons/plasma/hyprbf1a.wav",
+                pain: "sound/player/slash/pain50_1.wav",
+                death: "sound/player/slash/death1.wav",
+            },
+            "uriel" => MonsterSoundSet {
+                sight: "sound/player/uriel/taunt.wav",
+                idle: "",
+                attack: "sound/weapons/railgun/railgf1a.wav",
+                pain: "sound/player/uriel/pain50_1.wav",
+                death: "sound/player/uriel/death1.wav",
+            },
+            "xaero" => MonsterSoundSet {
+                sight: "sound/player/xaero/taunt.wav",
+                idle: "",
+                attack: "sound/weapons/railgun/railgf1a.wav",
+                pain: "sound/player/xaero/pain50_1.wav",
+                death: "sound/player/xaero/death1.wav",
             },
             _ => MonsterSoundSet {
                 sight: "sound/player/sarge/taunt.wav",
@@ -28125,6 +28518,48 @@ fn monster_sounds(family: GameFamily, classname: &str) -> MonsterSoundSet {
                 death: "sound/player/sarge/death1.wav",
             },
         },
+    }
+}
+
+fn q3_bot_character_for_classname(classname: &str) -> &str {
+    if let Some(bot_char) = classname.strip_prefix("bot_") {
+        return if bot_char.is_empty() {
+            "sarge"
+        } else {
+            bot_char
+        };
+    }
+    match classname {
+        "monster_army" | "monster_soldier_light" => "sarge",
+        "monster_dog" | "monster_demodog" | "monster_fish" | "monster_soldier"
+        | "monster_soldier_ss" | "monster_parasite" | "monster_flyer" | "monster_stalker"
+        | "monster_gekk" => "grunt",
+        "monster_knight"
+        | "monster_ranged_knight"
+        | "monster_zombie"
+        | "monster_mummy"
+        | "monster_gremlin"
+        | "monster_soldier_ripper"
+        | "monster_soldier_lasergun" => "anarki",
+        "monster_enforcer"
+        | "monster_wizard"
+        | "monster_infantry"
+        | "monster_hover"
+        | "monster_daedalus"
+        | "monster_soldier_hypergun" => "slash",
+        "monster_ogre" | "monster_demon1" | "monster_scourge" | "monster_gunner"
+        | "monster_berserk" | "monster_mutant" | "monster_medic" => "visor",
+        "monster_hell_knight"
+        | "monster_boss_ogre"
+        | "monster_wrath"
+        | "monster_guncmdr"
+        | "monster_chick"
+        | "monster_chick_heat"
+        | "monster_brain"
+        | "monster_medic_commander" => "major",
+        "monster_shalrath" | "monster_tarbaby" | "monster_gladiator" | "monster_gladb"
+        | "monster_arachnid" => "uriel",
+        _ => "xaero",
     }
 }
 
@@ -28162,8 +28597,18 @@ pub fn resolve_cross_game_monster_classname(
         return (classname.to_string(), enemy_family);
     }
     if enemy_family == GameFamily::Q3 {
+        if matches!(
+            classname,
+            "monster_oldone"
+                | "monster_boss"
+                | "monster_boss3_stand"
+                | "misc_insane"
+                | "monster_decoy"
+        ) {
+            return (classname.to_string(), map_family);
+        }
         return if classname.starts_with("monster_") {
-            ("bot_sarge".to_string(), GameFamily::Q3)
+            (classname.to_string(), GameFamily::Q3)
         } else {
             (classname.to_string(), map_family)
         };
@@ -29384,6 +29829,47 @@ fn classify_enemy(
                 bot.max_health = 100;
                 bot.is_bot = true;
                 bot.bot_ammo[AmmoPool::Q3Machinegun.index()] = 100;
+                Some(bot)
+            } else if classname.starts_with("monster_") {
+                // Q3 Arena Bots replacing Q1/Q2 singleplayer `monster_*` placements:
+                // scale HP (`100..200`) and weapon loadout by monster tier, with `is_bot: false`
+                // so cleared campaign/Horde bots never infinitely respawn!
+                let bot_name = q3_bot_character_for_classname(classname);
+                let (hp, active_slot, extra_weapons) = match bot_name {
+                    "sarge" => (100, 1usize, 0u32),
+                    "grunt" => (110, 2usize, 1u32 << 2),
+                    "anarki" | "slash" => (125, 7usize, (1u32 << 2) | (1u32 << 7)),
+                    "visor" | "major" => (150, 4usize, (1u32 << 2) | (1u32 << 3) | (1u32 << 4)),
+                    _ => (
+                        200,
+                        6usize,
+                        (1u32 << 4) | (1u32 << 5) | (1u32 << 6) | (1u32 << 7),
+                    ),
+                };
+                let mut bot = make(
+                    "models/players/sarge/lower.md3",
+                    hp,
+                    320.0,
+                    7,
+                    EnemyAttackStyle::Q3Bot,
+                    [-15.0, -15.0, -24.0],
+                    [15.0, 15.0, 32.0],
+                    false,
+                    false,
+                );
+                bot.model = format!("models/players/{bot_name}/lower.md3");
+                bot.max_health = hp;
+                bot.is_bot = false;
+                bot.yaw_speed = 320.0;
+                bot.bot_weapons = (1u32 << 0) | (1u32 << 1) | extra_weapons;
+                bot.bot_active_weapon = active_slot;
+                bot.bot_ammo[AmmoPool::Q3Machinegun.index()] = 100;
+                bot.bot_ammo[AmmoPool::Q3Shotgun.index()] = 25;
+                bot.bot_ammo[AmmoPool::Q3Grenades.index()] = 15;
+                bot.bot_ammo[AmmoPool::Q3Rockets.index()] = 20;
+                bot.bot_ammo[AmmoPool::Q3Lightning.index()] = 100;
+                bot.bot_ammo[AmmoPool::Q3Railgun.index()] = 15;
+                bot.bot_ammo[AmmoPool::Q3Plasma.index()] = 100;
                 Some(bot)
             } else {
                 None
@@ -31852,7 +32338,7 @@ mod tests {
             "q2-classic-baseq2",
             GameFamily::Q2,
             &[],
-            "deathmatch",
+            "singleplayer",
             1,
             ([0.0, 0.0, 24.0], 0.0),
         );
@@ -31862,7 +32348,29 @@ mod tests {
                     .enemies
                     .iter()
                     .all(|e| e.model.ends_with(".md2") && !e.is_bot),
-            "Q3 map x Q2 enemies must spawn real Q2 .md2 monsters, not Q3 bots"
+            "Q3 map x Q2 singleplayer enemies must spawn real Q2 .md2 monsters, not Q3 bots"
+        );
+        let q3_q2_dm = LevelGameplay::from_decoded_mixed_full(
+            &dm_world,
+            GameFamily::Q3,
+            GameFamily::Q2,
+            "q2-classic-baseq2",
+            &HashMap::new(),
+            GameFamily::Q2,
+            "q2-classic-baseq2",
+            GameFamily::Q2,
+            &[],
+            "deathmatch",
+            1,
+            ([0.0, 0.0, 24.0], 0.0),
+        );
+        assert!(
+            !q3_q2_dm.enemies.is_empty()
+                && q3_q2_dm
+                    .enemies
+                    .iter()
+                    .all(|e| e.model == "players/male/tris.md2" && e.is_bot),
+            "Q2 deathmatch must spawn active players/male/tris.md2 bots"
         );
 
         // 4. LMCTF flag parsing (`info_flag_red` / `info_flag_blue`) & `set_match_rules("lmctf")`.
