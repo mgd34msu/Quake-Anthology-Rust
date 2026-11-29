@@ -235,9 +235,9 @@ pub fn prompt_cache_key(model: &str) -> String {
 
 /// Production Codex responses endpoint (`llm/codex.ts`).
 pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
-/// Production Codex models endpoint (`llm/models.ts`, Codex 0.162.1 compat).
+/// Production Codex models endpoint (`llm/models.ts`, Codex 0.171.0 compat).
 pub const CODEX_MODELS_URL: &str =
-    "https://chatgpt.com/backend-api/codex/models?client_version=0.162.1";
+    "https://chatgpt.com/backend-api/codex/models?client_version=0.171.0";
 /// Production OpenAI models base (`llm/models.ts`).
 pub const OPENAI_MODELS_BASE: &str = "https://api.openai.com/v1";
 /// `modelJson` size cap (`llm/models.ts`).

@@ -16,7 +16,10 @@ use quake_audio::engine::{
     SoundOrigin, UnifiedAudio, UnifiedAudioOptions,
 };
 use quake_audio::geometry::{geometry_transmission, AudioGeometryHit};
-use quake_audio::music::{BoxStream, MusicPlayer, MusicVolumeMode, PcmStream, SharedStream};
+use quake_audio::music::{
+    remap_q2_music_track, BoxStream, MusicPlayer, MusicVolumeMode, PcmStream, Q2SoundtrackProfile,
+    SharedStream,
+};
 use quake_audio::output::{AudioOutputFormat, EncodedPcm, DEFAULT_AUDIO_OUTPUT_FORMAT};
 use quake_audio::realtime::{
     geometry_occlusion_lpf, probe_acoustic_environment, spsc_channel, AcousticEnvironment,
@@ -334,10 +337,249 @@ pub struct LiveAudioHost {
     pub allow_hardware: bool,
     pub hardware_active: bool,
     pub active_music_track: Option<String>,
-    /// Opt-in flag allowing Classic editions to fall back to Rerelease `.ogg` music tracks.
-    /// Defaults to `false` so Classic Q1/QW/Q2/Q3 never bleed Rerelease music unexpectedly.
+    /// Allow Classic editions and add-ons to borrow paired Rerelease `.ogg` soundtracks
+    /// whenever the active pack has no local music files (defaults to `true`, matching TS
+    /// Anthology behavior; can be disabled via `Soundtrack source = Current pack only`).
     pub allow_rerelease_music_fallback: bool,
     last_music_key: Option<String>,
+    music_user_paused: bool,
+    music_menu_paused: bool,
+    active_music_product: Option<String>,
+    active_music_path: Option<String>,
+    active_music_looping: bool,
+    shuffle_bag: Vec<(String, String)>,
+    shuffle_rng: u64,
+    last_track_token: Option<String>,
+}
+
+/// Live preferences passed into [`LiveAudioHost`] for cross-game music playback.
+#[derive(Clone, Debug)]
+pub struct MusicPlaybackPrefs<'a> {
+    /// `"map"` | `"shuffle"` | `"loop"` | `"off"`
+    pub playback_mode: &'a str,
+    /// `"auto"` (match active game/missionpack) | `"strict"` (active pack only) | product id
+    pub soundtrack_source: &'a str,
+    /// `"auto"` | `"<product>|<path>"` | `"music/..."`
+    pub selected_track: &'a str,
+    /// `"auto"` | `"anthology"` | `"0"` | `"<product>|<path>"`
+    pub menu_track: &'a str,
+    /// Pause background music whenever the game is paused in the Esc menu.
+    pub pause_on_menu: bool,
+}
+
+/// Discovered soundtrack source option for the Music settings menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundtrackBank {
+    pub id: String,
+    pub label: String,
+    pub track_count: usize,
+}
+
+/// Discovered playable track entry (`id = "<product>|<path>"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MusicTrackOption {
+    pub id: String,
+    pub label: String,
+}
+
+fn product_family(product: &str) -> GameFamily {
+    if product.starts_with("q2-") {
+        GameFamily::Q2
+    } else if product.starts_with("q3-") {
+        GameFamily::Q3
+    } else {
+        GameFamily::Q1
+    }
+}
+
+/// Human-friendly soundtrack name for a catalog product ID.
+pub fn soundtrack_display_name(product: &str) -> String {
+    match product {
+        "q1-classic-id1" | "q1-rerelease-id1" => "Quake".to_string(),
+        "q1-classic-hipnotic" | "q1-rerelease-hipnotic" => "Quake: Scourge of Armagon".to_string(),
+        "q1-classic-rogue" | "q1-rerelease-rogue" => "Quake: Dissolution of Eternity".to_string(),
+        "q1-rerelease-dopa" => "Quake: Dimension of the Past".to_string(),
+        "q1-rerelease-mg1" => "Quake: Dimension of the Past".to_string(),
+        "q1-rerelease-mg3" => "Quake: Dimension of the Machine".to_string(),
+        "q2-classic-baseq2" | "q2-rerelease-baseq2" => "Quake II".to_string(),
+        "q2-classic-xatrix" | "q2-rerelease-xatrix" => "Quake II: The Reckoning".to_string(),
+        "q2-classic-rogue" | "q2-rerelease-rogue" => "Quake II: Ground Zero".to_string(),
+        "q2-rerelease-mg2" => "Quake II: Call of the Machine".to_string(),
+        "q2-rerelease-n64" => "Quake II 64".to_string(),
+        "q3-baseq3" => "Quake III Arena".to_string(),
+        "q3-missionpack" => "Quake III: Team Arena".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_playable_music_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    (lower.ends_with(".ogg") || lower.ends_with(".wav")) && lower.starts_with("music/")
+}
+
+fn clean_track_filename(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.to_string()
+}
+
+fn is_installed_product(cat: &SyncInstalledCatalog, product_id: &str) -> bool {
+    cat.products.iter().any(|p| {
+        p.expectation_id == product_id
+            && matches!(
+                p.availability,
+                quake_content::catalog_index::SyncAvailability::Installed
+            )
+    })
+}
+
+fn list_product_music_files(cat: &SyncInstalledCatalog, product_id: &str) -> Vec<String> {
+    let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, product_id) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = reader
+        .list("music/")
+        .into_iter()
+        .filter(|p| is_playable_music_path(p))
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Discover all installed soundtrack banks that actually have playable music files.
+pub fn discover_soundtrack_banks(catalog: Option<&SyncInstalledCatalog>) -> Vec<SoundtrackBank> {
+    let Some(cat) = catalog else {
+        return Vec::new();
+    };
+    const CANONICAL_ORDER: &[&str] = &[
+        "q1-rerelease-id1",
+        "q1-classic-id1",
+        "q1-rerelease-hipnotic",
+        "q1-classic-hipnotic",
+        "q1-rerelease-rogue",
+        "q1-classic-rogue",
+        "q1-rerelease-mg3",
+        "q2-rerelease-baseq2",
+        "q2-classic-baseq2",
+        "q3-baseq3",
+        "q3-missionpack",
+    ];
+    let mut banks: Vec<SoundtrackBank> = Vec::new();
+    let mut seen_labels: Vec<String> = Vec::new();
+    for &prod_id in CANONICAL_ORDER {
+        if !is_installed_product(cat, prod_id) {
+            continue;
+        }
+        let label = soundtrack_display_name(prod_id);
+        if seen_labels.iter().any(|l| l == &label) {
+            continue;
+        }
+        let tracks = list_product_music_files(cat, prod_id);
+        if !tracks.is_empty() {
+            seen_labels.push(label.clone());
+            banks.push(SoundtrackBank {
+                id: prod_id.to_string(),
+                label,
+                track_count: tracks.len(),
+            });
+        }
+    }
+    // Also surface any installed custom add-on that ships its own `music/` tracks!
+    for prod in &cat.products {
+        if !matches!(
+            prod.availability,
+            quake_content::catalog_index::SyncAvailability::Installed
+        ) {
+            continue;
+        }
+        if !prod.expectation_id.contains("addon") {
+            continue;
+        }
+        let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, &prod.expectation_id) else {
+            continue;
+        };
+        // Only include add-ons with their own loose/archive music files (check first chain entry).
+        let tracks: Vec<String> = reader
+            .list("music/")
+            .into_iter()
+            .filter(|p| is_playable_music_path(p))
+            .collect();
+        if !tracks.is_empty() && !banks.iter().any(|b| b.id == prod.expectation_id) {
+            banks.push(SoundtrackBank {
+                id: prod.expectation_id.clone(),
+                label: prod.expectation_id.clone(),
+                track_count: tracks.len(),
+            });
+        }
+    }
+    banks
+}
+
+/// Ordered product chain to search for music given the active game/missionpack and soundtrack source.
+fn resolve_soundtrack_chain(
+    active_product: &str,
+    soundtrack_source: &str,
+    allow_fallback: bool,
+) -> Vec<String> {
+    let src = soundtrack_source.trim();
+    if !src.is_empty() && src != "auto" && src != "strict" {
+        return vec![src.to_string()];
+    }
+    let strict = src == "strict" || !allow_fallback;
+    let mut chain: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, id: &str| {
+        if !id.is_empty() && !list.iter().any(|existing| existing == id) {
+            list.push(id.to_string());
+        }
+    };
+    push_unique(&mut chain, active_product);
+    if !strict {
+        for alt in alternate_music_products(active_product) {
+            push_unique(&mut chain, alt);
+        }
+    }
+    chain
+}
+
+/// Discover playable tracks for the currently selected soundtrack source and active game.
+pub fn discover_tracks_for_source(
+    catalog: Option<&SyncInstalledCatalog>,
+    active_product: &str,
+    soundtrack_source: &str,
+) -> Vec<MusicTrackOption> {
+    let Some(cat) = catalog else {
+        return Vec::new();
+    };
+    let chain = resolve_soundtrack_chain(active_product, soundtrack_source, true);
+    let mut out: Vec<MusicTrackOption> = Vec::new();
+    let mut seen_paths: Vec<String> = Vec::new();
+    for prod_id in chain {
+        if !is_installed_product(cat, &prod_id) {
+            continue;
+        }
+        let bank_name = soundtrack_display_name(&prod_id);
+        let tracks = list_product_music_files(cat, &prod_id);
+        if tracks.is_empty() {
+            continue;
+        }
+        for path in tracks {
+            let lower = path.to_ascii_lowercase();
+            if seen_paths.iter().any(|s| s == &lower) {
+                continue;
+            }
+            seen_paths.push(lower);
+            out.push(MusicTrackOption {
+                id: format!("{prod_id}|{path}"),
+                label: format!("{} - {}", bank_name, clean_track_filename(&path)),
+            });
+        }
+        // Once the highest-priority soundtrack bank with tracks is found for `"auto"`,
+        // don't mix unrelated fallback banks into the primary track picker.
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
 }
 
 fn family_to_sound_family(family: GameFamily) -> SoundFamily {
@@ -371,41 +613,45 @@ fn open_music_stream_from_bytes(
     Ok(Box::new(MemoryPcmStream::new(pcm)))
 }
 
-/// Xatrix remastered soundtrack remap (`remapQ2MusicTrack` in TS `audio/music.ts`).
+/// Xatrix / Rogue remastered soundtrack remap (`remapQ2MusicTrack` in `quake-audio`).
 fn remap_q2_track(track: i64, remastered: bool, campaign: &str) -> i64 {
-    const XATRIX_TRACKS: [i64; 10] = [2, 3, 5, 7, 9, 11, 13, 15, 17, 19];
-    if !remastered || !(2..=11).contains(&track) {
-        return track;
-    }
-    if campaign == "rogue" {
-        return track + 10;
-    }
-    if campaign == "xatrix" {
-        if let Some(&mapped) = XATRIX_TRACKS.get((track - 2) as usize) {
-            return mapped;
+    let profile = if remastered {
+        Q2SoundtrackProfile::Remastered {
+            campaign: campaign.to_string(),
         }
-    }
-    track
+    } else {
+        Q2SoundtrackProfile::Disc
+    };
+    remap_q2_music_track(track, &profile).unwrap_or(track)
 }
 
-fn is_classic_edition_product(product: &str) -> bool {
-    product.starts_with("q1-classic")
-        || product.starts_with("q2-classic")
-        || product == "qw"
-        || product.starts_with("q3-")
-}
-
-fn alternate_music_product(product: &str) -> Option<&'static str> {
+fn alternate_music_products(product: &str) -> &'static [&'static str] {
     match product {
-        "q1-classic-id1" => Some("q1-rerelease-id1"),
-        "q1-rerelease-id1" => Some("q1-classic-id1"),
-        "q1-classic-hipnotic" => Some("q1-rerelease-hipnotic"),
-        "q1-rerelease-hipnotic" => Some("q1-classic-hipnotic"),
-        "q1-classic-rogue" => Some("q1-rerelease-rogue"),
-        "q1-rerelease-rogue" => Some("q1-classic-rogue"),
-        p if p.starts_with("q2-classic-") => Some("q2-rerelease-baseq2"),
-        _ => None,
+        "q1-classic-id1" => &["q1-rerelease-id1"],
+        "q1-rerelease-id1" => &["q1-classic-id1"],
+        "q1-classic-hipnotic" => &["q1-rerelease-hipnotic", "q1-rerelease-id1"],
+        "q1-rerelease-hipnotic" => &["q1-classic-hipnotic", "q1-rerelease-id1"],
+        "q1-classic-rogue" => &["q1-rerelease-rogue", "q1-rerelease-id1"],
+        "q1-rerelease-rogue" => &["q1-classic-rogue", "q1-rerelease-id1"],
+        "q1-rerelease-dopa" | "q1-rerelease-mg1" | "q1-rerelease-ctf" | "q1-rerelease-mg3" => {
+            &["q1-rerelease-id1"]
+        }
+        "qw" => &["q1-rerelease-id1"],
+        p if p.starts_with("q1-") => &["q1-rerelease-id1"],
+        p if p.starts_with("q2-") => &["q2-rerelease-baseq2"],
+        "q3-missionpack" => &["q3-baseq3"],
+        p if p.starts_with("q3-") => &["q3-baseq3"],
+        _ => &["q1-rerelease-id1", "q2-rerelease-baseq2", "q3-baseq3"],
     }
+}
+
+fn stable_hash(text: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h as usize
 }
 
 impl LiveAudioHost {
@@ -545,8 +791,20 @@ impl LiveAudioHost {
             allow_hardware: interactive,
             hardware_active: factory.opened_hardware,
             active_music_track: None,
-            allow_rerelease_music_fallback: false,
+            allow_rerelease_music_fallback: true,
             last_music_key: None,
+            music_user_paused: false,
+            music_menu_paused: false,
+            active_music_product: None,
+            active_music_path: None,
+            active_music_looping: true,
+            shuffle_bag: Vec::new(),
+            shuffle_rng: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x517c_c1b7_2722_0a95)
+                | 1,
+            last_track_token: None,
         };
         host.sync_realtime_dsp_state();
         host
@@ -834,15 +1092,75 @@ impl LiveAudioHost {
     pub fn stop_music(&mut self) {
         self.engine.stop_music("world");
         self.active_music_track = None;
+        self.active_music_product = None;
+        self.active_music_path = None;
         self.last_music_key = None;
     }
 
-    fn attach_looping_music(
+    fn apply_music_pause_state(&mut self) {
+        let paused = self.music_user_paused || self.music_menu_paused;
+        self.engine.set_music_paused("world", paused);
+    }
+
+    /// Sync automatic pause-when-menu-open state without overriding explicit user pause.
+    pub fn sync_music_pause(&mut self, game_paused: bool, pause_on_menu: bool) {
+        let want_menu_pause = game_paused && pause_on_menu;
+        if self.music_menu_paused != want_menu_pause {
+            self.music_menu_paused = want_menu_pause;
+            self.apply_music_pause_state();
+        }
+    }
+
+    /// Toggle user-requested Play / Pause for background music. Returns new paused state.
+    pub fn toggle_music_pause(&mut self) -> bool {
+        self.music_user_paused = !self.music_user_paused;
+        self.apply_music_pause_state();
+        self.music_user_paused
+    }
+
+    /// Whether music is currently paused by the user.
+    pub fn is_music_user_paused(&self) -> bool {
+        self.music_user_paused
+    }
+
+    /// Human-readable "Now playing" string for the Music menu and console.
+    pub fn now_playing_label(&self) -> String {
+        let (Some(prod), Some(path)) = (
+            self.active_music_product.as_deref(),
+            self.active_music_path.as_deref(),
+        ) else {
+            return "Stopped".to_string();
+        };
+        let bank = soundtrack_display_name(prod);
+        let file = clean_track_filename(path);
+        if self.music_user_paused {
+            format!("{bank} - {file} (Paused)")
+        } else {
+            format!("{bank} - {file}")
+        }
+    }
+
+    fn next_shuffle_u64(&mut self) -> u64 {
+        let mut x = self.shuffle_rng;
+        if x == 0 {
+            x = 0x9e37_79b9_7f4a_7c15;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.shuffle_rng = x;
+        x
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_music_stream(
         &mut self,
         stream: BoxStream,
         loop_stream: Option<BoxStream>,
+        loop_self: bool,
         family: GameFamily,
-        label: String,
+        prod_id: &str,
+        path: &str,
         key: &str,
     ) -> bool {
         let mut player = MusicPlayer::new(
@@ -851,21 +1169,30 @@ impl LiveAudioHost {
             MusicVolumeMode::Immediate,
         );
         let _ = player.set_volume(self.music_volume);
+        let has_loop = loop_self || loop_stream.is_some();
         if let Some(lp) = loop_stream {
             player.start(stream, Some(lp));
-        } else {
+        } else if loop_self {
             let shared = SharedStream(Rc::new(RefCell::new(stream)));
             let intro: BoxStream = Box::new(shared.clone());
             let lp: BoxStream = Box::new(shared);
             player.start(intro, Some(lp));
+        } else {
+            player.start(stream, None);
         }
+        player.paused = self.music_user_paused || self.music_menu_paused;
         let target = AudioStreamTarget {
             id: "world".to_string(),
             audience: AudioAudience::World,
             gain: 1.0,
         };
         if self.engine.attach_music(target, player).is_ok() {
+            let label = format!("{prod_id}:{path}");
             self.active_music_track = Some(label);
+            self.active_music_product = Some(prod_id.to_string());
+            self.active_music_path = Some(path.to_string());
+            self.active_music_looping = has_loop;
+            self.last_track_token = Some(format!("{prod_id}|{path}"));
             self.last_music_key = Some(key.to_string());
             true
         } else {
@@ -873,37 +1200,157 @@ impl LiveAudioHost {
         }
     }
 
-    /// Start startup/menu music matching `quake-anthology-ts` (`startup.ts:530-564` & `startup-audio.ts:107-141`):
-    /// - When `allow_rerelease_music_fallback` is true (Anthology launcher default) and
-    ///   `q2-rerelease-baseq2` is installed, `music/track77` leads the auto menu candidate list.
-    /// - Otherwise falls back to the selected product's `music/track02` / `music/02` (Q1/Q2) or
-    ///   `music/fla22k_02` / `music/sonic5` (Q3), plus paired soundtrack fallback (`audio/music.ts`).
-    pub fn start_menu_music(
+    fn play_explicit_file(
+        &mut self,
+        cat: &SyncInstalledCatalog,
+        prod_id: &str,
+        path: &str,
+        loop_self: bool,
+        key: &str,
+    ) -> bool {
+        let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, prod_id) else {
+            return false;
+        };
+        let fam = product_family(prod_id);
+        let Ok(Some(asset)) = reader.read(path) else {
+            return false;
+        };
+        if asset.bytes.is_empty() {
+            return false;
+        }
+        let Ok(stream) = open_music_stream_from_bytes(asset.bytes, path, fam) else {
+            return false;
+        };
+        self.attach_music_stream(stream, None, loop_self, fam, prod_id, path, key)
+    }
+
+    fn collect_playlist_tracks(
+        &self,
+        cat: &SyncInstalledCatalog,
+        active_product: &str,
+        soundtrack_source: &str,
+    ) -> Vec<(String, String)> {
+        let chain = resolve_soundtrack_chain(
+            active_product,
+            soundtrack_source,
+            self.allow_rerelease_music_fallback,
+        );
+        let mut tracks = Vec::new();
+        for prod_id in chain {
+            if !is_installed_product(cat, &prod_id) {
+                continue;
+            }
+            let files = list_product_music_files(cat, &prod_id);
+            if !files.is_empty() {
+                for f in files {
+                    tracks.push((prod_id.clone(), f));
+                }
+                break;
+            }
+        }
+        tracks
+    }
+
+    fn refill_shuffle_bag(&mut self, available: &[(String, String)]) {
+        self.shuffle_bag = available.to_vec();
+        let n = self.shuffle_bag.len();
+        if n <= 1 {
+            return;
+        }
+        for i in (1..n).rev() {
+            let j = (self.next_shuffle_u64() as usize) % (i + 1);
+            self.shuffle_bag.swap(i, j);
+        }
+        // Avoid repeating the just-played track immediately across bag boundaries.
+        if let Some(last) = &self.last_track_token {
+            if let Some((prod, path)) = self.shuffle_bag.last() {
+                if format!("{prod}|{path}") == *last {
+                    self.shuffle_bag.swap(0, n - 1);
+                }
+            }
+        }
+    }
+
+    fn play_next_shuffled_track(
+        &mut self,
+        cat: &SyncInstalledCatalog,
+        available: &[(String, String)],
+        key: &str,
+    ) -> bool {
+        if available.is_empty() {
+            return false;
+        }
+        if self.shuffle_bag.is_empty()
+            || !self
+                .shuffle_bag
+                .iter()
+                .all(|t| available.iter().any(|a| a == t))
+        {
+            self.refill_shuffle_bag(available);
+        }
+        while let Some((prod_id, path)) = self.shuffle_bag.pop() {
+            if self.play_explicit_file(cat, &prod_id, &path, false, key) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Skip immediately to the next track in the active soundtrack (shuffled or sequential).
+    pub fn next_track(
         &mut self,
         catalog: Option<&SyncInstalledCatalog>,
         active_product: &str,
-        menu_track: &str,
-    ) {
+        prefs: &MusicPlaybackPrefs<'_>,
+    ) -> bool {
+        let Some(cat) = catalog else {
+            return false;
+        };
+        let available = self.collect_playlist_tracks(cat, active_product, prefs.soundtrack_source);
+        if available.is_empty() {
+            return false;
+        }
+        let is_shuffle = prefs.playback_mode == "shuffle";
         let key = format!(
-            "menu:{active_product}:{menu_track}:{}",
+            "manual-skip:{active_product}:{}:{}",
+            prefs.soundtrack_source, prefs.playback_mode
+        );
+        self.music_user_paused = false;
+        if is_shuffle {
+            return self.play_next_shuffled_track(cat, &available, &key);
+        }
+        let current_idx = self.last_track_token.as_deref().and_then(|tok| {
+            available
+                .iter()
+                .position(|(p, f)| format!("{p}|{f}") == tok)
+        });
+        let start_idx = current_idx.map(|i| (i + 1) % available.len()).unwrap_or(0);
+        for offset in 0..available.len() {
+            let (prod_id, path) = &available[(start_idx + offset) % available.len()];
+            if self.play_explicit_file(cat, prod_id, path, true, &key) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Start or maintain startup/menu music honoring soundtrack source and menu track prefs.
+    pub fn start_menu_music_with_prefs(
+        &mut self,
+        catalog: Option<&SyncInstalledCatalog>,
+        active_product: &str,
+        prefs: &MusicPlaybackPrefs<'_>,
+    ) {
+        let trimmed = prefs.menu_track.trim();
+        let src_pref = prefs.soundtrack_source.trim();
+        let key = format!(
+            "menu:{active_product}:{src_pref}:{trimmed}:{}",
             self.allow_rerelease_music_fallback
         );
         if self.last_music_key.as_deref() == Some(key.as_str()) {
             return;
         }
-        let trimmed = menu_track.trim();
         if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
-            self.stop_music();
-            self.last_music_key = Some(key);
-            return;
-        }
-        let is_auto = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto");
-        if is_auto
-            && !self.allow_rerelease_music_fallback
-            && (active_product.starts_with("q1-classic")
-                || active_product.starts_with("q2-classic")
-                || active_product == "qw")
-        {
             self.stop_music();
             self.last_music_key = Some(key);
             return;
@@ -912,60 +1359,90 @@ impl LiveAudioHost {
             return;
         };
 
-        let mut sources: Vec<(&str, GameFamily, Vec<String>)> = Vec::new();
-        let active_fam = if active_product.starts_with("q2-") {
-            GameFamily::Q2
-        } else if active_product.starts_with("q3-") {
-            GameFamily::Q3
-        } else {
-            GameFamily::Q1
-        };
-
-        let allow_q2r_theme =
-            active_product.starts_with("q2-rerelease") || self.allow_rerelease_music_fallback;
-        if allow_q2r_theme
-            && cat.products.iter().any(|p| {
-                p.expectation_id == "q2-rerelease-baseq2"
-                    && matches!(
-                        p.availability,
-                        quake_content::catalog_index::SyncAvailability::Installed
-                    )
-            })
-        {
-            sources.push((
-                "q2-rerelease-baseq2",
-                GameFamily::Q2,
-                vec!["music/track77".to_string()],
-            ));
-        }
-
-        if !active_product.is_empty() {
-            let fallback_names = match active_fam {
-                GameFamily::Q1 => vec!["music/track02".to_string(), "music/02".to_string()],
-                GameFamily::Q2 => vec!["music/02".to_string(), "music/track02".to_string()],
-                GameFamily::Q3 => vec!["music/fla22k_02".to_string(), "music/sonic5".to_string()],
-            };
-            sources.push((active_product, active_fam, fallback_names));
-            if self.allow_rerelease_music_fallback {
-                if let Some(alt) = alternate_music_product(active_product) {
-                    sources.push((
-                        alt,
-                        active_fam,
-                        vec!["music/track02".to_string(), "music/02".to_string()],
-                    ));
-                }
+        // Explicit `"<product>|<path>"` track selection from the Music menu picker.
+        if let Some((prod_id, path)) = trimmed.split_once('|') {
+            if self.play_explicit_file(cat, prod_id, path, true, &key) {
+                return;
             }
         }
 
+        let strict = src_pref == "strict" || !self.allow_rerelease_music_fallback;
+        let mut sources: Vec<(String, GameFamily, Vec<String>)> = Vec::new();
+        let push_source =
+            |list: &mut Vec<(String, GameFamily, Vec<String>)>, prod: &str, names: Vec<String>| {
+                if !prod.is_empty() && is_installed_product(cat, prod) {
+                    list.push((prod.to_string(), product_family(prod), names));
+                }
+            };
+
+        if trimmed.eq_ignore_ascii_case("anthology") {
+            push_source(
+                &mut sources,
+                "q2-rerelease-baseq2",
+                vec!["music/track77".to_string(), "music/track02".to_string()],
+            );
+        }
+
+        // If user pinned an explicit soundtrack source, prefer it first on menus too.
+        let effective_prod = if !src_pref.is_empty() && src_pref != "auto" && src_pref != "strict" {
+            src_pref
+        } else {
+            active_product
+        };
+
+        let chain = resolve_soundtrack_chain(effective_prod, src_pref, !strict);
+        for prod_id in chain {
+            let fam = product_family(&prod_id);
+            let names = match fam {
+                GameFamily::Q1 => vec!["music/track02".to_string(), "music/02".to_string()],
+                GameFamily::Q2 => {
+                    if prod_id.contains("rerelease") {
+                        vec![
+                            "music/track77".to_string(),
+                            "music/track02".to_string(),
+                            "music/02".to_string(),
+                        ]
+                    } else {
+                        vec!["music/02".to_string(), "music/track02".to_string()]
+                    }
+                }
+                GameFamily::Q3 => vec!["music/fla22k_02".to_string(), "music/sonic5".to_string()],
+            };
+            push_source(&mut sources, &prod_id, names);
+        }
+
+        // Anthology fallback when active product has no music of its own and not in strict mode.
+        if !strict {
+            push_source(
+                &mut sources,
+                "q2-rerelease-baseq2",
+                vec!["music/track77".to_string(), "music/track02".to_string()],
+            );
+            push_source(
+                &mut sources,
+                "q1-rerelease-id1",
+                vec!["music/track02".to_string()],
+            );
+            push_source(
+                &mut sources,
+                "q3-baseq3",
+                vec!["music/fla22k_02".to_string(), "music/sonic5".to_string()],
+            );
+        }
+
+        let is_auto = trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("auto")
+            || trimmed.eq_ignore_ascii_case("anthology");
         let explicit_num = trimmed
             .parse::<u32>()
             .ok()
             .filter(|&n| (1..=255).contains(&n));
+
         for (prod_id, fam, auto_names) in sources {
-            let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, prod_id) else {
+            let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, &prod_id) else {
                 continue;
             };
-            let names: Vec<String> = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            let names: Vec<String> = if is_auto {
                 auto_names
             } else if let Some(n) = explicit_num {
                 vec![format!("music/{n:02}"), format!("music/track{n:02}")]
@@ -988,8 +1465,9 @@ impl LiveAudioHost {
                             if let Ok(stream) =
                                 open_music_stream_from_bytes(asset.bytes, &path, fam)
                             {
-                                let label = format!("{prod_id}:{path}");
-                                if self.attach_looping_music(stream, None, fam, label, &key) {
+                                if self.attach_music_stream(
+                                    stream, None, true, fam, &prod_id, &path, &key,
+                                ) {
                                     return;
                                 }
                             }
@@ -998,19 +1476,92 @@ impl LiveAudioHost {
                 }
             }
         }
+        self.stop_music();
+        self.last_music_key = Some(key);
     }
 
-    /// Start in-game level soundtrack from worldspawn `sounds` / `music` matching TS
-    /// `ApplicationMusic.play` + `worldMusicTrack` + alternate-edition soundtrack fallback.
+    /// Start or maintain in-game level soundtrack honoring playback mode, soundtrack source,
+    /// track override, and authentic per-game/missionpack worldspawn cues.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_level_music(
+    pub fn start_level_music_with_prefs(
         &mut self,
         catalog: Option<&SyncInstalledCatalog>,
         map_product: &str,
+        map_name: &str,
         family: GameFamily,
         worldspawn_sounds: Option<&str>,
         worldspawn_music: Option<&str>,
+        prefs: &MusicPlaybackPrefs<'_>,
     ) {
+        let mode = prefs.playback_mode.trim();
+        let src_pref = prefs.soundtrack_source.trim();
+        let sel_track = prefs.selected_track.trim();
+
+        if mode.eq_ignore_ascii_case("off") {
+            let key = "level:off".to_string();
+            if self.last_music_key.as_deref() != Some(key.as_str()) {
+                self.stop_music();
+                self.last_music_key = Some(key);
+            }
+            return;
+        }
+
+        let Some(cat) = catalog else {
+            return;
+        };
+
+        // 1. Explicit track selected by the user in the Music menu -> play & loop it everywhere.
+        if !sel_track.is_empty() && !sel_track.eq_ignore_ascii_case("auto") {
+            let key = format!("level:selected:{sel_track}");
+            if self.last_music_key.as_deref() == Some(key.as_str()) {
+                return;
+            }
+            if let Some((prod_id, path)) = sel_track.split_once('|') {
+                if self.play_explicit_file(cat, prod_id, path, true, &key) {
+                    return;
+                }
+            }
+        }
+
+        // 2. Keep current track looping across map transitions if mode == "loop" and already playing.
+        if mode.eq_ignore_ascii_case("loop") && self.engine.music_playing("world") {
+            if !self.active_music_looping {
+                // Upgrade a single-pass shuffled track into a seamless loop of the same track.
+                if let (Some(prod), Some(path)) = (
+                    self.active_music_product.clone(),
+                    self.active_music_path.clone(),
+                ) {
+                    let key = format!("level:loop:{prod}|{path}");
+                    let _ = self.play_explicit_file(cat, &prod, &path, true, &key);
+                }
+            }
+            return;
+        }
+
+        // 3. Cross-game Shuffle mode: play single-pass tracks from the resolved soundtrack bag and
+        //    automatically advance to the next track when the current track finishes!
+        if mode.eq_ignore_ascii_case("shuffle") {
+            let key = format!("level:shuffle:{map_product}:{src_pref}");
+            let same_context = self.last_music_key.as_deref() == Some(key.as_str())
+                || self
+                    .last_music_key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("manual-skip:"));
+            let finished = !self.engine.music_playing("world")
+                || self.engine.music_completed_plays("world") > 0;
+            if same_context && !finished && !self.active_music_looping {
+                return;
+            }
+            let available = self.collect_playlist_tracks(cat, map_product, src_pref);
+            if self.play_next_shuffled_track(cat, &available, &key) {
+                return;
+            }
+            self.stop_music();
+            self.last_music_key = Some(key);
+            return;
+        }
+
+        // 4. Match map / soundtrack source mode (`"map"` or initial track for `"loop"`).
         let is_rerelease = map_product.contains("rerelease");
         let cue = match family {
             GameFamily::Q3 => worldspawn_music.unwrap_or("").trim().to_string(),
@@ -1024,18 +1575,34 @@ impl LiveAudioHost {
             }
             _ => worldspawn_sounds.unwrap_or("").trim().to_string(),
         };
-        let key = format!("level:{map_product}:{cue}");
+        let key = format!("level:{map_product}:{map_name}:{cue}:{src_pref}:{mode}");
         if self.last_music_key.as_deref() == Some(key.as_str()) {
             return;
         }
-        if cue.is_empty() || cue == "0" {
+        // Respect explicit silence (`sounds "0"`) ONLY when matching the active game (`auto`/`strict`).
+        let override_source = !src_pref.is_empty() && src_pref != "auto" && src_pref != "strict";
+        if cue == "0" && !override_source {
             self.stop_music();
             self.last_music_key = Some(key);
             return;
         }
-        let Some(cat) = catalog else {
-            return;
-        };
+
+        // If user pinned a different soundtrack source (e.g., Q2 soundtrack in Q1 or Q1 in Q3),
+        // deterministically pick a matching track from that soundtrack for this map!
+        if override_source {
+            let available = self.collect_playlist_tracks(cat, map_product, src_pref);
+            if !available.is_empty() {
+                let idx = if let Ok(n) = cue.parse::<usize>() {
+                    n.saturating_sub(2) % available.len()
+                } else {
+                    stable_hash(if map_name.is_empty() { &cue } else { map_name }) % available.len()
+                };
+                let (prod_id, path) = &available[idx];
+                if self.play_explicit_file(cat, prod_id, path, true, &key) {
+                    return;
+                }
+            }
+        }
 
         let campaign = quake_content::catalog_products::EXPECTED_PRODUCTS
             .iter()
@@ -1043,21 +1610,15 @@ impl LiveAudioHost {
             .map(|p| p.campaign)
             .unwrap_or("");
 
-        // Build ordered readers: primary product first; only fall back to Rerelease `.ogg`
-        // tracks on Classic editions when explicitly opted in via `allow_rerelease_music_fallback`.
-        let mut prod_chain = vec![map_product];
-        if !is_classic_edition_product(map_product) || self.allow_rerelease_music_fallback {
-            if let Some(alt) = alternate_music_product(map_product) {
-                prod_chain.push(alt);
-            }
-        }
+        let prod_chain =
+            resolve_soundtrack_chain(map_product, src_pref, self.allow_rerelease_music_fallback);
 
         // Q3 `music` field can be `"intro loop"` (two space-separated paths) or a single path.
         let parts: Vec<&str> = cue.split_whitespace().collect();
         if parts.len() == 1 {
             if let Ok(track_num) = parts[0].parse::<i64>() {
                 if (1..=255).contains(&track_num) {
-                    for &prod_id in &prod_chain {
+                    for prod_id in &prod_chain {
                         let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, prod_id) else {
                             continue;
                         };
@@ -1079,10 +1640,9 @@ impl LiveAudioHost {
                                     if let Ok(stream) =
                                         open_music_stream_from_bytes(asset.bytes, path, family)
                                     {
-                                        let label = format!("{prod_id}:{path}");
-                                        if self
-                                            .attach_looping_music(stream, None, family, label, &key)
-                                        {
+                                        if self.attach_music_stream(
+                                            stream, None, true, family, prod_id, path, &key,
+                                        ) {
                                             return;
                                         }
                                     }
@@ -1090,9 +1650,6 @@ impl LiveAudioHost {
                             }
                         }
                     }
-                    self.stop_music();
-                    self.last_music_key = Some(key);
-                    return;
                 }
             }
         }
@@ -1127,21 +1684,50 @@ impl LiveAudioHost {
             None
         };
 
-        for &prod_id in &prod_chain {
-            let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, prod_id) else {
-                continue;
-            };
-            if let Some((intro_stream, intro_path)) = open_cue_file(&reader, parts[0]) {
-                let loop_stream = parts
-                    .get(1)
-                    .and_then(|lp| open_cue_file(&reader, lp))
-                    .map(|(s, _)| s);
-                let label = format!("{prod_id}:{intro_path}");
-                if self.attach_looping_music(intro_stream, loop_stream, family, label, &key) {
+        if !parts.is_empty() {
+            for prod_id in &prod_chain {
+                let Ok(reader) = CatalogSceneAssetReader::from_catalog(cat, prod_id) else {
+                    continue;
+                };
+                if let Some((intro_stream, intro_path)) = open_cue_file(&reader, parts[0]) {
+                    let loop_stream = parts
+                        .get(1)
+                        .and_then(|lp| open_cue_file(&reader, lp))
+                        .map(|(s, _)| s);
+                    if self.attach_music_stream(
+                        intro_stream,
+                        loop_stream,
+                        true,
+                        family,
+                        prod_id,
+                        &intro_path,
+                        &key,
+                    ) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Fallback for maps/add-ons whose worldspawn omitted a track number or referenced a
+        // track index outside the available soundtrack: pick a deterministic track from the bank
+        // unless strict mode is enabled.
+        let strict = src_pref == "strict" || !self.allow_rerelease_music_fallback;
+        if !strict {
+            let available = self.collect_playlist_tracks(cat, map_product, src_pref);
+            if !available.is_empty() {
+                let idx = stable_hash(if map_name.is_empty() {
+                    map_product
+                } else {
+                    map_name
+                }) % available.len();
+                let (prod_id, path) = &available[idx];
+                if self.play_explicit_file(cat, prod_id, path, true, &key) {
                     return;
                 }
             }
         }
+
         self.stop_music();
         self.last_music_key = Some(key);
     }
@@ -1622,17 +2208,84 @@ mod tests {
     fn menu_music_respects_anthology_default_and_strict_classic_opt_out() {
         let mut host = LiveAudioHost::open(false);
         assert!(!host.geometry_occlusion);
-        assert!(!host.allow_rerelease_music_fallback);
-        host.start_menu_music(None, "q1-classic-id1", "0");
+        assert!(host.allow_rerelease_music_fallback);
+        let off_prefs = MusicPlaybackPrefs {
+            playback_mode: "map",
+            soundtrack_source: "auto",
+            selected_track: "auto",
+            menu_track: "0",
+            pause_on_menu: false,
+        };
+        host.start_menu_music_with_prefs(None, "q1-classic-id1", &off_prefs);
         assert!(host.active_music_track.is_none());
 
-        host.start_menu_music(None, "q1-classic-id1", "auto");
+        host.allow_rerelease_music_fallback = false;
+        let strict_prefs = MusicPlaybackPrefs {
+            playback_mode: "map",
+            soundtrack_source: "strict",
+            selected_track: "auto",
+            menu_track: "auto",
+            pause_on_menu: false,
+        };
+        host.start_menu_music_with_prefs(None, "q1-classic-id1", &strict_prefs);
         assert!(host.active_music_track.is_none());
-        host.start_menu_music(None, "q2-classic-baseq2", "auto");
+        host.start_menu_music_with_prefs(None, "q2-classic-baseq2", &strict_prefs);
         assert!(host.active_music_track.is_none());
+        assert!(!host.is_music_user_paused());
+        assert!(host.toggle_music_pause());
+        assert!(host.is_music_user_paused());
+        assert!(!host.toggle_music_pause());
         host.set_volume(0.5);
         assert!((host.volume - 0.5).abs() < 1e-6);
         host.clear_cache();
+        host.close();
+    }
+
+    #[test]
+    fn remap_q2_track_uses_official_xatrix_and_rogue_tables() {
+        assert_eq!(remap_q2_track(2, true, "xatrix"), 9);
+        assert_eq!(remap_q2_track(3, true, "xatrix"), 13);
+        assert_eq!(remap_q2_track(4, true, "xatrix"), 14);
+        assert_eq!(remap_q2_track(2, true, "rogue"), 12);
+        assert_eq!(remap_q2_track(11, true, "rogue"), 21);
+        assert_eq!(remap_q2_track(2, false, "xatrix"), 2);
+    }
+
+    #[test]
+    fn real_steam_ogg_track_decodes_and_mixes_nonzero_pcm() {
+        let path = std::path::Path::new(
+            "/home/buzzkill/.local/share/Steam/steamapps/common/Quake/rerelease/id1/music/track02.ogg",
+        );
+        if !path.is_file() {
+            return;
+        }
+        let bytes = std::fs::read(path).expect("read track02.ogg");
+        let stream = open_music_stream_from_bytes(bytes, "music/track02.ogg", GameFamily::Q1)
+            .expect("NativeVorbisStream should decode track02.ogg");
+        let mut host = LiveAudioHost::open(false);
+        host.set_music_volume(0.5);
+        assert!(host.attach_music_stream(
+            stream,
+            None,
+            true,
+            GameFamily::Q1,
+            "q1-rerelease-id1",
+            "music/track02.ogg",
+            "test:track02",
+        ));
+        assert_eq!(host.now_playing_label(), "Quake - track02.ogg");
+        // Mix several chunks past any leading silence and verify non-zero audio output.
+        let mut peak: i32 = 0;
+        for _ in 0..8 {
+            let pcm = host.mix_headless_frames(4096).expect("mix music frames");
+            for &s in &pcm {
+                peak = peak.max(i32::from(s).abs());
+            }
+            if peak > 0 {
+                break;
+            }
+        }
+        assert!(peak > 0, "decoded OGG music must produce non-zero PCM");
         host.close();
     }
 

@@ -118,6 +118,13 @@ pub struct LlmRequestInput {
     pub session_id: Option<String>,
 }
 
+/// Single prior conversation turn sent back on subsequent LLM requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmTurn {
+    pub role: String,
+    pub text: String,
+}
+
 /// `TransportRequest` (`request.ts`): model + optional reasoning
 /// effort over a bound cancellation token.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -827,10 +834,59 @@ fn json_object(value: &Value) -> Result<&serde_json::Map<String, Value>, LlmErro
 // ---------------------------------------------------------------------------
 // api.ts: chat completions
 
+fn build_responses_input(history: &[LlmTurn], prompt: &str) -> Value {
+    let mut items = Vec::with_capacity(history.len() + 1);
+    for turn in history {
+        let is_assistant = turn.role.eq_ignore_ascii_case("assistant");
+        let role = if is_assistant { "assistant" } else { "user" };
+        let content_type = if is_assistant {
+            "output_text"
+        } else {
+            "input_text"
+        };
+        items.push(serde_json::json!({
+            "role": role,
+            "content": [{"type": content_type, "text": turn.text}],
+        }));
+    }
+    items.push(serde_json::json!({
+        "role": "user",
+        "content": [{"type": "input_text", "text": prompt}],
+    }));
+    Value::Array(items)
+}
+
+fn build_chat_messages(instructions: &str, history: &[LlmTurn], prompt: &str) -> Value {
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    messages.push(serde_json::json!({"role": "system", "content": instructions}));
+    for turn in history {
+        let role = if turn.role.eq_ignore_ascii_case("assistant") {
+            "assistant"
+        } else {
+            "user"
+        };
+        messages.push(serde_json::json!({"role": role, "content": turn.text}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": prompt}));
+    Value::Array(messages)
+}
+
 /// `requestChatCompletions` (`api.ts`): stream `/chat/completions`
-/// and accumulate `choices[0].delta.content`.
+/// and accumulate `choices[0].delta.content` (single-turn wrapper).
 pub fn request_chat_completions(
     input: &TransportRequest,
+    api_key: &str,
+    base_url: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    request_chat_completions_with_history(input, &[], api_key, base_url, cancelled, on_text)
+}
+
+/// Multi-turn `/chat/completions` request including prior conversation history.
+pub fn request_chat_completions_with_history(
+    input: &TransportRequest,
+    history: &[LlmTurn],
     api_key: &str,
     base_url: &str,
     cancelled: &AtomicBool,
@@ -841,10 +897,7 @@ pub fn request_chat_completions(
     let body = serde_json::json!({
         "model": input.model,
         "reasoning_effort": input.reasoning_effort,
-        "messages": [
-            {"role": "system", "content": input.instructions},
-            {"role": "user", "content": input.prompt},
-        ],
+        "messages": build_chat_messages(&input.instructions, history, &input.prompt),
         "stream": true,
     });
     let mut body = body
@@ -1144,10 +1197,21 @@ pub fn read_responses(
     Ok(text)
 }
 
-/// `requestOpenAiResponses` (`api.ts`) at an explicit endpoint. The
-/// production default below is the `https://` remainder.
+/// `requestOpenAiResponses` (`api.ts`) at an explicit endpoint (single-turn wrapper).
 pub fn request_openai_responses_at(
     input: &TransportRequest,
+    api_key: &str,
+    url: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    request_openai_responses_at_with_history(input, &[], api_key, url, cancelled, on_text)
+}
+
+/// Multi-turn OpenAI Responses request at an explicit endpoint.
+pub fn request_openai_responses_at_with_history(
+    input: &TransportRequest,
+    history: &[LlmTurn],
     api_key: &str,
     url: &str,
     cancelled: &AtomicBool,
@@ -1162,7 +1226,7 @@ pub fn request_openai_responses_at(
     );
     payload_map.insert(
         "input".to_string(),
-        serde_json::json!([{"role": "user", "content": [{"type": "input_text", "text": input.prompt}]}]),
+        build_responses_input(history, &input.prompt),
     );
     payload_map.insert("store".to_string(), Value::Bool(false));
     payload_map.insert("stream".to_string(), Value::Bool(true));
@@ -1218,8 +1282,20 @@ pub fn request_openai_responses(
     cancelled: &AtomicBool,
     on_text: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, LlmError> {
-    request_openai_responses_at(
+    request_openai_responses_with_history(input, &[], api_key, cancelled, on_text)
+}
+
+/// Multi-turn production OpenAI Responses request.
+pub fn request_openai_responses_with_history(
+    input: &TransportRequest,
+    history: &[LlmTurn],
+    api_key: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    request_openai_responses_at_with_history(
         input,
+        history,
         api_key,
         "https://api.openai.com/v1/responses",
         cancelled,
@@ -1229,16 +1305,53 @@ pub fn request_openai_responses(
 
 // ---------------------------------------------------------------------------
 // codex.ts + models.ts: Codex Responses and model discovery.
-// All run over the same `TcpStream` plaintext transport; production
-// `https://` endpoints report the named TLS remainder in plaintext
-// builds. Loopback tests pass an explicit `http://` endpoint.
 // ---------------------------------------------------------------------------
 
 /// Production Codex responses endpoint (`llm/codex.ts`).
 pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
-/// Production Codex models endpoint (`llm/models.ts`, Codex 0.162.1 compat).
+/// Production Codex models endpoint (minimum compat client_version 0.171.0 so newer
+/// subscription models such as gpt-6.2-sol are visible).
 pub const CODEX_MODELS_URL: &str =
-    "https://chatgpt.com/backend-api/codex/models?client_version=0.162.1";
+    "https://chatgpt.com/backend-api/codex/models?client_version=0.171.0";
+
+fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    for token in raw.split_whitespace() {
+        let trimmed = token.trim_start_matches('v');
+        let mut parts = trimmed.split('.');
+        let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let c_digits: String = c.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if let (Ok(maj), Ok(min), Ok(pat)) =
+            (a.parse::<u32>(), b.parse::<u32>(), c_digits.parse::<u32>())
+        {
+            return Some((maj, min, pat));
+        }
+    }
+    None
+}
+
+/// Resolve the Codex models URL, automatically adopting a newer installed `codex --version`
+/// (cached once per process) while keeping `0.171.0` as the floor.
+pub fn codex_models_url() -> String {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| {
+        const FLOOR: (u32, u32, u32) = (0, 171, 0);
+        let detected = std::process::Command::new("codex")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| parse_semver_triple(&s));
+        let (maj, min, pat) = match detected {
+            Some(v) if v > FLOOR => v,
+            _ => FLOOR,
+        };
+        format!("https://chatgpt.com/backend-api/codex/models?client_version={maj}.{min}.{pat}")
+    })
+    .clone()
+}
 /// Production OpenAI models base (`llm/models.ts`).
 pub const OPENAI_MODELS_BASE: &str = "https://api.openai.com/v1";
 /// `modelJson` size cap (`llm/models.ts`).
@@ -1460,9 +1573,21 @@ pub fn prompt_cache_key(model: &str) -> String {
     sha256_hex(format!("quake-typescript:{stripped}").as_bytes())
 }
 
-/// `requestCodex` (`llm/codex.ts`) at an explicit endpoint.
+/// `requestCodex` (`llm/codex.ts`) at an explicit endpoint (single-turn wrapper).
 pub fn request_codex_at(
     input: &TransportRequest,
+    access_token: &str,
+    url: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    request_codex_at_with_history(input, &[], access_token, url, cancelled, on_text)
+}
+
+/// Multi-turn Codex Responses request at an explicit endpoint.
+pub fn request_codex_at_with_history(
+    input: &TransportRequest,
+    history: &[LlmTurn],
     access_token: &str,
     url: &str,
     cancelled: &AtomicBool,
@@ -1484,7 +1609,7 @@ pub fn request_codex_at(
     body.insert("instructions".to_string(), Value::String(instructions));
     body.insert(
         "input".to_string(),
-        serde_json::json!([{"role": "user", "content": [{"type": "input_text", "text": input.prompt}]}]),
+        build_responses_input(history, &input.prompt),
     );
     if let Some(effort) = &input.reasoning_effort {
         body.insert(
@@ -1539,14 +1664,32 @@ pub fn request_codex_at(
     )
 }
 
-/// Production `requestCodex` (TLS remainder in plaintext builds).
+/// Production `requestCodex` (single-turn wrapper).
 pub fn request_codex(
     input: &TransportRequest,
     access_token: &str,
     cancelled: &AtomicBool,
     on_text: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, LlmError> {
-    request_codex_at(input, access_token, CODEX_RESPONSES_URL, cancelled, on_text)
+    request_codex_with_history(input, &[], access_token, cancelled, on_text)
+}
+
+/// Multi-turn production Codex Responses request.
+pub fn request_codex_with_history(
+    input: &TransportRequest,
+    history: &[LlmTurn],
+    access_token: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    request_codex_at_with_history(
+        input,
+        history,
+        access_token,
+        CODEX_RESPONSES_URL,
+        cancelled,
+        on_text,
+    )
 }
 
 fn model_body(response: &LlmHttpResponse, cancelled: &AtomicBool) -> Result<Value, LlmError> {
@@ -1831,12 +1974,13 @@ pub fn discover_codex_models_at(
     parse_codex_models_value(&model_body(&response, cancelled)?)
 }
 
-/// Production `discoverCodexModels` (TLS remainder in plaintext builds).
+/// Production `discoverCodexModels` (uses `codex_models_url()` so newer models like gpt-6.2-sol are listed).
 pub fn discover_codex_models(
     access_token: &str,
     cancelled: &AtomicBool,
 ) -> Result<Vec<crate::llm_session::LlmModel>, LlmError> {
-    discover_codex_models_at(access_token, CODEX_MODELS_URL, cancelled)
+    let url = codex_models_url();
+    discover_codex_models_at(access_token, &url, cancelled)
 }
 
 // ---------------------------------------------------------------------------

@@ -43,7 +43,11 @@ pub struct AllSettings {
     pub music_volume: f64,
     pub geometry_acoustics: bool,
     pub music_shuffle: bool,
-    pub menu_music_track: String, // "auto" | "0" | track
+    pub music_playback_mode: String, // "map" | "shuffle" | "loop" | "off"
+    pub music_soundtrack_source: String, // "auto" | "strict" | product id
+    pub music_selected_track: String, // "auto" | "<product>|<path>"
+    pub menu_music_track: String,    // "auto" | "anthology" | "0" | "<product>|<path>"
+    pub pause_music_on_menu: bool,
 
     // Controls -> Mouse (`bindPrimaryInputSettings` + `bindMouseMotionSettings`)
     pub sensitivity: f64,   // 0.1..=20.0 (TS default 3.0)
@@ -192,7 +196,11 @@ impl Default for AllSettings {
             music_volume: 0.25,
             geometry_acoustics: false,
             music_shuffle: false,
+            music_playback_mode: "map".to_string(),
+            music_soundtrack_source: "auto".to_string(),
+            music_selected_track: "auto".to_string(),
             menu_music_track: "auto".to_string(),
+            pause_music_on_menu: false,
             sensitivity: 3.0,
             yaw_percent: 100.0,
             pitch_percent: 100.0,
@@ -605,11 +613,28 @@ impl AllSettings {
         if let Some(v) = get_bool("geometry_acoustics") {
             s.geometry_acoustics = v;
         }
+        if let Some(v) = get_str("music_playback_mode") {
+            s.music_playback_mode = v;
+        }
         if let Some(v) = get_bool("music_shuffle") {
             s.music_shuffle = v;
+            if v && s.music_playback_mode == "map" {
+                s.music_playback_mode = "shuffle".to_string();
+            }
+        } else {
+            s.music_shuffle = s.music_playback_mode == "shuffle";
+        }
+        if let Some(v) = get_str("music_soundtrack_source") {
+            s.music_soundtrack_source = v;
+        }
+        if let Some(v) = get_str("music_selected_track") {
+            s.music_selected_track = v;
         }
         if let Some(v) = get_str("menu_music_track") {
             s.menu_music_track = v;
+        }
+        if let Some(v) = get_bool("pause_music_on_menu") {
+            s.pause_music_on_menu = v;
         }
 
         // Controls -> Mouse
@@ -1024,8 +1049,24 @@ impl AllSettings {
             serde_json::json!(self.music_shuffle),
         );
         map.insert(
+            "music_playback_mode".into(),
+            serde_json::json!(self.music_playback_mode),
+        );
+        map.insert(
+            "music_soundtrack_source".into(),
+            serde_json::json!(self.music_soundtrack_source),
+        );
+        map.insert(
+            "music_selected_track".into(),
+            serde_json::json!(self.music_selected_track),
+        );
+        map.insert(
             "menu_music_track".into(),
             serde_json::json!(self.menu_music_track),
+        );
+        map.insert(
+            "pause_music_on_menu".into(),
+            serde_json::json!(self.pause_music_on_menu),
         );
         // Mouse
         map.insert("sensitivity_ts".into(), serde_json::json!(self.sensitivity));

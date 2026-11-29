@@ -9540,6 +9540,161 @@ impl LevelGameplay {
         self.total_secrets
     }
 
+    /// Concise spatial summary (closest unfound secrets, level exits, and nearby living monsters)
+    /// relative to the player's current position and facing yaw for the in-game LLM assistant.
+    pub fn llm_spatial_summary(&self, origin: [f32; 3], yaw_deg: f32) -> String {
+        fn rel_dir(origin: [f32; 3], yaw_deg: f32, target: [f32; 3]) -> (f32, String) {
+            let dx = target[0] - origin[0];
+            let dy = target[1] - origin[1];
+            let dz = target[2] - origin[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let world_angle = dy.atan2(dx).to_degrees();
+            let mut rel = (world_angle - yaw_deg) % 360.0;
+            if rel > 180.0 {
+                rel -= 360.0;
+            } else if rel < -180.0 {
+                rel += 360.0;
+            }
+            // In Quake coordinates, +yaw rotates counter-clockwise (left).
+            let horiz = if rel.abs() <= 22.5 {
+                "straight ahead"
+            } else if rel > 22.5 && rel <= 67.5 {
+                "ahead-left"
+            } else if rel > 67.5 && rel <= 112.5 {
+                "to your left"
+            } else if rel > 112.5 && rel <= 157.5 {
+                "behind-left"
+            } else if (-67.5..-22.5).contains(&rel) {
+                "ahead-right"
+            } else if (-112.5..-67.5).contains(&rel) {
+                "to your right"
+            } else if (-157.5..-112.5).contains(&rel) {
+                "behind-right"
+            } else {
+                "behind you"
+            };
+            let vert = if dz > 64.0 {
+                ", above"
+            } else if dz < -64.0 {
+                ", below"
+            } else {
+                ""
+            };
+            (dist, format!("{horiz}{vert}"))
+        }
+
+        let mut lines = Vec::new();
+
+        // Closest unfound secrets (from `trigger_secret` brush volumes).
+        let mut secrets: Vec<(f32, String, [f32; 3], String)> = self
+            .triggers
+            .iter()
+            .filter(|tr| tr.kind == TriggerKind::Secret && !tr.triggered_once)
+            .map(|tr| {
+                let center = [
+                    (tr.mins[0] + tr.maxs[0]) * 0.5,
+                    (tr.mins[1] + tr.maxs[1]) * 0.5,
+                    (tr.mins[2] + tr.maxs[2]) * 0.5,
+                ];
+                let (dist, dir) = rel_dir(origin, yaw_deg, center);
+                let hint = tr.message.clone().unwrap_or_default();
+                (dist, dir, center, hint)
+            })
+            .collect();
+        secrets.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if secrets.is_empty() {
+            if self.total_secrets > 0 {
+                lines.push(
+                    "Unfound secrets: none remaining (all found or target-triggered).".into(),
+                );
+            } else {
+                lines.push("Secrets in level: none parsed.".into());
+            }
+        } else {
+            let desc: Vec<String> = secrets
+                .iter()
+                .take(4)
+                .enumerate()
+                .map(|(i, (dist, dir, c, hint))| {
+                    if hint.is_empty() {
+                        format!(
+                            "#{} {:.0}u {} at ({:.0},{:.0},{:.0})",
+                            i + 1,
+                            dist,
+                            dir,
+                            c[0],
+                            c[1],
+                            c[2]
+                        )
+                    } else {
+                        format!(
+                            "#{} {:.0}u {} at ({:.0},{:.0},{:.0}) [{}]",
+                            i + 1,
+                            dist,
+                            dir,
+                            c[0],
+                            c[1],
+                            c[2],
+                            hint
+                        )
+                    }
+                })
+                .collect();
+            lines.push(format!("Closest unfound secrets: {}", desc.join("; ")));
+        }
+
+        // Level exits (`trigger_changelevel`).
+        let mut exits: Vec<(f32, String, String)> = self
+            .triggers
+            .iter()
+            .filter(|tr| tr.kind == TriggerKind::ChangeLevel && !tr.target.is_empty())
+            .map(|tr| {
+                let center = [
+                    (tr.mins[0] + tr.maxs[0]) * 0.5,
+                    (tr.mins[1] + tr.maxs[1]) * 0.5,
+                    (tr.mins[2] + tr.maxs[2]) * 0.5,
+                ];
+                let (dist, dir) = rel_dir(origin, yaw_deg, center);
+                (dist, dir, tr.target.clone())
+            })
+            .collect();
+        exits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if !exits.is_empty() {
+            let desc: Vec<String> = exits
+                .iter()
+                .take(3)
+                .map(|(dist, dir, tgt)| format!("to {tgt} ({dist:.0}u {dir})"))
+                .collect();
+            lines.push(format!("Level exits: {}", desc.join("; ")));
+        }
+
+        // Nearby living monsters.
+        let mut alive: Vec<(f32, String, &str)> = self
+            .enemies
+            .iter()
+            .filter(|e| e.alive && e.health > 0)
+            .map(|e| {
+                let (dist, dir) = rel_dir(origin, yaw_deg, e.origin);
+                (dist, dir, e.classname.as_str())
+            })
+            .collect();
+        alive.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if !alive.is_empty() {
+            let desc: Vec<String> = alive
+                .iter()
+                .take(4)
+                .map(|(dist, dir, cls)| format!("{cls} ({dist:.0}u {dir})"))
+                .collect();
+            lines.push(format!(
+                "Alive monsters ({} total): {}",
+                alive.len(),
+                desc.join(", ")
+            ));
+        }
+
+        lines.join("\n")
+    }
+
     /// Elapsed level time in seconds.
     pub fn level_time(&self) -> f32 {
         self.level_time
@@ -16985,7 +17140,6 @@ impl LevelGameplay {
         let ammo_mult = self.ammo_cap_mult.max(1);
         let classic_kt_early = self.is_classic_q1_killtarget_early_return();
         let is_rerelease = self.title_preset.rules.rerelease_features;
-        let is_dm = self.mode == "deathmatch" || self.mode == "tdm" || self.mode == "ctf";
         let q1_specs = weapon_specs_for_product(&self.weapon_product, self.weapon_family);
         let mut i = 0;
         while i < self.pickups.len() {
@@ -17160,32 +17314,33 @@ impl LevelGameplay {
                         }
                     }
                     if let Some(slot) = *weapon_slot {
+                        let was_owned = slot < 32 && (self.owned_weapons & (1u32 << slot)) != 0;
                         if slot < 32 {
                             self.owned_weapons |= 1u32 << slot;
                         }
-                        if self.weapon_family == GameFamily::Q1 && slot < q1_specs.len() {
-                            let switch_now = if !is_rerelease && !is_dm {
-                                // Authentic Classic Q1 SP `BackpackTouch` (`progs106/items.qc:1319-1326`):
-                                // `if (!deathmatch) other.weapon = new; W_SetCurrentAmmo();`
-                                // (immediate unconditional switch, even if downgrading or mid-cooldown!).
-                                true
-                            } else {
-                                // Authentic Q1 Rerelease `BackpackTouch` (`quakec/items.qc:866, 1393-1407`):
-                                // only switch if `RankForWeapon(new) < RankForWeapon(cur)` AND never switch to LG underwater!
+                        let underwater_lg = self.weapon_family == GameFamily::Q1
+                            && slot < q1_specs.len()
+                            && (player.waterlevel > 1 || player.in_water)
+                            && matches!(q1_specs[slot].name, "LIGHTNING GUN" | "PLASMA GUN");
+                        let is_better =
+                            if self.weapon_family == GameFamily::Q1 && slot < q1_specs.len() {
                                 let new_name = q1_specs[slot].name;
                                 let cur_name =
                                     q1_specs[player.active_weapon_slot % q1_specs.len()].name;
-                                let underwater_lg = (player.waterlevel > 1 || player.in_water)
-                                    && (new_name == "LIGHTNING GUN" || new_name == "PLASMA GUN");
-                                !underwater_lg
-                                    && q1_rank_for_weapon(new_name) < q1_rank_for_weapon(cur_name)
+                                q1_rank_for_weapon(new_name) < q1_rank_for_weapon(cur_name)
+                            } else {
+                                slot > player.active_weapon_slot
                             };
-                            if switch_now {
-                                player.active_weapon_slot = slot;
-                                player.pending_weapon_slot = None;
-                                player.weapon_switch_timer = 0.0;
-                                player.fire_anim_timer = 0.0;
-                            }
+                        let switch_now = !underwater_lg
+                            && match auto_policy {
+                                AutoSwitchPolicy::Never => false,
+                                AutoSwitchPolicy::Always => slot != player.active_weapon_slot,
+                                // Only switch when picking up a genuinely new AND better weapon
+                                // (never downgrade from Super Shotgun to Shotgun, and never switch on ammo-only packs).
+                                AutoSwitchPolicy::Better => !was_owned && is_better,
+                            };
+                        if switch_now {
+                            player.request_weapon_switch(slot);
                         }
                     }
                     true
@@ -20376,15 +20531,9 @@ impl LevelGameplay {
         if let Some((model, sound, source_item, amount, label)) = drop_spec {
             let pools = map_ammo_to_weapon_family(source_item, enemy_fam, self.weapon_family);
             if !pools.is_empty() {
-                let specs = weapon_specs_for_product(&self.weapon_product, self.weapon_family);
-                let weapon_slot = if enemy_fam == GameFamily::Q1
-                    && self.weapon_family == GameFamily::Q1
-                    && matches!(classname, "monster_army" | "monster_gremlin")
-                {
-                    specs.iter().position(|w| w.name == "SHOTGUN")
-                } else {
-                    None
-                };
+                // Authentic Q1 (`soldier.qc:198`, `enforcer.qc:259`, `ogre.qc:358`):
+                // monster backpacks set ONLY ammo (`self.weapon == 0`), never a weapon!
+                let weapon_slot = None;
                 self.spawn_dropped_backpack(drop_pos, pools, amount, weapon_slot);
                 if let Some(last) = self.pickups.last_mut() {
                     last.model = model.to_string();
@@ -21984,6 +22133,7 @@ impl LevelGameplay {
                 && facing_ideal
                 && leaper_can_engage
                 && dist <= attack_range
+                && (is_q3_bot_style || enemy.attack_anim_timer <= 0.0)
                 && enemy.attack_cooldown <= 0.0
                 && enemy.pain_timer <= 0.0
             {
@@ -22167,7 +22317,26 @@ impl LevelGameplay {
                         enemy.attack_anim_timer = 0.40;
                         enemy.attack_anim_elapsed = 0.0;
                     } else {
-                        enemy.attack_anim_timer = enemy.attack_anim_timer.max(0.40);
+                        // Authentic post-fire recovery animation (`qsrc`: e.g. `ogre_nail4..7` + `ogre_run1` = 0.50s,
+                        // `sham_magic7..12` = 0.60s, `hknight_magicc6..11` = 0.60s, `army_atk5..9` = 0.50s)
+                        // so Nightmare `attack_cooldown = 0.0` still plays the full attack recovery frames
+                        // before starting the next windup (preventing rapid-fire grenade spam!).
+                        let recovery = match enemy.classname.as_str() {
+                            "monster_shambler"
+                            | "monster_shambler_infected"
+                            | "monster_hell_knight"
+                            | "monster_hell_knight_infected" => 0.60,
+                            "monster_ogre"
+                            | "monster_boss_ogre"
+                            | "monster_ogre_infected"
+                            | "monster_army"
+                            | "monster_enforcer"
+                            | "monster_shalrath"
+                            | "monster_zombie"
+                            | "monster_wizard" => 0.50,
+                            _ => 0.40,
+                        };
+                        enemy.attack_anim_timer = enemy.attack_anim_timer.max(recovery);
                     }
                     enemy.attack_counter = enemy.attack_counter.wrapping_add(1);
 
@@ -28185,7 +28354,7 @@ fn classify_pickup(
                     PickupEffect::Backpack {
                         pools,
                         amount: 10,
-                        weapon_slot: Some(1),
+                        weapon_slot: None,
                     },
                 )
             }
@@ -28330,7 +28499,7 @@ fn classify_pickup(
                     PickupEffect::Backpack {
                         pools,
                         amount: 20,
-                        weapon_slot: Some(1),
+                        weapon_slot: None,
                     },
                 )
             }
@@ -35251,5 +35420,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn backpack_pickup_never_downgrades_weapon_and_monster_packs_are_ammo_only() {
+        let ents = r#"
+{
+"classname" "worldspawn"
+}
+{
+"classname" "info_player_start"
+"origin" "0 0 24"
+}
+{
+"classname" "monster_army"
+"origin" "120 0 24"
+}
+"#;
+        let world = synthetic_world(ents);
+        let mut gp = LevelGameplay::from_decoded(&world, GameFamily::Q1, ([0.0, 0.0, 24.0], 0.0));
+        let collider = WorldCollider::empty();
+        let mut player = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+        // Equip Super Shotgun (slot 2) while also owning regular Shotgun (slot 1).
+        gp.owned_weapons |= (1 << 1) | (1 << 2);
+        player.active_weapon_slot = 2;
+
+        // Kill Grunt (non-gibbed) so it drops a backpack.
+        gp.damage_enemy_from(0, 35, None, None);
+        let bp_origin = gp
+            .pickups
+            .iter()
+            .find(|p| p.model == "progs/backpack.mdl")
+            .expect("killed Grunt must drop backpack")
+            .origin;
+        // Walk directly over the dropped backpack.
+        player.origin = bp_origin;
+        gp.step(0.016, 0.1, &mut player, &collider);
+        assert_eq!(
+            player.active_weapon_slot, 2,
+            "running over a monster backpack must NEVER switch away from Super Shotgun"
+        );
+        assert_eq!(
+            player.pending_weapon_slot, None,
+            "running over a monster backpack must NEVER queue a weapon switch"
+        );
+
+        // Even an explicit weapon-bearing backpack carrying a worse weapon must not downgrade.
+        gp.spawn_dropped_backpack(bp_origin, vec![AmmoPool::Q1Shells], 5, Some(1));
+        gp.step(0.016, 0.2, &mut player, &collider);
+        assert_eq!(
+            player.active_weapon_slot, 2,
+            "weapon backpack with worse weapon must not downgrade Super Shotgun"
+        );
+        assert_eq!(player.pending_weapon_slot, None);
+    }
+
+    #[test]
+    fn classic_q1_nightmare_ogre_respects_authentic_grenade_cadence() {
+        let ents = r#"
+{
+"classname" "worldspawn"
+}
+{
+"classname" "info_player_start"
+"origin" "0 0 24"
+}
+{
+"classname" "monster_ogre"
+"origin" "320 0 24"
+"angle" "180"
+}
+"#;
+        let world = synthetic_world(ents);
+        let mut gp = LevelGameplay::from_decoded(&world, GameFamily::Q1, ([0.0, 0.0, 24.0], 0.0));
+        gp.skill = 3; // Classic Q1 Nightmare!
+        let collider = WorldCollider::empty();
+        let mut player = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+        player.god = true;
+        gp.enemies[0].alerted = true;
+        gp.enemies[0].attack_cooldown = 0.0;
+
+        // Simulate 2.5 seconds (one full grenade fuse window) in 16ms ticks.
+        let mut sim_t = 0.0f64;
+        let mut max_live_grenades = 0usize;
+        for _ in 0..156 {
+            sim_t += 0.016;
+            gp.step(0.016, sim_t, &mut player, &collider);
+            let live = gp
+                .projectiles
+                .iter()
+                .filter(|p| p.from_enemy && p.spec.model == "progs/grenade.mdl")
+                .count();
+            max_live_grenades = max_live_grenades.max(live);
+        }
+        assert!(
+            (1..=3).contains(&max_live_grenades),
+            "Classic Q1 Nightmare Ogre must fire at authentic ~0.9s cadence (1..=3 grenades in 2.5s), got {max_live_grenades}"
+        );
     }
 }

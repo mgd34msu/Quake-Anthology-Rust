@@ -13097,21 +13097,52 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     lvl.player.eye_liquid.is_liquid(),
                 )
         });
+        let music_prefs = crate::audio_host::MusicPlaybackPrefs {
+            playback_mode: &ui.menus.settings.music_playback_mode,
+            soundtrack_source: &ui.menus.settings.music_soundtrack_source,
+            selected_track: &ui.menus.settings.music_selected_track,
+            menu_track: &ui.menus.settings.menu_music_track,
+            pause_on_menu: ui.menus.settings.pause_music_on_menu,
+        };
+        let music_product = level
+            .as_ref()
+            .map(|l| l.map_product.as_str())
+            .unwrap_or(active_ui_product.as_str());
+        audio.sync_music_pause(sim_paused && level.is_some(), music_prefs.pause_on_menu);
         if let Some(lvl) = &level {
-            audio.start_level_music(
+            audio.start_level_music_with_prefs(
                 cat_ref,
                 &lvl.map_product,
+                &lvl.map,
                 lvl.map_family,
                 lvl.gameplay.worldspawn_sounds.as_deref(),
                 lvl.gameplay.worldspawn_music.as_deref(),
+                &music_prefs,
             );
         } else {
-            audio.start_menu_music(
-                cat_ref,
-                &active_ui_product,
-                &ui.menus.settings.menu_music_track,
-            );
+            audio.start_menu_music_with_prefs(cat_ref, &active_ui_product, &music_prefs);
         }
+        // Sync live Music menu view (cached soundtrack banks & track list; zero per-frame disk I/O).
+        let music_cache_key = format!(
+            "{}:{}:{}",
+            music_product,
+            ui.menus.settings.music_soundtrack_source,
+            cat_ref.is_some()
+        );
+        if ui.menus.music_view.cache_key != music_cache_key {
+            if ui.menus.music_view.soundtrack_banks.is_empty() && cat_ref.is_some() {
+                ui.menus.music_view.soundtrack_banks =
+                    crate::audio_host::discover_soundtrack_banks(cat_ref);
+            }
+            ui.menus.music_view.available_tracks = crate::audio_host::discover_tracks_for_source(
+                cat_ref,
+                music_product,
+                &ui.menus.settings.music_soundtrack_source,
+            );
+            ui.menus.music_view.cache_key = music_cache_key;
+        }
+        ui.menus.music_view.now_playing = audio.now_playing_label();
+        ui.menus.music_view.music_paused = audio.is_music_user_paused();
         let frame_work_ms = (now.elapsed().as_secs_f64() * 1000.0).clamp(0.0, 100.0);
         audio.pump(listener_origin, listener_axis, underwater, frame_work_ms);
 
@@ -13577,6 +13608,28 @@ fn apply_menu_effects(
             }
             MenuEffect::ApplyAudioMusicVolume(vol) => {
                 audio.set_music_volume(vol);
+            }
+            MenuEffect::MusicTogglePause => {
+                let paused = audio.toggle_music_pause();
+                ui.menus.music_view.music_paused = paused;
+                ui.menus.music_view.now_playing = audio.now_playing_label();
+            }
+            MenuEffect::MusicNextTrack => {
+                let cat_ref = preloaded_catalog.or(owned_catalog.as_ref());
+                let active_prod = level
+                    .as_ref()
+                    .map(|l| l.map_product.clone())
+                    .unwrap_or_else(|| ui.menus.custom.product.clone());
+                let prefs = crate::audio_host::MusicPlaybackPrefs {
+                    playback_mode: &ui.menus.settings.music_playback_mode,
+                    soundtrack_source: &ui.menus.settings.music_soundtrack_source,
+                    selected_track: &ui.menus.settings.music_selected_track,
+                    menu_track: &ui.menus.settings.menu_music_track,
+                    pause_on_menu: ui.menus.settings.pause_music_on_menu,
+                };
+                audio.next_track(cat_ref, &active_prod, &prefs);
+                ui.menus.music_view.music_paused = audio.is_music_user_paused();
+                ui.menus.music_view.now_playing = audio.now_playing_label();
             }
             MenuEffect::ApplyAudioOutput {
                 device,
@@ -14413,6 +14466,169 @@ fn handle_sdl_event(
     Ok(())
 }
 
+fn build_llm_system_instructions(
+    is_exec: bool,
+    level: Option<&LoadedLevel>,
+    ui: &OverlayUiState,
+    audio: &LiveAudioHost,
+) -> String {
+    let mut out = String::with_capacity(2048);
+    if is_exec {
+        out.push_str(
+            "You translate natural-language requests into literal Quake Anthology console commands.\n\
+             Return ONLY literal console commands separated by semicolons or newlines, with NO prose, \
+             NO code fences, and NO Markdown.\n",
+        );
+    } else {
+        out.push_str(
+            "You are the built-in assistant in this running Quake Anthology engine console.\n\
+             Answer concisely in plain text without Markdown formatting. Use the live engine, map, \
+             cheat, and player state below directly when answering questions.\n",
+        );
+    }
+
+    out.push_str("\nAvailable console commands:\n");
+    out.push_str(
+        "  map <name> | changelevel <name> - load a map in the active game\n\
+         game <product> [map] | mapgame <product> [map] - switch game/pack and optional map\n\
+         weapons <q1|q2|q3|product> | movement <q1|q2|q3|qw> | preset <name> - mix-and-match\n\
+         save [slot] | load [slot] - quick/named save & load\n\
+         Cheats: god (invulnerability), noclip (fly through walls), fly (flight), notarget (monsters ignore player), \
+         novisible, immortal, give <all|health|armor|weapons|ammo|keys|item>, impulse <n>, kill\n\
+         Settings: fov <deg>, gamma <val>, sensitivity <val>, volume <0..1>, music_volume <0..1>, \
+         music_next, music_pause, music_resume, music_info, hud_style <auto|q1|q2|q3>, \
+         visual_preset <classic|modern>, msaa <0|1>, bloom <0|1>, smooth_anim <0|1>, \
+         dynamic_shadows <0|1>, spatial_hrtf <0|1>, efx_reverb <0|1>, profiler <0|1>, captions <0|1>\n\
+         General: status, help, menu, quit, llm_ask <question>, llm_exec <request>, llm_clear, llm_cancel\n",
+    );
+
+    out.push_str("\nLive engine state:\n");
+    if let Some(lvl) = level {
+        let short_map = lvl
+            .map
+            .rsplit('/')
+            .next()
+            .unwrap_or(&lvl.map)
+            .strip_suffix(".bsp")
+            .unwrap_or(&lvl.map);
+        let specs = weapon_specs_for_product(&lvl.weapons_product, lvl.weapon_family);
+        let wslot = lvl.player.active_weapon_slot % specs.len();
+        let active_weapon = specs[wslot].name;
+        let owned_weapons: Vec<&str> = specs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| lvl.gameplay.owns_weapon(*i))
+            .map(|(_, s)| s.name)
+            .collect();
+
+        let mut active_cheats = Vec::new();
+        if lvl.player.god {
+            active_cheats.push("god");
+        }
+        if lvl.player.noclip {
+            active_cheats.push("noclip");
+        }
+        if lvl.player.fly {
+            active_cheats.push("fly");
+        }
+        if lvl.notarget {
+            active_cheats.push("notarget");
+        }
+        if lvl.novisible {
+            active_cheats.push("novisible");
+        }
+        if lvl.immortal {
+            active_cheats.push("immortal");
+        }
+        let cheats_str = if active_cheats.is_empty() {
+            "none".to_string()
+        } else {
+            active_cheats.join(", ")
+        };
+
+        let mut keys = Vec::new();
+        if (lvl.gameplay.keys & 1) != 0 {
+            keys.push("silver/key1");
+        }
+        if (lvl.gameplay.keys & 2) != 0 {
+            keys.push("gold/key2");
+        }
+        let keys_str = if keys.is_empty() {
+            "none".to_string()
+        } else {
+            keys.join(", ")
+        };
+
+        out.push_str(&format!(
+            "  Screen: In-game\n\
+             Game/Pack: {} (map_pack={}, weapons={}, enemies={}, movement={}, mode={}, rules={})\n\
+             Map: {} ({})\n\
+             Active cheats: {}\n\
+             Player position: ({:.0}, {:.0}, {:.0}), facing yaw={:.0} deg pitch={:.0} deg\n\
+             Player vitals: health={}, armor={}, active_weapon={} (ammo={}), ammo_pools=[shells={}, nails/bullets={}, rockets={}, cells={}]\n\
+             Owned weapons: {}\n\
+             Keys: {}\n\
+             Progress: kills={}/{}, secrets={}/{}, elapsed={:.0}s\n",
+            lvl.product,
+            lvl.map_product,
+            lvl.weapons_product,
+            lvl.enemy_product,
+            lvl.movement_label,
+            lvl.mode,
+            lvl.rules,
+            short_map,
+            lvl.map,
+            cheats_str,
+            lvl.player.origin[0],
+            lvl.player.origin[1],
+            lvl.player.origin[2],
+            lvl.player.yaw,
+            lvl.player.pitch,
+            lvl.gameplay.health,
+            lvl.gameplay.armor,
+            active_weapon,
+            lvl.gameplay
+                .current_ammo(lvl.player.active_weapon_slot)
+                .map_or_else(|| "inf".to_string(), |a| a.to_string()),
+            lvl.gameplay.ammo[0],
+            lvl.gameplay.ammo[1],
+            lvl.gameplay.ammo[2],
+            lvl.gameplay.ammo[3],
+            owned_weapons.join(", "),
+            keys_str,
+            lvl.gameplay.kills,
+            lvl.gameplay.total_enemies,
+            lvl.gameplay.secrets_found,
+            lvl.gameplay.total_secrets,
+            lvl.gameplay.level_time,
+        ));
+        let spatial = lvl
+            .gameplay
+            .llm_spatial_summary(lvl.player.origin, lvl.player.yaw);
+        if !spatial.is_empty() {
+            for line in spatial.lines() {
+                out.push_str("  ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    } else {
+        out.push_str(&format!(
+            "  Screen: Startup menu (no level loaded; selected product={})\n",
+            ui.menus.custom.product
+        ));
+    }
+    out.push_str(&format!(
+        "  Audio/Video: fov={:.0}, gamma={:.2}, effects_vol={:.0}%, music_vol={:.0}%, music_now_playing={}\n",
+        ui.menus.settings.fov,
+        ui.menus.settings.gamma,
+        ui.menus.settings.effects_volume * 100.0,
+        ui.menus.settings.music_volume * 100.0,
+        audio.now_playing_label(),
+    ));
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_console_command(
     line: &str,
@@ -14469,8 +14685,8 @@ fn execute_console_command(
             ui.push_console(
                 "  save [slot], load [slot], noclip, god, fly, give [all|health|armor],",
             );
-            ui.push_console("  kill, fov, gamma, sensitivity, volume, status, menu, quit");
-            ui.push_console("  llm_ask <question>, llm_exec <request>, llm_cancel");
+            ui.push_console("  kill, fov, gamma, sensitivity, volume, music_volume, music_next, music_pause, status, menu, quit");
+            ui.push_console("  llm_ask <question>, llm_exec <request>, llm_clear, llm_cancel");
         }
         "llm_ask" => {
             let prompt = line
@@ -14482,8 +14698,8 @@ fn execute_console_command(
             if prompt.is_empty() {
                 ui.push_console("Usage: llm_ask <question>");
             } else {
-                let instructions = "You are the assistant in this running Quake Anthology engine console. Answer concisely in plain text without Markdown formatting.";
-                match ui.llm.start_console_request(prompt, instructions, false) {
+                let instructions = build_llm_system_instructions(false, level.as_ref(), ui, audio);
+                match ui.llm.start_console_request(prompt, &instructions, false) {
                     Ok(()) => ui.push_console("LLM thinking..."),
                     Err(err) => ui.push_console(format!("llm_ask: {err}")),
                 }
@@ -14499,12 +14715,19 @@ fn execute_console_command(
             if prompt.is_empty() {
                 ui.push_console("Usage: llm_exec <request>");
             } else {
-                let instructions = "Translate the user's request into literal Quake Anthology console commands separated by semicolons or newlines (available: map, game, mapgame, weapons, movement, save, load, noclip, god, fly, give, kill, fov, gamma, sensitivity, volume, status, menu). Return ONLY literal console commands with no prose or Markdown.";
-                match ui.llm.start_console_request(prompt, instructions, true) {
+                let instructions = build_llm_system_instructions(true, level.as_ref(), ui, audio);
+                match ui.llm.start_console_request(prompt, &instructions, true) {
                     Ok(()) => ui.push_console("LLM translating command..."),
                     Err(err) => ui.push_console(format!("llm_exec: {err}")),
                 }
             }
+        }
+        "llm_clear" => {
+            let turns = ui.llm.conversation_turns();
+            ui.llm.clear_conversation();
+            ui.push_console(format!(
+                "Cleared LLM conversation history ({turns} prior turns)."
+            ));
         }
         "llm_cancel" => {
             if ui.llm.cancel_console_request() {
@@ -15691,6 +15914,42 @@ fn execute_console_command(
             ui.push_console(format!(
                 "music_volume = {:.2}",
                 ui.menus.settings.music_volume
+            ));
+        }
+        "music_next" => {
+            let cat_ref = preloaded_catalog.or(owned_catalog.as_ref());
+            let active_prod = level
+                .as_ref()
+                .map(|l| l.map_product.clone())
+                .unwrap_or_else(|| ui.menus.custom.product.clone());
+            ui.menus.settings.music_selected_track = "auto".to_string();
+            let prefs = crate::audio_host::MusicPlaybackPrefs {
+                playback_mode: &ui.menus.settings.music_playback_mode,
+                soundtrack_source: &ui.menus.settings.music_soundtrack_source,
+                selected_track: &ui.menus.settings.music_selected_track,
+                menu_track: &ui.menus.settings.menu_music_track,
+                pause_on_menu: ui.menus.settings.pause_music_on_menu,
+            };
+            if audio.next_track(cat_ref, &active_prod, &prefs) {
+                ui.push_console(format!("Now playing: {}", audio.now_playing_label()));
+            } else {
+                ui.push_console("No music tracks available for current soundtrack.");
+            }
+        }
+        "music_pause" | "music_resume" => {
+            let want_pause = head.eq_ignore_ascii_case("music_pause");
+            if audio.is_music_user_paused() != want_pause {
+                audio.toggle_music_pause();
+            }
+            ui.push_console(format!("Music: {}", audio.now_playing_label()));
+        }
+        "music_info" => {
+            ui.push_console(format!(
+                "Music: {} (mode={}, source={}, vol={:.0}%)",
+                audio.now_playing_label(),
+                ui.menus.settings.music_playback_mode,
+                ui.menus.settings.music_soundtrack_source,
+                ui.menus.settings.music_volume * 100.0
             ));
         }
         "hud_style" => {

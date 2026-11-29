@@ -1793,6 +1793,35 @@ impl<'a> UnifiedAudio<'a> {
         Ok(())
     }
 
+    pub fn set_music_paused(&mut self, id: &str, paused: bool) {
+        for (key, bus) in &mut self.music {
+            if key == id {
+                bus.player.paused = paused;
+            }
+        }
+    }
+
+    pub fn music_paused(&self, id: &str) -> bool {
+        self.music
+            .iter()
+            .find(|(key, _)| key == id)
+            .is_some_and(|(_, bus)| bus.player.paused)
+    }
+
+    pub fn music_playing(&self, id: &str) -> bool {
+        self.music
+            .iter()
+            .find(|(key, _)| key == id)
+            .is_some_and(|(_, bus)| bus.player.playing())
+    }
+
+    pub fn music_completed_plays(&self, id: &str) -> i64 {
+        self.music
+            .iter()
+            .find(|(key, _)| key == id)
+            .map_or(0, |(_, bus)| bus.player.completed_plays())
+    }
+
     fn audience_gain(&self, audience: &AudioAudience) -> f64 {
         match audience {
             AudioAudience::World => 1.0,

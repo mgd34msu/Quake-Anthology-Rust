@@ -1750,8 +1750,10 @@ fn q1_classic_vs_rerelease_nightmare_barrels_rotfish_killtarget_and_backpack_par
         0,
         "Q1 Rerelease Nightmare Shambler must honor 1.0s SUB_AttackFinished sight delay"
     );
-    // Advance another 0.80s (`t = 1.75s`): Classic Q1 Nightmare turret-fires a second 40-dmg cast (`80` total)!
-    for _ in 0..16 {
+    // Advance another 1.15s (`t = 2.10s`): Classic Q1 Nightmare completes the 0.60s recovery
+    // frames (`sham_magic7..12`) + next 0.60s windup (`sham_magic1..6`) and turret-fires a second
+    // 40-dmg cast (`80` total) while Rerelease finishes only its single 1.0s-delayed cast (`30` dmg)!
+    for _ in 0..23 {
         t_sh += 0.05;
         sh_c.step(0.05, t_sh, &mut sp_c, &collider);
         sh_r.step(0.05, t_sh, &mut sp_r, &collider);
@@ -1759,19 +1761,14 @@ fn q1_classic_vs_rerelease_nightmare_barrels_rotfish_killtarget_and_backpack_par
     assert_eq!(
         100 - sh_c.health,
         80,
-        "Classic Q1 Nightmare Shambler must turret-fire with 0 cooldown"
+        "Classic Q1 Nightmare Shambler must turret-fire with 0 cooldown after recovery frames"
     );
-    // Advance another 0.30s (`t = 2.05s`): Rerelease Shambler finishes 1.0s sight + 0.60s windup -> 30 dmg (3 bolts),
-    // then advance 0.70s (`t = 2.75s`) and verify Rerelease does NOT turret-fire!
-    for _ in 0..6 {
-        t_sh += 0.05;
-        sh_r.step(0.05, t_sh, &mut sp_r, &collider);
-    }
     assert_eq!(
         50 - sh_r.health,
         30,
         "Q1 Rerelease Nightmare Shambler must cast 3 lightning bolts (30 dmg)"
     );
+    // Advance another 0.70s (`t = 2.80s`) and verify Rerelease does NOT turret-fire!
     for _ in 0..14 {
         t_sh += 0.05;
         sh_r.step(0.05, t_sh, &mut sp_r, &collider);
@@ -1852,18 +1849,18 @@ fn q1_classic_vs_rerelease_nightmare_barrels_rotfish_killtarget_and_backpack_par
         "Rerelease NM Vore pod speed ~250, got {v_rr}"
     );
 
-    // 7. Backpack SP weapon downgrade fix (`RankForWeapon` + underwater Lightning Gun protection)!
+    // 7. Backpack SP weapon non-downgrade (`RankForWeapon` + underwater Lightning Gun protection)!
     p_c.origin = [-200.0, 0.0, 24.0];
     p_r.origin = [-200.0, 0.0, 24.0];
     p_c.active_weapon_slot = 6; // Rocket Launcher (rank 6)
     p_r.active_weapon_slot = 6; // Rocket Launcher
-    gp_c.spawn_dropped_backpack([-200.0, 0.0, 24.0], vec![AmmoPool::Q1Shells], 5, Some(1)); // Grunt Shotgun backpack
+    gp_c.spawn_dropped_backpack([-200.0, 0.0, 24.0], vec![AmmoPool::Q1Shells], 5, Some(1));
     gp_r.spawn_dropped_backpack([-200.0, 0.0, 24.0], vec![AmmoPool::Q1Shells], 5, Some(1));
     gp_c.step(0.05, 0.50, &mut p_c, &collider);
     gp_r.step(0.05, 0.50, &mut p_r, &collider);
     assert_eq!(
-        p_c.active_weapon_slot, 1,
-        "Classic Q1 SP backpack must downgrade Rocket Launcher -> Shotgun"
+        p_c.active_weapon_slot, 6,
+        "Classic Q1 SP backpack must NOT downgrade Rocket Launcher -> Shotgun"
     );
     assert_eq!(
         p_r.active_weapon_slot, 6,

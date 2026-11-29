@@ -175,6 +175,8 @@ pub enum MenuEffect {
     ApplyRenderer(String),
     ApplyAudioEffectsVolume(f64),
     ApplyAudioMusicVolume(f64),
+    MusicTogglePause,
+    MusicNextTrack,
     ApplyAudioOutput {
         device: String,
         sample_rate: i64,
@@ -692,6 +694,16 @@ const SERVER_SORT_ORDERS: &[(&str, &str)] = &[
     ("players-fewest", "Players: fewest first"),
 ];
 
+/// Live music playback & catalog snapshot synced into the Music settings menu.
+#[derive(Clone, Debug, Default)]
+pub struct MusicMenuView {
+    pub now_playing: String,
+    pub music_paused: bool,
+    pub soundtrack_banks: Vec<crate::audio_host::SoundtrackBank>,
+    pub available_tracks: Vec<crate::audio_host::MusicTrackOption>,
+    pub cache_key: String,
+}
+
 pub struct AnthologyMenus {
     pub controller: UiController,
     pub settings: AllSettings,
@@ -753,6 +765,8 @@ pub struct AnthologyMenus {
     library_entries: HashMap<String, Vec<LibraryItem>>,
     /// Live LLM sign-in & discovered model state synced from `LiveLlmHost`.
     pub llm_view: crate::llm_host::LlmMenuView,
+    /// Live Music playback & discovered soundtrack/track state synced from `LiveAudioHost`.
+    pub music_view: MusicMenuView,
 
     // Mods
     mods_query: String,
@@ -901,6 +915,7 @@ impl AnthologyMenus {
             library_status: HashMap::new(),
             library_entries: HashMap::new(),
             llm_view: crate::llm_host::LlmMenuView::default(),
+            music_view: MusicMenuView::default(),
             mods_query: String::new(),
             mods_selected: None,
             mods: Vec::new(),
@@ -4024,27 +4039,41 @@ impl AnthologyMenus {
                 },
             },
             UiControl {
-                id: "ui:audio:shuffle".into(),
-                label: "Shuffle Quake II gameplay music".into(),
+                id: "ui:audio:playback-mode".into(),
+                label: "Gameplay music".into(),
                 rect: rect(11),
                 enabled: true,
                 visible: true,
-                kind: UiControlKind::Toggle {
-                    checked: self.settings.music_shuffle,
+                kind: UiControlKind::Choice {
+                    selected: self.settings.music_playback_mode.clone(),
+                    choices: vec![
+                        UiChoice::new("map", "Match map"),
+                        UiChoice::new("shuffle", "Shuffle soundtrack"),
+                        UiChoice::new("loop", "Loop current track"),
+                        UiChoice::new("off", "Off"),
+                    ],
+                },
+            },
+            UiControl {
+                id: "ui:audio:soundtrack".into(),
+                label: "Soundtrack source".into(),
+                rect: rect(12),
+                enabled: true,
+                visible: true,
+                kind: UiControlKind::Choice {
+                    selected: self.settings.music_soundtrack_source.clone(),
+                    choices: self.soundtrack_source_choices(),
                 },
             },
             UiControl {
                 id: "ui:audio:menu-music".into(),
                 label: "Menu music".into(),
-                rect: rect(12),
+                rect: rect(13),
                 enabled: true,
                 visible: true,
                 kind: UiControlKind::Choice {
                     selected: self.settings.menu_music_track.clone(),
-                    choices: vec![
-                        UiChoice::new("auto", "Automatic"),
-                        UiChoice::new("0", "Off"),
-                    ],
+                    choices: self.menu_music_choices(),
                 },
             },
         ];
@@ -4649,13 +4678,90 @@ impl AnthologyMenus {
         Self::scrollable_settings_page(MENU_SETTINGS_AUDIO_OUTPUT, "Output", controls)
     }
 
+    fn soundtrack_source_choices(&self) -> Vec<UiChoice> {
+        let mut choices = vec![
+            UiChoice::new("auto", "Match game / missionpack"),
+            UiChoice::new("strict", "Current pack only"),
+        ];
+        for bank in &self.music_view.soundtrack_banks {
+            choices.push(UiChoice::new(
+                bank.id.clone(),
+                format!("{} ({})", bank.label, bank.track_count),
+            ));
+        }
+        if !choices
+            .iter()
+            .any(|c| c.id == self.settings.music_soundtrack_source)
+        {
+            choices.push(UiChoice::new(
+                self.settings.music_soundtrack_source.clone(),
+                crate::audio_host::soundtrack_display_name(&self.settings.music_soundtrack_source),
+            ));
+        }
+        choices
+    }
+
+    fn gameplay_track_choices(&self) -> Vec<UiChoice> {
+        let mut choices = vec![UiChoice::new("auto", "Automatic (map / shuffle)")];
+        for t in &self.music_view.available_tracks {
+            choices.push(UiChoice::new(t.id.clone(), t.label.clone()));
+        }
+        if !choices
+            .iter()
+            .any(|c| c.id == self.settings.music_selected_track)
+        {
+            choices.push(UiChoice::new(
+                self.settings.music_selected_track.clone(),
+                self.settings.music_selected_track.clone(),
+            ));
+        }
+        choices
+    }
+
+    fn menu_music_choices(&self) -> Vec<UiChoice> {
+        let mut choices = vec![
+            UiChoice::new("auto", "Match game / missionpack"),
+            UiChoice::new("anthology", "Quake Anthology theme"),
+            UiChoice::new("0", "Off"),
+        ];
+        for t in &self.music_view.available_tracks {
+            choices.push(UiChoice::new(t.id.clone(), t.label.clone()));
+        }
+        if !choices
+            .iter()
+            .any(|c| c.id == self.settings.menu_music_track)
+        {
+            choices.push(UiChoice::new(
+                self.settings.menu_music_track.clone(),
+                self.settings.menu_music_track.clone(),
+            ));
+        }
+        choices
+    }
+
     fn build_audio_music_settings_menu(&self) -> UiMenu {
         let row = |i: usize| menu_row_opts(i, 64.0, 92.0, 496.0, 28.0);
+        let now_playing = if self.music_view.now_playing.is_empty() {
+            "Stopped".to_string()
+        } else {
+            self.music_view.now_playing.clone()
+        };
+        let pause_label = if self.music_view.music_paused {
+            "Resume music"
+        } else {
+            "Pause music"
+        };
         let controls = vec![
+            UiControl::button(
+                "ui:audio:now-playing",
+                format!("Now playing: {now_playing}"),
+                row(0),
+            )
+            .disabled(),
             UiControl {
                 id: "ui:audio:music".into(),
                 label: "Music volume".into(),
-                rect: row(0),
+                rect: row(1),
                 enabled: true,
                 visible: true,
                 kind: UiControlKind::Slider {
@@ -4670,27 +4776,64 @@ impl AnthologyMenus {
                 },
             },
             UiControl {
-                id: "ui:audio:shuffle".into(),
-                label: "Shuffle Quake II gameplay music".into(),
-                rect: row(1),
-                enabled: true,
-                visible: true,
-                kind: UiControlKind::Toggle {
-                    checked: self.settings.music_shuffle,
-                },
-            },
-            UiControl {
-                id: "ui:audio:menu-music".into(),
-                label: "Menu music".into(),
+                id: "ui:audio:playback-mode".into(),
+                label: "Gameplay music".into(),
                 rect: row(2),
                 enabled: true,
                 visible: true,
                 kind: UiControlKind::Choice {
-                    selected: self.settings.menu_music_track.clone(),
+                    selected: self.settings.music_playback_mode.clone(),
                     choices: vec![
-                        UiChoice::new("auto", "Automatic"),
-                        UiChoice::new("0", "Off"),
+                        UiChoice::new("map", "Match map (Default)"),
+                        UiChoice::new("shuffle", "Shuffle soundtrack"),
+                        UiChoice::new("loop", "Loop current track"),
+                        UiChoice::new("off", "Off"),
                     ],
+                },
+            },
+            UiControl {
+                id: "ui:audio:soundtrack".into(),
+                label: "Soundtrack source".into(),
+                rect: row(3),
+                enabled: true,
+                visible: true,
+                kind: UiControlKind::Choice {
+                    selected: self.settings.music_soundtrack_source.clone(),
+                    choices: self.soundtrack_source_choices(),
+                },
+            },
+            UiControl {
+                id: "ui:audio:track".into(),
+                label: "Track".into(),
+                rect: row(4),
+                enabled: true,
+                visible: true,
+                kind: UiControlKind::Choice {
+                    selected: self.settings.music_selected_track.clone(),
+                    choices: self.gameplay_track_choices(),
+                },
+            },
+            UiControl::button("ui:audio:music-pause", pause_label, row(5)),
+            UiControl::button("ui:audio:music-next", "Next track", row(6)),
+            UiControl {
+                id: "ui:audio:menu-music".into(),
+                label: "Menu music".into(),
+                rect: row(7),
+                enabled: true,
+                visible: true,
+                kind: UiControlKind::Choice {
+                    selected: self.settings.menu_music_track.clone(),
+                    choices: self.menu_music_choices(),
+                },
+            },
+            UiControl {
+                id: "ui:audio:pause-on-menu".into(),
+                label: "Pause music when game is paused".into(),
+                rect: row(8),
+                enabled: true,
+                visible: true,
+                kind: UiControlKind::Toggle {
+                    checked: self.settings.pause_music_on_menu,
                 },
             },
         ];
@@ -6731,6 +6874,23 @@ impl AnthologyMenus {
             }
             "ui:startup:llm" | "ui:settings:llm" => {
                 self.controller.open_menu(MENU_SETTINGS_LLM);
+                if self.settings.llm_configured
+                    && self.llm_view.models.is_empty()
+                    && !self.llm_view.catalog_loading
+                {
+                    self.llm_view.catalog_loading = true;
+                    out.push(MenuEffect::LlmRefreshModels);
+                }
+                return;
+            }
+            "ui:audio:music-pause" => {
+                out.push(MenuEffect::MusicTogglePause);
+                return;
+            }
+            "ui:audio:music-next" => {
+                // Switching to next track clears any single-track lock so skip works immediately.
+                self.settings.music_selected_track = "auto".to_string();
+                out.push(MenuEffect::MusicNextTrack);
                 return;
             }
             "ui:startup:bindings" => {
@@ -7645,7 +7805,17 @@ impl AnthologyMenus {
                 self.settings.efx_reverb = checked;
                 out.push(MenuEffect::ApplyPlayerSettings);
             }
-            "ui:audio:shuffle" => self.settings.music_shuffle = checked,
+            "ui:audio:shuffle" => {
+                self.settings.music_shuffle = checked;
+                self.settings.music_playback_mode = if checked {
+                    "shuffle".to_string()
+                } else {
+                    "map".to_string()
+                };
+            }
+            "ui:audio:pause-on-menu" => {
+                self.settings.pause_music_on_menu = checked;
+            }
             "ui:input:invert-mouse" => {
                 self.settings.invert_mouse = checked;
                 out.push(MenuEffect::ApplyPlayerSettings);
@@ -7911,6 +8081,21 @@ impl AnthologyMenus {
                         channels: self.settings.audio_channels,
                     });
                 }
+            }
+            "ui:audio:playback-mode" => {
+                self.settings.music_playback_mode = value.to_string();
+                self.settings.music_shuffle = value == "shuffle";
+                if value == "shuffle" || value == "map" {
+                    self.settings.music_selected_track = "auto".to_string();
+                }
+            }
+            "ui:audio:soundtrack" => {
+                self.settings.music_soundtrack_source = value.to_string();
+                self.settings.music_selected_track = "auto".to_string();
+                self.music_view.cache_key.clear();
+            }
+            "ui:audio:track" => {
+                self.settings.music_selected_track = value.to_string();
             }
             "ui:audio:menu-music" => self.settings.menu_music_track = value.to_string(),
             "ui:a11y:typeface" => self.settings.appearance.typeface = TypefaceMode::from_id(value),

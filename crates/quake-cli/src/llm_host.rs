@@ -15,10 +15,11 @@ use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use quake_core::llm_client::{
-    discover_api_models, discover_codex_models, login_subscription, parse_subscription,
-    refresh_subscription, request_chat_completions, request_codex, request_openai_responses,
-    LlmError, SubscriptionCredential, TransportRequest, OAUTH_AUTHORIZE_URL,
-    OAUTH_CALLBACK_PORT_DEFAULT, OAUTH_CALLBACK_TIMEOUT, OAUTH_TOKEN_URL, OPENAI_MODELS_BASE,
+    discover_api_models_at, discover_codex_models, login_subscription, parse_subscription,
+    refresh_subscription, request_chat_completions_with_history, request_codex_with_history,
+    request_openai_responses_with_history, LlmError, LlmTurn, SubscriptionCredential,
+    TransportRequest, OAUTH_AUTHORIZE_URL, OAUTH_CALLBACK_PORT_DEFAULT, OAUTH_CALLBACK_TIMEOUT,
+    OAUTH_TOKEN_URL, OPENAI_MODELS_BASE,
 };
 use quake_core::llm_session::{
     api_model, parse_other_service, parse_preferences, validate_api_key, validate_model,
@@ -88,7 +89,12 @@ pub struct LiveLlmHost {
     models_rx: Option<mpsc::Receiver<ModelDiscoveryResult>>,
     console_cancel: Option<Arc<AtomicBool>>,
     console_rx: Option<mpsc::Receiver<ConsoleRequestResult>>,
+    conversation: Vec<LlmTurn>,
+    pending_user_prompt: Option<String>,
 }
+
+/// Cap stored conversation history to the most recent 10 exchanges (20 turns).
+const MAX_CONVERSATION_TURNS: usize = 20;
 
 impl LiveLlmHost {
     /// Open and load `llm.json`, `chatgpt.key`, `other.key`, and `other.service` from `base_dir`.
@@ -112,6 +118,8 @@ impl LiveLlmHost {
             models_rx: None,
             console_cancel: None,
             console_rx: None,
+            conversation: Vec::new(),
+            pending_user_prompt: None,
         };
         host.load_from_disk();
         host
@@ -198,11 +206,7 @@ impl LiveLlmHost {
         } else if cat_status == CatalogLoadStatus::Loading {
             "Loading models... Settings can still be saved.".to_string()
         } else if let CatalogLoadStatus::Error(err) = cat_status {
-            if self.status_message.is_empty() {
-                err
-            } else {
-                self.status_message.clone()
-            }
+            err
         } else {
             self.status_message.clone()
         };
@@ -433,6 +437,7 @@ impl LiveLlmHost {
         let (tx, rx) = mpsc::channel();
         self.models_cancel = Some(cancelled);
         self.models_rx = Some(rx);
+        self.status_message.clear();
         self.catalog_status.insert(prov, CatalogLoadStatus::Loading);
 
         match prov {
@@ -450,7 +455,7 @@ impl LiveLlmHost {
                     return;
                 };
                 std::thread::spawn(move || {
-                    let res = discover_api_models(OPENAI_MODELS_BASE, &key, true, &cancel_bg)
+                    let res = discover_api_models_at(OPENAI_MODELS_BASE, &key, true, &cancel_bg)
                         .map(|m| (m, None))
                         .map_err(|e| e.text().to_string());
                     let _ = tx.send((prov, res));
@@ -466,13 +471,24 @@ impl LiveLlmHost {
                     self.other.base_url.clone()
                 };
                 std::thread::spawn(move || {
-                    let res = discover_api_models(&base_url, &key, false, &cancel_bg)
+                    let res = discover_api_models_at(&base_url, &key, false, &cancel_bg)
                         .map(|m| (m, None))
                         .map_err(|e| e.text().to_string());
                     let _ = tx.send((prov, res));
                 });
             }
         }
+    }
+
+    /// Clear stored multi-turn console conversation history (`llm_clear`).
+    pub fn clear_conversation(&mut self) {
+        self.conversation.clear();
+        self.pending_user_prompt = None;
+    }
+
+    /// Number of stored turns in the active LLM conversation.
+    pub fn conversation_turns(&self) -> usize {
+        self.conversation.len()
     }
 
     /// Start an asynchronous console `llm_ask` or `llm_exec` request on a background thread.
@@ -502,6 +518,7 @@ impl LiveLlmHost {
         let (tx, rx) = mpsc::channel();
         self.console_cancel = Some(cancelled);
         self.console_rx = Some(rx);
+        self.pending_user_prompt = Some(prompt.to_string());
 
         let effort = self
             .preferences
@@ -516,6 +533,7 @@ impl LiveLlmHost {
             reasoning_effort: effort,
             session_id: Some(format!("quake-anthology-rs-{}", std::process::id())),
         };
+        let history = self.conversation.clone();
         let sub_cred = self.chatgpt.subscription.clone();
         let api_key = self.chatgpt.api_key.clone();
         let other_key = self.other_key.clone();
@@ -528,14 +546,14 @@ impl LiveLlmHost {
                         let _ = tx.send((is_exec, Err("Subscription credential missing.".into())));
                         return;
                     };
-                    run_subscription_request(&req, cred, &cancel_bg)
+                    run_subscription_request(&req, &history, cred, &cancel_bg)
                 }
                 LlmProvider::Api => {
                     let Some(key) = api_key else {
                         let _ = tx.send((is_exec, Err("OpenAI API key missing.".into())));
                         return;
                     };
-                    request_openai_responses(&req, &key, &cancel_bg, None)
+                    request_openai_responses_with_history(&req, &history, &key, &cancel_bg, None)
                         .map(|text| (text, None))
                         .map_err(|e| e.text().to_string())
                 }
@@ -549,9 +567,11 @@ impl LiveLlmHost {
                     } else {
                         other_url
                     };
-                    request_chat_completions(&req, &url, &key, &cancel_bg, None)
-                        .map(|text| (text, None))
-                        .map_err(|e| e.text().to_string())
+                    request_chat_completions_with_history(
+                        &req, &history, &key, &url, &cancel_bg, None,
+                    )
+                    .map(|text| (text, None))
+                    .map_err(|e| e.text().to_string())
                 }
             };
             let _ = tx.send((is_exec, res));
@@ -560,6 +580,7 @@ impl LiveLlmHost {
     }
 
     pub fn cancel_console_request(&mut self) -> bool {
+        self.pending_user_prompt = None;
         if let Some(flag) = self.console_cancel.take() {
             flag.store(true, Ordering::SeqCst);
             self.console_rx = None;
@@ -639,11 +660,14 @@ impl LiveLlmHost {
                             }
                         }
                     }
+                    let count = models.len();
                     self.catalogs.insert(prov, models);
                     self.catalog_status.insert(prov, CatalogLoadStatus::Ready);
-                    if self.status_message.starts_with("Signed in") {
-                        self.status_message = "Signed in. Models loaded.".to_string();
-                    }
+                    self.status_message = if self.status_message.starts_with("Signed in") {
+                        format!("Signed in. Loaded {count} models.")
+                    } else {
+                        format!("Loaded {count} models.")
+                    };
                     out.changed = true;
                 }
                 Ok((prov, Err(err))) => {
@@ -670,6 +694,20 @@ impl LiveLlmHost {
                         self.chatgpt.subscription = Some(cred);
                         let _ = self.write_chatgpt();
                     }
+                    if let Some(user_prompt) = self.pending_user_prompt.take() {
+                        self.conversation.push(LlmTurn {
+                            role: "user".to_string(),
+                            text: user_prompt,
+                        });
+                        self.conversation.push(LlmTurn {
+                            role: "assistant".to_string(),
+                            text: text.clone(),
+                        });
+                        if self.conversation.len() > MAX_CONVERSATION_TURNS {
+                            let excess = self.conversation.len() - MAX_CONVERSATION_TURNS;
+                            self.conversation.drain(..excess);
+                        }
+                    }
                     if is_exec {
                         for line in text.lines() {
                             for part in line.split(';') {
@@ -693,12 +731,14 @@ impl LiveLlmHost {
                 Ok((_, Err(err))) => {
                     self.console_rx = None;
                     self.console_cancel = None;
+                    self.pending_user_prompt = None;
                     out.console_lines.push(format!("LLM error: {err}"));
                     out.changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.console_rx = None;
                     self.console_cancel = None;
+                    self.pending_user_prompt = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -824,18 +864,20 @@ fn fetch_subscription_models(
 
 fn run_subscription_request(
     req: &TransportRequest,
+    history: &[LlmTurn],
     cred: SubscriptionCredential,
     cancelled: &AtomicBool,
 ) -> Result<(String, Option<SubscriptionCredential>), String> {
     let (cred, refreshed) =
         ensure_fresh_subscription(cred, cancelled).map_err(|e| e.text().to_string())?;
-    match request_codex(req, &cred.access_token, cancelled, None) {
+    match request_codex_with_history(req, history, &cred.access_token, cancelled, None) {
         Ok(text) => Ok((text, refreshed.then_some(cred))),
         Err(err) if err.status() == Some(401) => {
             let renewed = refresh_subscription(OAUTH_TOKEN_URL, &cred, cancelled)
                 .map_err(|e| e.text().to_string())?;
-            let text = request_codex(req, &renewed.access_token, cancelled, None)
-                .map_err(|e| e.text().to_string())?;
+            let text =
+                request_codex_with_history(req, history, &renewed.access_token, cancelled, None)
+                    .map_err(|e| e.text().to_string())?;
             Ok((text, Some(renewed)))
         }
         Err(err) => Err(err.text().to_string()),
@@ -969,6 +1011,8 @@ fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
 pub fn fallback_models_for_provider(provider: &str) -> Vec<LlmModel> {
     match provider {
         "chatgpt-subscription" => [
+            "gpt-6.2-sol",
+            "gpt-5.4",
             "gpt-5.3-codex",
             "gpt-5.2-codex",
             "gpt-5.1-codex-mini",
@@ -977,7 +1021,7 @@ pub fn fallback_models_for_provider(provider: &str) -> Vec<LlmModel> {
         .iter()
         .map(|id| api_model(id))
         .collect(),
-        _ => ["gpt-5", "gpt-4.1", "gpt-4.1-mini", "o4-mini"]
+        _ => ["gpt-5.4", "gpt-5", "gpt-4.1", "gpt-4.1-mini", "o4-mini"]
             .iter()
             .map(|id| api_model(id))
             .collect(),
@@ -1135,5 +1179,104 @@ mod tests {
         assert_eq!(cred.access_token, "tok_abc");
         assert_eq!(cred.refresh_token, "ref_xyz");
         assert_eq!(cred.token_type, "Bearer");
+    }
+
+    #[test]
+    fn codex_models_url_uses_modern_client_version_and_chat_sends_multiturn_history() {
+        let url = quake_core::llm_client::codex_models_url();
+        assert!(
+            url.starts_with("https://chatgpt.com/backend-api/codex/models?client_version="),
+            "unexpected codex models url: {url}"
+        );
+        assert!(
+            !url.ends_with("0.162.1"),
+            "codex models url must not remain pinned to old 0.162.1: {url}"
+        );
+
+        // Verify multi-turn conversation history is serialized into `/chat/completions` requests.
+        let srv = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock llm");
+        let port = srv.local_addr().unwrap().port();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let cap_clone = Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = srv.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                            let cl: usize = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= hdr_end + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            *cap_clone.lock().unwrap() = String::from_utf8_lossy(&raw).into_owned();
+            let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Secret is ahead-left.\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let req = TransportRequest {
+            model: "test-model".into(),
+            prompt: "where is that secret?".into(),
+            instructions: "Map: e1m1".into(),
+            session_instructions: None,
+            session_id: None,
+            reasoning_effort: None,
+        };
+        let history = vec![
+            LlmTurn {
+                role: "user".into(),
+                text: "I am on e1m1".into(),
+            },
+            LlmTurn {
+                role: "assistant".into(),
+                text: "Got it, e1m1.".into(),
+            },
+        ];
+        let cancelled = AtomicBool::new(false);
+        let reply = request_chat_completions_with_history(
+            &req,
+            &history,
+            "sk-test-key",
+            &format!("http://127.0.0.1:{port}"),
+            &cancelled,
+            None,
+        )
+        .expect("chat completions request succeeds");
+        handle.join().unwrap();
+        assert_eq!(reply, "Secret is ahead-left.");
+        let body = captured.lock().unwrap();
+        assert!(body.contains("Bearer sk-test-key"), "auth header missing");
+        assert!(body.contains("I am on e1m1"), "prior user turn missing");
+        assert!(
+            body.contains("Got it, e1m1."),
+            "prior assistant turn missing"
+        );
+        assert!(
+            body.contains("where is that secret?"),
+            "current turn missing"
+        );
     }
 }

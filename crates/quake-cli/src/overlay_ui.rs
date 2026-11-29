@@ -1526,6 +1526,26 @@ const CONSOLE_CATALOG: &[(&str, &str)] = &[
         "music_volume [0.0..1.0] - get or set music volume",
     ),
     (
+        "music_next",
+        "music_next - skip to the next soundtrack track",
+    ),
+    ("music_pause", "music_pause - pause background music"),
+    ("music_resume", "music_resume - resume background music"),
+    (
+        "music_info",
+        "music_info - show current soundtrack and track",
+    ),
+    (
+        "llm_ask",
+        "llm_ask <question> - ask the built-in LLM assistant",
+    ),
+    (
+        "llm_exec",
+        "llm_exec <request> - translate natural language to console commands",
+    ),
+    ("llm_clear", "llm_clear - clear LLM conversation history"),
+    ("llm_cancel", "llm_cancel - cancel an in-flight LLM request"),
+    (
         "hud_style",
         "hud_style <native|compact|minimal> - switch HUD layout style",
     ),
