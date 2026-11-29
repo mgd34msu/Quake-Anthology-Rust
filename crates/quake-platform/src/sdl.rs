@@ -1051,6 +1051,15 @@ pub const SDL2_VIDEO_SYMBOLS: &[SdlSymbol] = &[
         "ptr",
     ),
     sym("SDL_DestroyWindow", &["ptr"], "void"),
+    sym("SDL_SetWindowIcon", &["ptr", "ptr"], "void"),
+    sym(
+        "SDL_CreateRGBSurfaceFrom",
+        &[
+            "buffer", "i32", "i32", "i32", "i32", "u32", "u32", "u32", "u32",
+        ],
+        "ptr",
+    ),
+    sym("SDL_FreeSurface", &["ptr"], "void"),
     sym("SDL_GetWindowID", &["ptr"], "u32"),
     sym("SDL_GetWindowFlags", &["ptr"], "u32"),
     sym("SDL_SetWindowSize", &["ptr", "i32", "i32"], "void"),
@@ -1976,6 +1985,16 @@ pub trait SdlVideoHost {
     fn open_url(&mut self, _url: &str) -> Result<(), String> {
         Err("SDL_OpenURL is not implemented".to_string())
     }
+    /// `SDL_SetWindowIcon` from packed RGBA8888 pixels (`width * height * 4` bytes).
+    fn set_window_icon_rgba(
+        &mut self,
+        _window: usize,
+        _width: i32,
+        _height: i32,
+        _rgba: &[u8],
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// `SDL_SetClipboardText`.
     fn set_clipboard_text(&mut self, _text: &str) -> Result<(), String> {
         Err("SDL_SetClipboardText is not implemented".to_string())
@@ -2825,6 +2844,18 @@ impl SdlWindowDevice {
         validate_swap_interval(interval)?;
         self.make_current(host)?;
         host.gl_set_swap_interval(interval)
+    }
+
+    /// Sets the OS window icon from packed RGBA8888 pixel data (`width * height * 4` bytes).
+    pub fn set_icon_rgba(
+        &self,
+        host: &mut impl SdlVideoHost,
+        width: i32,
+        height: i32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        self.opened()?;
+        host.set_window_icon_rgba(self.window, width, height, rgba)
     }
 
     /// `swapInterval` readback: -1, 0, or 1 only.

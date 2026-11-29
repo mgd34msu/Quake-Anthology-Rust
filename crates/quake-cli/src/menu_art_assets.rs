@@ -25,10 +25,21 @@ const MENU_PANEL_PNG: &[u8] = include_bytes!("../../../assets/ui/menu-panel.png"
 #[cfg(test)]
 const MENU_FOCUS_PNG: &[u8] = include_bytes!("../../../assets/ui/menu-focus.png");
 const SPLASH_TITLE_PNG: &[u8] = include_bytes!("../../../assets/ui/title.png");
+const WINDOW_ICON_PNG: &[u8] =
+    include_bytes!("../../../assets/icons/linux/hicolor/256x256/apps/quake-anthology.png");
 
 /// Decode the embedded splash screen artwork (`assets/ui/title.png`).
 pub fn decode_splash_title() -> Result<PngImage, String> {
     decode_png(SPLASH_TITLE_PNG, "assets/ui/title.png").map_err(|e| e.to_string())
+}
+
+/// Decode the embedded 256x256 transparent application window icon.
+pub fn decode_window_icon() -> Result<PngImage, String> {
+    decode_png(
+        WINDOW_ICON_PNG,
+        "assets/icons/linux/hicolor/256x256/apps/quake-anthology.png",
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Uploaded menu artwork textures.
@@ -215,5 +226,17 @@ mod tests {
             assert!(decoded.width > 0 && decoded.height > 0, "{name} empty");
             assert_eq!(decoded.pixels.len(), decoded.width * decoded.height * 4);
         }
+    }
+
+    #[test]
+    fn embedded_window_icon_decodes_to_256x256_rgba() {
+        let icon = decode_window_icon().expect("embedded window icon should decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.pixels.len(), 256 * 256 * 4);
+        assert!(
+            icon.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+            "window icon should contain opaque pixels"
+        );
     }
 }

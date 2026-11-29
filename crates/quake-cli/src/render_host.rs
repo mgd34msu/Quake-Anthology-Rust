@@ -177,7 +177,18 @@ impl DisplaySession {
 
         let window = {
             let mut host = host_rc.borrow_mut();
-            SdlWindowDevice::open(&mut *host, &opts, None)?
+            let win = SdlWindowDevice::open(&mut *host, &opts, None)?;
+            if !hidden {
+                if let Ok(icon) = crate::menu_art_assets::decode_window_icon() {
+                    let _ = win.set_icon_rgba(
+                        &mut *host,
+                        icon.width as i32,
+                        icon.height as i32,
+                        &icon.pixels,
+                    );
+                }
+            }
+            win
         };
         let (vsync_active, draw_w, draw_h) = {
             let mut host = host_rc.borrow_mut();
@@ -255,7 +266,18 @@ impl DisplaySession {
         opts.resizable = !hidden;
         let window = {
             let mut host = host_rc.borrow_mut();
-            SdlWindowDevice::open(&mut *host, &opts, None)?
+            let win = SdlWindowDevice::open(&mut *host, &opts, None)?;
+            if !hidden {
+                if let Ok(icon) = crate::menu_art_assets::decode_window_icon() {
+                    let _ = win.set_icon_rgba(
+                        &mut *host,
+                        icon.width as i32,
+                        icon.height as i32,
+                        &icon.pixels,
+                    );
+                }
+            }
+            win
         };
         let (draw_w, draw_h) = {
             let mut host = host_rc.borrow_mut();

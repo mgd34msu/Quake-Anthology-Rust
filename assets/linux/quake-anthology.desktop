@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Quake Anthology
+GenericName=First-Person Shooter
+Comment=Quake, Quake II, and Quake III Arena in one unified engine
+Exec=quake-anthology
+Icon=quake-anthology
+Terminal=false
+Categories=Game;ActionGame;Shooter;
+StartupNotify=true
+StartupWMClass=quake-anthology

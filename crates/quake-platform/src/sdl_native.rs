@@ -106,6 +106,10 @@ impl SdlVideoHost for NativeSdlVideoHost {
         if (subsystem & crate::sdl::SDL_VIDEO_SUBSYSTEM) != 0 {
             let _ = self.set_hint(crate::sdl::SDL_HINT_MOUSE_RELATIVE_MODE_WARP, "0");
             let _ = self.set_hint(crate::sdl::SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0");
+            // Match `quake-anthology.desktop` (`StartupWMClass=quake-anthology`) on Wayland/X11.
+            let _ = self.set_hint("SDL_APP_NAME", "Quake Anthology");
+            let _ = self.set_hint("SDL_VIDEO_WAYLAND_WMCLASS", "quake-anthology");
+            let _ = self.set_hint("SDL_VIDEO_X11_WMCLASS", "quake-anthology");
         }
         let f: unsafe extern "C" fn(u32) -> c_int =
             unsafe { std::mem::transmute(sym_addr(&self.handle, "SDL_InitSubSystem")) };
@@ -836,6 +840,71 @@ impl SdlVideoHost for NativeSdlVideoHost {
         } else {
             Err(self.sdl_error())
         }
+    }
+
+    fn set_window_icon_rgba(
+        &mut self,
+        window: usize,
+        width: i32,
+        height: i32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        if width <= 0 || height <= 0 {
+            return Err(format!("Invalid window icon dimensions {width}x{height}"));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "Window icon dimensions overflow".to_string())?;
+        if rgba.len() != expected {
+            return Err(format!(
+                "Window icon RGBA buffer length mismatch: expected {expected}, got {}",
+                rgba.len()
+            ));
+        }
+        let (rmask, gmask, bmask, amask): (u32, u32, u32, u32) = if cfg!(target_endian = "little") {
+            (0x0000_00ff, 0x0000_ff00, 0x00ff_0000, 0xff00_0000)
+        } else {
+            (0xff00_0000, 0x00ff_0000, 0x0000_ff00, 0x0000_00ff)
+        };
+        let create_surface: unsafe extern "C" fn(
+            *mut c_void,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            u32,
+            u32,
+            u32,
+            u32,
+        ) -> *mut c_void =
+            unsafe { std::mem::transmute(sym_addr(&self.handle, "SDL_CreateRGBSurfaceFrom")) };
+        let set_icon: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+            unsafe { std::mem::transmute(sym_addr(&self.handle, "SDL_SetWindowIcon")) };
+        let free_surface: unsafe extern "C" fn(*mut c_void) =
+            unsafe { std::mem::transmute(sym_addr(&self.handle, "SDL_FreeSurface")) };
+
+        let surface = unsafe {
+            create_surface(
+                rgba.as_ptr() as *mut c_void,
+                width as c_int,
+                height as c_int,
+                32,
+                (width * 4) as c_int,
+                rmask,
+                gmask,
+                bmask,
+                amask,
+            )
+        };
+        if surface.is_null() {
+            return Err(format!("SDL_CreateRGBSurfaceFrom: {}", self.sdl_error()));
+        }
+        unsafe {
+            set_icon(window as *mut c_void, surface);
+            free_surface(surface);
+        }
+        Ok(())
     }
 
     fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
