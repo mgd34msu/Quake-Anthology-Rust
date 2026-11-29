@@ -6201,6 +6201,10 @@ impl LevelGameplay {
                                             if (spawnflags & 8) != 0 {
                                                 required_key |= KeyFlags::GOLD;
                                             }
+                                            // QDOOM (`e1m3_q1..e1m9_q1`) uses spawnflag 64 for Blue Keycard doors.
+                                            if (spawnflags & 64) != 0 {
+                                                required_key |= KeyFlags::BLUE_KEY;
+                                            }
                                         }
                                         if !required_key.is_empty() {
                                             // Authentic `doors.qc:456`: key doors stay permanently open once unlocked!
@@ -6511,12 +6515,14 @@ impl LevelGameplay {
                         enemies.push(enemy);
                     }
                 } else {
-                    let (mut eff_class, eff_family) = resolve_cross_game_monster_classname(
-                        &classname,
-                        map_family,
-                        enemy_family,
-                        monster_overrides,
-                    );
+                    let (mut eff_class, eff_family) =
+                        resolve_cross_game_monster_classname_for_product(
+                            &classname,
+                            map_family,
+                            enemy_family,
+                            enemy_product,
+                            monster_overrides,
+                        );
                     // When mixing Q2 enemies onto Q1 maps without an explicit override, mix Q2's
                     // iconic Blaster Guard (`monster_soldier_light`) and Shotgun Guard (`monster_soldier`)
                     // across `monster_army` placements (just like Q2 `base1`!).
@@ -6538,6 +6544,12 @@ impl LevelGameplay {
                         spawnflags,
                         targetname.clone(),
                     ) {
+                        if matches!(
+                            eff_class.as_str(),
+                            "misc_explobox" | "misc_explobox2" | "explosivebarrel"
+                        ) {
+                            enemy.model_bank = SoundBank::Map;
+                        }
                         enemy.actor_slot = 10 + enemies.len();
                         // Authentic Q2 `item`, `deathtarget`, `healthtarget`, `itemtarget`, `combattarget` (`g_monster.c`)!
                         enemy.item_drop = quake_formats::q1_entity_value(ent, "item")
@@ -26470,6 +26482,25 @@ impl LevelGameplay {
                         _ => &["monster_wrath", "monster_hell_knight", "monster_demon1"],
                     };
                     (r, &["monster_shambler", "monster_wrath"])
+                } else if ep_low.contains("qdoom") {
+                    let r: &[&str] = match wave {
+                        1 => &["monster_zombieman", "monster_shotgunguy"],
+                        2 => &["monster_zombieman", "monster_shotgunguy", "monster_imp"],
+                        3 | 4 => &[
+                            "monster_shotgunguy",
+                            "monster_imp",
+                            "monster_pinky",
+                            "monster_chainguy",
+                        ],
+                        _ => &[
+                            "monster_imp",
+                            "monster_pinky",
+                            "monster_cacodemon",
+                            "monster_hellknight",
+                            "monster_revenant",
+                        ],
+                    };
+                    (r, &["monster_baron", "monster_arachnotron"])
                 } else if ep_low.contains("mg3") {
                     let r: &[&str] = match wave {
                         1 => &["monster_army", "monster_demodog"],
@@ -28212,6 +28243,125 @@ fn classify_pickup(
                 "misc/medkey.wav",
                 PickupEffect::Key { bit: 2 },
             ),
+            // QDOOM Doom pickups & keycards (`qdoom/pak0.pak`):
+            "medikit" => make(
+                "progs/media0.spr",
+                0,
+                "MEDIKIT +25".to_string(),
+                "items/health1.wav",
+                PickupEffect::Health {
+                    amount: 25,
+                    max: 100,
+                },
+            ),
+            "stimpack" => make(
+                "progs/stima0.spr",
+                0,
+                "STIMPACK +10".to_string(),
+                "items/r_item1.wav",
+                PickupEffect::Health {
+                    amount: 10,
+                    max: 100,
+                },
+            ),
+            "health_bonus" => make(
+                "progs/bon1a.spr",
+                0,
+                "HEALTH BONUS +1".to_string(),
+                "items/r_item1.wav",
+                PickupEffect::Health {
+                    amount: 1,
+                    max: 200,
+                },
+            ),
+            "soulsphere" => make(
+                "progs/soula0.spr",
+                0,
+                "SUPERCHARGE +100".to_string(),
+                "items/r_item2.wav",
+                PickupEffect::Health {
+                    amount: 100,
+                    max: 200,
+                },
+            ),
+            "green_armor" => make(
+                "progs/arm1a.spr",
+                0,
+                "GREEN ARMOR +100".to_string(),
+                "items/armor1.wav",
+                PickupEffect::Armor {
+                    amount: 100,
+                    max: 100,
+                    armor_type: 0.3,
+                    additive: false,
+                },
+            ),
+            "blue_armor" => make(
+                "progs/arm2a.spr",
+                0,
+                "MEGA ARMOR +200".to_string(),
+                "items/armor1.wav",
+                PickupEffect::Armor {
+                    amount: 200,
+                    max: 200,
+                    armor_type: 0.5,
+                    additive: false,
+                },
+            ),
+            "armor_bonus" => make(
+                "progs/bon2a.spr",
+                0,
+                "ARMOR BONUS +1".to_string(),
+                "items/armor1.wav",
+                PickupEffect::Armor {
+                    amount: 1,
+                    max: 200,
+                    armor_type: 0.3,
+                    additive: true,
+                },
+            ),
+            "doombackpack" => {
+                let pools = map_ammo_to_weapon_family("q1:ammo/shells", family, weapon_family);
+                make(
+                    "progs/bpaka0.spr",
+                    0,
+                    "BACKPACK".to_string(),
+                    "weapons/lock4.wav",
+                    PickupEffect::Backpack {
+                        pools,
+                        amount: 20,
+                        weapon_slot: Some(1),
+                    },
+                )
+            }
+            // QDOOM keycards match `func_door` spawnflags (`16` = Red/SILVER, `8` = Yellow/GOLD, `64` = Blue/BLUE_KEY).
+            "red_item_keycard" => make(
+                "progs/rkeya.spr",
+                0,
+                "RED KEYCARD".to_string(),
+                "misc/basekey.wav",
+                PickupEffect::Key {
+                    bit: KeyFlags::SILVER.bits(),
+                },
+            ),
+            "yellow_item_keycard" => make(
+                "progs/ykeya0.spr",
+                0,
+                "YELLOW KEYCARD".to_string(),
+                "misc/basekey.wav",
+                PickupEffect::Key {
+                    bit: KeyFlags::GOLD.bits(),
+                },
+            ),
+            "blue_item_keycard" => make(
+                "progs/bkeya0.spr",
+                0,
+                "BLUE KEYCARD".to_string(),
+                "misc/basekey.wav",
+                PickupEffect::Key {
+                    bit: KeyFlags::BLUE_KEY.bits(),
+                },
+            ),
             "item_sigil" => {
                 let (model, bit, name) = if (spawnflags & 32) != 0 {
                     ("progs/mg1_rune6.mdl", 32, "RUNE OF DIMENSION 6")
@@ -29479,6 +29629,86 @@ fn monster_sounds(family: GameFamily, classname: &str) -> MonsterSoundSet {
                 pain: "knight/khurt.wav",
                 death: "knight/kdeath.wav",
             },
+            // QDOOM Doom monsters (`qdoom/pak0.pak`):
+            "monster_zombieman" => MonsterSoundSet {
+                sight: "zombieman/DSPOSIT1.wav",
+                idle: "zombieman/DSPOSACT.wav",
+                attack: "zombieman/DSPISTOL.wav",
+                pain: "zombieman/DSPOPAIN.wav",
+                death: "zombieman/DSPODTH1.wav",
+            },
+            "monster_shotgunguy" => MonsterSoundSet {
+                sight: "shotgunguy/DSPOSIT1.wav",
+                idle: "shotgunguy/DSPOSACT.wav",
+                attack: "shotgunguy/DSSHOTGN.wav",
+                pain: "shotgunguy/DSPOPAIN.wav",
+                death: "shotgunguy/DSPODTH1.wav",
+            },
+            "monster_chainguy" => MonsterSoundSet {
+                sight: "chainguy/DSPOSIT1.wav",
+                idle: "chainguy/DSPOSACT.wav",
+                attack: "chainguy/DSSHOTGN.wav",
+                pain: "chainguy/DSPOPAIN.wav",
+                death: "chainguy/DSPODTH1.wav",
+            },
+            "monster_imp" => MonsterSoundSet {
+                sight: "imp/DSBGSIT1.wav",
+                idle: "imp/DSBGACT.wav",
+                attack: "imp/DSFIRSHT.wav",
+                pain: "imp/DSPOPAIN.wav",
+                death: "imp/DSBGDTH1.wav",
+            },
+            "monster_pinky" | "monster_spectre" => MonsterSoundSet {
+                sight: "pinky/DSSGTSIT.wav",
+                idle: "pinky/DSDMACT.wav",
+                attack: "pinky/DSSGTATK.wav",
+                pain: "pinky/DSDMPAIN.wav",
+                death: "pinky/DSSGTDTH.wav",
+            },
+            "monster_cacodemon" | "monster_painelemental" => MonsterSoundSet {
+                sight: "cacodemon/DSCACSIT.wav",
+                idle: "cacodemon/DSDMACT.wav",
+                attack: "cacodemon/DSFIRSHT.wav",
+                pain: "cacodemon/DSDMPAIN.wav",
+                death: "cacodemon/DSCACDTH.wav",
+            },
+            "monster_baron" | "monster_hellknight" => MonsterSoundSet {
+                sight: "baron/DSBRSSIT.wav",
+                idle: "baron/DSDMACT.wav",
+                attack: "baron/DSFIRSHT.wav",
+                pain: "baron/DSDMPAIN.wav",
+                death: "baron/DSBRSDTH.wav",
+            },
+            "monster_fatso" | "monster_mancubus" => MonsterSoundSet {
+                sight: "fatso/DSMANSIT.wav",
+                idle: "fatso/DSDMACT.wav",
+                attack: "fatso/DSFIRSHT.wav",
+                pain: "fatso/DSMNPAIN.wav",
+                death: "fatso/DSMANDTH.wav",
+            },
+            "monster_arachnotron" | "monster_spidermastermind" | "monster_spidermaster" => {
+                MonsterSoundSet {
+                    sight: "arach/DSBSPSIT.wav",
+                    idle: "arach/DSBSPACT.wav",
+                    attack: "arach/DSPLASMA.wav",
+                    pain: "arach/DSDMPAIN.wav",
+                    death: "arach/DSBSPDTH.wav",
+                }
+            }
+            "monster_archvile" => MonsterSoundSet {
+                sight: "archvile/dsvilsit.wav",
+                idle: "archvile/dsvilact.wav",
+                attack: "archvile/dsflame.wav",
+                pain: "archvile/dsvipain.wav",
+                death: "archvile/dsvildth.wav",
+            },
+            "monster_cyberdemon" => MonsterSoundSet {
+                sight: "cyberdemon/DSCYBSIT.wav",
+                idle: "cyberdemon/DSDMACT.wav",
+                attack: "cyberdemon/DSRLAUNC.wav",
+                pain: "cyberdemon/DSDMPAIN.wav",
+                death: "cyberdemon/DSCYBDTH.wav",
+            },
             _ => MonsterSoundSet {
                 sight: "soldier/sight1.wav",
                 idle: "soldier/idle.wav",
@@ -29783,26 +30013,33 @@ fn q3_bot_character_for_classname(classname: &str) -> &str {
         };
     }
     match classname {
-        "monster_army" | "monster_soldier_light" => "sarge",
+        "monster_army" | "monster_soldier_light" | "monster_zombieman" => "sarge",
         "monster_dog" | "monster_demodog" | "monster_fish" | "monster_soldier"
-        | "monster_soldier_ss" | "monster_parasite" | "monster_flyer" | "monster_stalker"
-        | "monster_gekk" => "grunt",
+        | "monster_soldier_ss" | "monster_shotgunguy" | "monster_parasite" | "monster_flyer"
+        | "monster_stalker" | "monster_gekk" => "grunt",
         "monster_knight"
         | "monster_ranged_knight"
         | "monster_zombie"
         | "monster_mummy"
         | "monster_gremlin"
+        | "monster_lostsoul"
         | "monster_soldier_ripper"
         | "monster_soldier_lasergun" => "anarki",
         "monster_enforcer"
         | "monster_wizard"
+        | "monster_imp"
+        | "monster_chainguy"
         | "monster_infantry"
         | "monster_hover"
         | "monster_daedalus"
         | "monster_soldier_hypergun" => "slash",
-        "monster_ogre" | "monster_demon1" | "monster_scourge" | "monster_gunner"
-        | "monster_berserk" | "monster_mutant" | "monster_medic" => "visor",
+        "monster_ogre" | "monster_demon1" | "monster_pinky" | "monster_spectre"
+        | "monster_revenant" | "monster_scourge" | "monster_gunner" | "monster_berserk"
+        | "monster_mutant" | "monster_medic" => "visor",
         "monster_hell_knight"
+        | "monster_hellknight"
+        | "monster_cacodemon"
+        | "monster_painelemental"
         | "monster_boss_ogre"
         | "monster_wrath"
         | "monster_guncmdr"
@@ -29810,25 +30047,182 @@ fn q3_bot_character_for_classname(classname: &str) -> &str {
         | "monster_chick_heat"
         | "monster_brain"
         | "monster_medic_commander" => "major",
-        "monster_shalrath" | "monster_tarbaby" | "monster_gladiator" | "monster_gladb"
+        "monster_shalrath"
+        | "monster_tarbaby"
+        | "monster_fatso"
+        | "monster_mancubus"
+        | "monster_arachnotron"
+        | "monster_gladiator"
+        | "monster_gladb"
         | "monster_arachnid" => "uriel",
         _ => "xaero",
+    }
+}
+
+fn is_doom_monster_classname(classname: &str) -> bool {
+    matches!(
+        classname,
+        "monster_zombieman"
+            | "monster_shotgunguy"
+            | "monster_chainguy"
+            | "monster_imp"
+            | "monster_pinky"
+            | "monster_spectre"
+            | "monster_lostsoul"
+            | "monster_cacodemon"
+            | "monster_hellknight"
+            | "monster_revenant"
+            | "monster_fatso"
+            | "monster_mancubus"
+            | "monster_arachnotron"
+            | "monster_painelemental"
+            | "monster_archvile"
+            | "monster_baron"
+            | "monster_cyberdemon"
+            | "monster_spidermastermind"
+            | "monster_spidermaster"
+    )
+}
+
+/// Map a QDOOM Doom monster classname to an equivalent tier monster in Q1 or Q2.
+fn map_doom_monster_to_family(classname: &str, target_family: GameFamily) -> Option<&'static str> {
+    match target_family {
+        GameFamily::Q1 => match classname {
+            "monster_zombieman" => Some("monster_army"),
+            "monster_shotgunguy" | "monster_chainguy" => Some("monster_enforcer"),
+            "monster_imp" => Some("monster_knight"),
+            "monster_pinky" | "monster_spectre" => Some("monster_demon1"),
+            "monster_lostsoul" | "monster_cacodemon" | "monster_painelemental" => {
+                Some("monster_wizard")
+            }
+            "monster_hellknight" => Some("monster_hell_knight"),
+            "monster_revenant" | "monster_fatso" | "monster_mancubus" => Some("monster_ogre"),
+            "monster_arachnotron" | "monster_archvile" => Some("monster_shalrath"),
+            "monster_baron"
+            | "monster_cyberdemon"
+            | "monster_spidermastermind"
+            | "monster_spidermaster" => Some("monster_shambler"),
+            _ => None,
+        },
+        GameFamily::Q2 => match classname {
+            "monster_zombieman" => Some("monster_soldier_light"),
+            "monster_shotgunguy" => Some("monster_soldier"),
+            "monster_chainguy" => Some("monster_soldier_ss"),
+            "monster_imp" => Some("monster_infantry"),
+            "monster_pinky" | "monster_spectre" => Some("monster_berserk"),
+            "monster_lostsoul" => Some("monster_flyer"),
+            "monster_cacodemon" => Some("monster_hover"),
+            "monster_painelemental" => Some("monster_medic"),
+            "monster_hellknight" => Some("monster_gunner"),
+            "monster_revenant" => Some("monster_chick"),
+            "monster_fatso" | "monster_mancubus" => Some("monster_tank"),
+            "monster_arachnotron" | "monster_baron" => Some("monster_gladiator"),
+            "monster_archvile" => Some("monster_medic_commander"),
+            "monster_cyberdemon" | "monster_spidermastermind" | "monster_spidermaster" => {
+                Some("monster_supertank")
+            }
+            _ => None,
+        },
+        GameFamily::Q3 => None,
+    }
+}
+
+/// Map standard Q1/Q2 monsters onto QDOOM Doom monsters when the player explicitly
+/// selects `qdoom` as the Custom Game Monsters pack on a non-QDOOM map.
+fn map_quake_monster_to_qdoom(classname: &str) -> Option<&'static str> {
+    match classname {
+        "monster_army" | "monster_soldier_light" => Some("monster_zombieman"),
+        "monster_enforcer" | "monster_soldier" => Some("monster_shotgunguy"),
+        "monster_soldier_ss"
+        | "monster_soldier_ripper"
+        | "monster_soldier_hypergun"
+        | "monster_soldier_lasergun" => Some("monster_chainguy"),
+        "monster_knight" | "monster_ranged_knight" | "monster_infantry" => Some("monster_imp"),
+        "monster_dog" | "monster_demodog" | "monster_demon1" | "monster_berserk"
+        | "monster_mutant" | "monster_parasite" | "monster_gekk" => Some("monster_pinky"),
+        "monster_wizard" | "monster_flyer" | "monster_hover" | "monster_floater" => {
+            Some("monster_cacodemon")
+        }
+        "monster_tarbaby" | "monster_fish" | "monster_stalker" => Some("monster_lostsoul"),
+        "monster_hell_knight" | "monster_chick" | "monster_chick_heat" => {
+            Some("monster_hellknight")
+        }
+        "monster_ogre" | "monster_ogre_marksman" | "monster_gunner" | "monster_guncmdr" => {
+            Some("monster_revenant")
+        }
+        "monster_brain" | "monster_medic" | "monster_medic_commander" => Some("monster_archvile"),
+        "monster_shalrath" | "monster_gladiator" | "monster_gladb" | "monster_arachnid" => {
+            Some("monster_arachnotron")
+        }
+        "monster_shambler" | "monster_tank" | "monster_tank_commander" => Some("monster_baron"),
+        "monster_boss" | "monster_supertank" | "monster_jorg" | "monster_makron" => {
+            Some("monster_cyberdemon")
+        }
+        _ => None,
+    }
+}
+
+/// Normalize custom Q1/Q2 addon monster variants (e.g. Enyo, Rubicon 2, Honey,
+/// Spiritworld, MG3, Quaddicted addons) onto a known canonical monster classname.
+fn normalize_addon_monster_classname(classname: &str) -> Option<&'static str> {
+    match classname {
+        "monster_army_infected" | "monster_axegrunt" => Some("monster_army"),
+        "monster_enforcer_infected" | "monster_nailgrunt" | "monster_centurion" => {
+            Some("monster_enforcer")
+        }
+        "monster_ogre_rocket" | "monster_dreadnaught" | "monster_floyd" => Some("monster_ogre"),
+        "monster_bambler" | "monster_gold_king" | "monster_boss_final" | "monster_oldone_new" => {
+            Some("monster_shambler")
+        }
+        "monster_babby" => Some("monster_tarbaby"),
+        "monster_shalrath_turret" => Some("monster_shalrath"),
+        "monster_ghost" | "monster_orb" => Some("monster_wizard"),
+        "monster_bear" => Some("monster_demon1"),
+        _ => None,
+    }
+}
+
+fn fallback_unknown_monster_for_family(classname: &str, enemy_family: GameFamily) -> &'static str {
+    let hash = classname.bytes().fold(0u32, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    match enemy_family {
+        GameFamily::Q1 => match hash % 5 {
+            0 => "monster_army",
+            1 => "monster_knight",
+            2 => "monster_enforcer",
+            3 => "monster_ogre",
+            _ => "monster_demon1",
+        },
+        GameFamily::Q2 => match hash % 5 {
+            0 => "monster_soldier_light",
+            1 => "monster_soldier",
+            2 => "monster_infantry",
+            3 => "monster_gunner",
+            _ => "monster_berserk",
+        },
+        GameFamily::Q3 => "monster_army",
     }
 }
 
 /// Cross-game monster replacement table backed directly by `quake_content::monster_roster`
 /// (exact 1:1 port of TS `src/content/monsters/roster.ts`):
 /// - Honors explicit per-monster custom overrides (`monster_overrides`) when set.
-/// - Applies exact `Q1_ROLES`/`Q2_ROLES`/`PREFERRED` role mapping + `monster_dog <-> monster_parasite`
-///   and keeps Boss / Special monsters `MapDefined` (map-native) just like TS!
-pub fn resolve_cross_game_monster_classname(
+/// - Preserves native QDOOM Doom sprite monsters when `enemy_product` is `qdoom`, maps Doom
+///   monsters onto Q1/Q2/Q3 tiers when another enemy pack is selected in Custom Game, and
+///   normalizes custom addon `monster_*` entities so no custom addon map ever loads empty.
+pub fn resolve_cross_game_monster_classname_for_product(
     classname: &str,
     map_family: GameFamily,
     enemy_family: GameFamily,
+    enemy_product: &str,
     monster_overrides: &HashMap<String, String>,
 ) -> (String, GameFamily) {
-    // Map-native explosive boxes stay in the map's own format.
-    if matches!(classname, "misc_explobox" | "misc_explobox2") {
+    // Map-native explosive boxes & QDOOM barrels stay in the map's own format.
+    if matches!(
+        classname,
+        "misc_explobox" | "misc_explobox2" | "explosivebarrel"
+    ) {
         return (classname.to_string(), map_family);
     }
     if let Some(ov) = monster_overrides.get(classname) {
@@ -29846,34 +30240,60 @@ pub fn resolve_cross_game_monster_classname(
             return (target_class, enemy_family);
         }
     }
+    let is_qdoom_enemy_pack =
+        enemy_family == GameFamily::Q1 && enemy_product.to_ascii_lowercase().contains("qdoom");
+    if is_doom_monster_classname(classname) {
+        if is_qdoom_enemy_pack {
+            return (classname.to_string(), GameFamily::Q1);
+        }
+        if enemy_family == GameFamily::Q3 {
+            return (classname.to_string(), GameFamily::Q3);
+        }
+        if let Some(mapped) = map_doom_monster_to_family(classname, enemy_family) {
+            return (mapped.to_string(), enemy_family);
+        }
+    }
+    if is_qdoom_enemy_pack {
+        if let Some(doom_cls) = map_quake_monster_to_qdoom(classname) {
+            return (doom_cls.to_string(), GameFamily::Q1);
+        }
+    }
+    // Normalize custom Q1 addon monster variants before same-family or cross-game lookup.
+    let canonical = normalize_addon_monster_classname(classname).unwrap_or(classname);
     if map_family == enemy_family {
-        return (classname.to_string(), enemy_family);
+        if canonical.starts_with("monster_") && !is_known_native_monster(canonical, enemy_family) {
+            return (
+                fallback_unknown_monster_for_family(canonical, enemy_family).to_string(),
+                enemy_family,
+            );
+        }
+        return (canonical.to_string(), enemy_family);
     }
     if enemy_family == GameFamily::Q3 {
         if matches!(
-            classname,
+            canonical,
             "monster_oldone"
                 | "monster_boss"
                 | "monster_boss3_stand"
                 | "misc_insane"
                 | "monster_decoy"
         ) {
-            return (classname.to_string(), map_family);
+            return (canonical.to_string(), map_family);
         }
-        return if classname.starts_with("monster_") {
-            (classname.to_string(), GameFamily::Q3)
+        return if canonical.starts_with("monster_") {
+            (canonical.to_string(), GameFamily::Q3)
         } else {
-            (classname.to_string(), map_family)
+            (canonical.to_string(), map_family)
         };
     }
     // Exact `quake_content::monster_roster::default_monster_roster` logic!
-    if map_family == GameFamily::Q1 && enemy_family == GameFamily::Q2 && classname == "monster_dog"
+    if map_family == GameFamily::Q1 && enemy_family == GameFamily::Q2 && canonical == "monster_dog"
     {
         return ("monster_parasite".to_string(), GameFamily::Q2);
     }
     if map_family == GameFamily::Q2
         && enemy_family == GameFamily::Q1
-        && classname == "monster_parasite"
+        && canonical == "monster_parasite"
     {
         return ("monster_dog".to_string(), GameFamily::Q1);
     }
@@ -29883,11 +30303,11 @@ pub fn resolve_cross_game_monster_classname(
         GameFamily::Q3 => quake_content::monster_roster::GameFamily::Q3,
     };
     let slots = quake_content::monster_roster::campaign_monster_slots(to_roster_fam(map_family));
-    if let Some(slot) = slots.iter().find(|s| s.classname == classname) {
+    if let Some(slot) = slots.iter().find(|s| s.classname == canonical) {
         if slot.role == quake_content::monster_roster::MonsterRole::Boss
             || slot.role == quake_content::monster_roster::MonsterRole::Special
         {
-            return (classname.to_string(), map_family);
+            return (canonical.to_string(), map_family);
         }
         if let Some(repl) = quake_content::monster_roster::preferred_replacement(
             to_roster_fam(enemy_family),
@@ -29896,7 +30316,17 @@ pub fn resolve_cross_game_monster_classname(
             return (repl.to_string(), enemy_family);
         }
     }
-    (classname.to_string(), map_family)
+    if canonical.starts_with("monster_") {
+        return (
+            fallback_unknown_monster_for_family(canonical, enemy_family).to_string(),
+            enemy_family,
+        );
+    }
+    (canonical.to_string(), map_family)
+}
+
+fn is_known_native_monster(classname: &str, family: GameFamily) -> bool {
+    classify_enemy(classname, [0.0; 3], 0.0, family, family, 0, None).is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -30551,6 +30981,194 @@ fn classify_enemy(
                 [32.0, 32.0, 64.0],
                 false,
                 false,
+            )),
+            // QDOOM Doom monsters (`qdoom/pak0.pak`) rendered via native 8-angle `.spr` sprites!
+            "monster_zombieman" => Some(make(
+                "progs/zombieman.spr",
+                20,
+                95.0,
+                6,
+                EnemyAttackStyle::HitscanShotgun,
+                [-16.0, -16.0, -24.0],
+                [16.0, 16.0, 32.0],
+                false,
+                false,
+            )),
+            "monster_shotgunguy" => Some(make(
+                "progs/shotgunguy.spr",
+                30,
+                100.0,
+                12,
+                EnemyAttackStyle::HitscanShotgun,
+                [-16.0, -16.0, -24.0],
+                [16.0, 16.0, 32.0],
+                false,
+                false,
+            )),
+            "monster_chainguy" => Some(make(
+                "progs/chainguy.spr",
+                70,
+                95.0,
+                10,
+                EnemyAttackStyle::HitscanMachinegun,
+                [-16.0, -16.0, -24.0],
+                [16.0, 16.0, 32.0],
+                false,
+                false,
+            )),
+            "monster_imp" => Some(make(
+                "progs/imp.spr",
+                60,
+                105.0,
+                14,
+                EnemyAttackStyle::HellKnightMagicSword,
+                [-16.0, -16.0, -24.0],
+                [16.0, 16.0, 32.0],
+                false,
+                false,
+            )),
+            "monster_pinky" | "monster_spectre" => Some(make(
+                "progs/pinky.spr",
+                150,
+                150.0,
+                18,
+                EnemyAttackStyle::Melee,
+                [-24.0, -24.0, -24.0],
+                [24.0, 24.0, 36.0],
+                false,
+                false,
+            )),
+            "monster_lostsoul" => Some(make(
+                "progs/lostsoul.spr",
+                100,
+                145.0,
+                14,
+                EnemyAttackStyle::Leaper,
+                [-16.0, -16.0, -16.0],
+                [16.0, 16.0, 24.0],
+                true,
+                false,
+            )),
+            "monster_cacodemon" => Some(make(
+                "progs/cacodemon.spr",
+                400,
+                95.0,
+                22,
+                EnemyAttackStyle::LavaBall,
+                [-28.0, -28.0, -24.0],
+                [28.0, 28.0, 36.0],
+                true,
+                false,
+            )),
+            "monster_hellknight" => Some(make(
+                "progs/hellknight.spr",
+                500,
+                95.0,
+                28,
+                EnemyAttackStyle::HellKnightMagicSword,
+                [-24.0, -24.0, -24.0],
+                [24.0, 24.0, 44.0],
+                false,
+                false,
+            )),
+            "monster_revenant" => Some(make(
+                "progs/revenant.spr",
+                300,
+                125.0,
+                26,
+                EnemyAttackStyle::VorePod,
+                [-20.0, -20.0, -24.0],
+                [20.0, 20.0, 40.0],
+                false,
+                false,
+            )),
+            "monster_fatso" | "monster_mancubus" => Some(make(
+                "progs/fatso.spr",
+                600,
+                80.0,
+                32,
+                EnemyAttackStyle::Rocket,
+                [-32.0, -32.0, -24.0],
+                [32.0, 32.0, 44.0],
+                false,
+                false,
+            )),
+            "monster_arachnotron" => Some(make(
+                "progs/arachnotron.spr",
+                500,
+                105.0,
+                18,
+                EnemyAttackStyle::Laser,
+                [-32.0, -32.0, -24.0],
+                [32.0, 32.0, 40.0],
+                false,
+                false,
+            )),
+            "monster_painelemental" => Some(make(
+                "progs/painelemental.spr",
+                400,
+                90.0,
+                20,
+                EnemyAttackStyle::LavaBall,
+                [-28.0, -28.0, -24.0],
+                [28.0, 28.0, 36.0],
+                true,
+                false,
+            )),
+            "monster_archvile" => Some(make(
+                "progs/archvile.spr",
+                700,
+                145.0,
+                40,
+                EnemyAttackStyle::Lightning,
+                [-20.0, -20.0, -24.0],
+                [20.0, 20.0, 40.0],
+                false,
+                false,
+            )),
+            "monster_baron" => Some(make(
+                "progs/baron.spr",
+                1000,
+                95.0,
+                32,
+                EnemyAttackStyle::HellKnightMagicSword,
+                [-24.0, -24.0, -24.0],
+                [24.0, 24.0, 44.0],
+                false,
+                false,
+            )),
+            "monster_cyberdemon" => Some(make(
+                "progs/cyberdemon.spr",
+                2500,
+                115.0,
+                60,
+                EnemyAttackStyle::Rocket,
+                [-40.0, -40.0, -24.0],
+                [40.0, 40.0, 88.0],
+                false,
+                false,
+            )),
+            "monster_spidermastermind" | "monster_spidermaster" => Some(make(
+                "progs/spidermastermind.spr",
+                2000,
+                105.0,
+                24,
+                EnemyAttackStyle::HitscanMachinegun,
+                [-48.0, -48.0, -24.0],
+                [48.0, 48.0, 76.0],
+                false,
+                false,
+            )),
+            "explosivebarrel" => Some(make(
+                "progs/bexpe0.spr",
+                20,
+                0.0,
+                0,
+                EnemyAttackStyle::Melee,
+                [-12.0, -12.0, -24.0],
+                [12.0, 12.0, 16.0],
+                false,
+                true,
             )),
             "misc_explobox" => Some(make(
                 "maps/b_explob.bsp",
@@ -34407,6 +35025,223 @@ mod tests {
                 "e1m2 t73 mover *{door_idx} failed to open! state={:?}",
                 dm.state
             );
+        }
+    }
+
+    #[test]
+    fn qdoom_and_custom_addon_monsters_resolve_across_all_enemy_families() {
+        let overrides = HashMap::new();
+        let doom_classes = [
+            "monster_zombieman",
+            "monster_shotgunguy",
+            "monster_chainguy",
+            "monster_imp",
+            "monster_pinky",
+            "monster_baron",
+            "monster_cacodemon",
+            "monster_hellknight",
+            "monster_revenant",
+            "monster_fatso",
+            "monster_arachnotron",
+            "monster_archvile",
+            "monster_cyberdemon",
+            "monster_spidermastermind",
+        ];
+        // Native QDOOM keeps Doom `.spr` monsters.
+        for cls in doom_classes {
+            let (eff, fam) = resolve_cross_game_monster_classname_for_product(
+                cls,
+                GameFamily::Q1,
+                GameFamily::Q1,
+                "q1-classic-addon-qdoom",
+                &overrides,
+            );
+            assert_eq!(eff, cls);
+            assert_eq!(fam, GameFamily::Q1);
+            let e = classify_enemy(&eff, [0.0; 3], 0.0, fam, GameFamily::Q1, 0, None)
+                .unwrap_or_else(|| panic!("Native qdoom {cls} must classify"));
+            assert!(
+                e.model.ends_with(".spr"),
+                "Native qdoom {cls} should use .spr sprite, got {}",
+                e.model
+            );
+        }
+        // Custom Game with Q1, Q2, or Q3 enemies on QDOOM maps maps every Doom monster cleanly!
+        for (enemy_fam, enemy_prod, expected_ext) in [
+            (GameFamily::Q1, "q1-classic-id1", ".mdl"),
+            (GameFamily::Q2, "q2-classic-baseq2", ".md2"),
+            (GameFamily::Q3, "q3-baseq3", ".md3"),
+        ] {
+            for cls in doom_classes {
+                let (eff, fam) = resolve_cross_game_monster_classname_for_product(
+                    cls,
+                    GameFamily::Q1,
+                    enemy_fam,
+                    enemy_prod,
+                    &overrides,
+                );
+                assert_eq!(fam, enemy_fam);
+                let e = classify_enemy(&eff, [0.0; 3], 0.0, fam, GameFamily::Q1, 0, None)
+                    .unwrap_or_else(|| panic!("{cls} -> {enemy_prod} ({eff}) must classify"));
+                assert!(
+                    e.model.ends_with(expected_ext),
+                    "{cls} with {enemy_prod} expected {expected_ext} model, got {}",
+                    e.model
+                );
+            }
+        }
+        // Unknown / custom addon `monster_*` classnames never drop to None in Q1, Q2, or Q3.
+        for cls in [
+            "monster_axegrunt",
+            "monster_centurion",
+            "monster_babby",
+            "monster_custom_unseen_beast",
+        ] {
+            for (enemy_fam, enemy_prod) in [
+                (GameFamily::Q1, "q1-classic-id1"),
+                (GameFamily::Q2, "q2-classic-baseq2"),
+                (GameFamily::Q3, "q3-baseq3"),
+            ] {
+                let (eff, fam) = resolve_cross_game_monster_classname_for_product(
+                    cls,
+                    GameFamily::Q1,
+                    enemy_fam,
+                    enemy_prod,
+                    &overrides,
+                );
+                assert!(
+                    classify_enemy(&eff, [0.0; 3], 0.0, fam, GameFamily::Q1, 0, None).is_some(),
+                    "Custom addon {cls} with {enemy_prod} must never drop!"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qdoom_real_bsp_spawns_enemies_barrels_pickups_and_keycards_in_custom_games() {
+        let pak_path = std::path::Path::new("/home/buzzkill/Projects/qfiles/q1/qdoom/pak0.pak");
+        if !pak_path.exists() {
+            return;
+        }
+        let pak_bytes = std::fs::read(pak_path).expect("read qdoom pak0.pak");
+        let pak = quake_formats::PakReader::parse(&pak_bytes).expect("parse qdoom pak0.pak");
+
+        for map_name in ["maps/e1m1_q1.bsp", "maps/e1m6_q1.bsp"] {
+            let entry = pak.find(map_name).expect("find qdoom bsp");
+            let bsp_bytes = pak.read(&pak_bytes, entry).expect("read qdoom bsp");
+            let bsp = quake_formats::q1_bsp::read_q1_bsp(&bsp_bytes, map_name).expect("parse bsp");
+            let adapted = quake_formats::q1_bsp::adapt_q1_bsp_full(&bsp);
+            let spawn = LevelGameplay::find_player_spawn_for_target(&adapted.entities, None)
+                .unwrap_or(([0.0; 3], 0.0));
+            let decoded = DecodedWorld::Q1(adapted);
+            let overrides = HashMap::new();
+
+            // 1. Native QDOOM (`q1-classic-addon-qdoom`) at Hard (`skill = 2`, spawns all 29 e1m1_q1 monsters)
+            let gp_native = LevelGameplay::from_decoded_mixed_full(
+                &decoded,
+                GameFamily::Q1,
+                GameFamily::Q1,
+                "q1-classic-addon-qdoom",
+                &overrides,
+                GameFamily::Q1,
+                "q1-classic-id1",
+                GameFamily::Q1,
+                &[],
+                "singleplayer",
+                2,
+                spawn,
+            );
+            let min_expected = if map_name == "maps/e1m1_q1.bsp" {
+                29
+            } else {
+                100
+            };
+            assert!(
+                gp_native.total_enemies >= min_expected,
+                "{map_name} native qdoom (skill 2) should spawn >= {min_expected} enemies, got {}",
+                gp_native.total_enemies
+            );
+            // Also verify Normal (`skill = 1`) spawns authentic Doom E1M1 count (6 on e1m1_q1).
+            let gp_normal = LevelGameplay::from_decoded_mixed_full(
+                &decoded,
+                GameFamily::Q1,
+                GameFamily::Q1,
+                "q1-classic-addon-qdoom",
+                &overrides,
+                GameFamily::Q1,
+                "q1-classic-id1",
+                GameFamily::Q1,
+                &[],
+                "singleplayer",
+                1,
+                spawn,
+            );
+            assert!(
+                gp_normal.total_enemies >= 6,
+                "{map_name} native qdoom (skill 1) should spawn >= 6 enemies, got {}",
+                gp_normal.total_enemies
+            );
+            assert!(
+                gp_native
+                    .enemies
+                    .iter()
+                    .any(|e| !e.explosive && e.model.ends_with(".spr")),
+                "{map_name} native qdoom enemies must use .spr Doom sprites!"
+            );
+            assert!(
+                gp_native
+                    .enemies
+                    .iter()
+                    .any(|e| e.explosive && e.classname == "explosivebarrel"),
+                "{map_name} must spawn ExplosiveBarrel entities!"
+            );
+            assert!(
+                gp_native.pickups.len() >= 10,
+                "{map_name} must spawn Doom pickups (medikit/stimpack/armor/keycards), got {}",
+                gp_native.pickups.len()
+            );
+            if map_name == "maps/e1m6_q1.bsp" {
+                assert!(
+                    gp_native
+                        .movers
+                        .iter()
+                        .any(|m| m.required_key.contains(KeyFlags::BLUE_KEY)),
+                    "e1m6_q1 must recognize Blue Keycard locked doors (spawnflag 64)!"
+                );
+            }
+
+            // 2. Cross-game Custom Games (Q1, Q2, Q3 enemies on QDOOM map)
+            for (efam, eprod, ext) in [
+                (GameFamily::Q1, "q1-classic-id1", ".mdl"),
+                (GameFamily::Q2, "q2-classic-baseq2", ".md2"),
+                (GameFamily::Q3, "q3-baseq3", ".md3"),
+            ] {
+                let gp = LevelGameplay::from_decoded_mixed_full(
+                    &decoded,
+                    GameFamily::Q1,
+                    efam,
+                    eprod,
+                    &overrides,
+                    efam,
+                    eprod,
+                    efam,
+                    &[],
+                    "singleplayer",
+                    2,
+                    spawn,
+                );
+                assert_eq!(
+                    gp.total_enemies, gp_native.total_enemies,
+                    "{map_name} with {eprod} must spawn exact same monster count as native qdoom!"
+                );
+                assert!(
+                    gp.enemies
+                        .iter()
+                        .filter(|e| !e.explosive)
+                        .all(|e| e.model.ends_with(ext)),
+                    "{map_name} with {eprod} non-barrel enemies must all use {ext} models!"
+                );
+            }
         }
     }
 }

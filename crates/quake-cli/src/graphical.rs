@@ -5570,6 +5570,245 @@ fn build_bsp_box_ops(
     }
 }
 
+/// Render Q1 `.spr` billboard entities (e.g. QDOOM 8-angle Doom monsters, explosive barrels,
+/// and Doom medikit/armor/keycard sprites) with world lightmap sampling, upright cylindrical
+/// billboarding, alpha-tested depth writes, and Doom 8-direction animation frame selection.
+#[allow(clippy::too_many_arguments)]
+fn build_q1_sprite_entity_ops(
+    snaps: &[crate::gameplay::RenderEntitySnapshot],
+    cache: &ModelCache,
+    world_renderer: Option<&SceneModelRenderer>,
+    entity_in_view: &dyn Fn([f32; 3], f32) -> bool,
+    camera_origin: Vec3,
+    camera_axis: &quake_contracts::math::Axis,
+    view_proj: &quake_contracts::math::Mat4,
+    world_space: bool,
+    q1_fog: Option<quake_render::q1_fog::Q1SceneFog>,
+    sim_time: f64,
+) -> Vec<quake_render::submissions::RenderOperation> {
+    let mut batches: Vec<quake_render::submissions::DrawBatch> = Vec::new();
+    let project_pos = |p: [f32; 3]| -> Vec4 {
+        if world_space {
+            Vec4 {
+                x: p[0],
+                y: p[1],
+                z: p[2],
+                w: 1.0,
+            }
+        } else {
+            let m = view_proj;
+            Vec4 {
+                x: m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+                y: m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+                z: m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+                w: m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15],
+            }
+        }
+    };
+    let light_input = quake_render::models_light_sampler::SamplerInput {
+        q1_styles: None,
+        q2_styles: None,
+        lights: &[],
+        q3_lights: &[],
+        identity_light: Some(1.0),
+        no_world_model: false,
+    };
+    // Upright cylindrical billboard right axis (perpendicular to camera horizontal forward).
+    let rx = -camera_axis.left.x;
+    let ry = -camera_axis.left.y;
+    let rlen = (rx * rx + ry * ry).sqrt().max(1e-4);
+    let right = [rx / rlen, ry / rlen, 0.0f32];
+    let up = [0.0f32, 0.0f32, 1.0f32];
+
+    for snap in snaps {
+        if !snap.model.to_ascii_lowercase().ends_with(".spr") {
+            continue;
+        }
+        if !entity_in_view(snap.origin, 96.0) {
+            continue;
+        }
+        let Some(Some(spr)) = cache.q1_sprites.get(&snap.model) else {
+            continue;
+        };
+        if spr.frames.is_empty() {
+            continue;
+        }
+        let n = spr.frames.len();
+        let frame_idx = if n >= 56 && snap.classname.starts_with("monster_") {
+            // Doom 8-angle directional sprite sheet (`[pose_row * 8 + rot]`, followed by death frames).
+            let dx = camera_origin.x - snap.origin[0];
+            let dy = camera_origin.y - snap.origin[1];
+            let view_yaw = dy.atan2(dx).to_degrees();
+            let rel = (view_yaw - snap.angles[1]).rem_euclid(360.0);
+            let rot = (((rel + 22.5) / 45.0).floor() as usize) % 8;
+            let two_frame_attack = matches!(
+                snap.classname.as_str(),
+                "monster_zombieman" | "monster_shotgunguy" | "monster_chainguy"
+            );
+            let (attack_rows, pain_row, death_start) = if two_frame_attack {
+                (2usize, 6usize, 56usize)
+            } else {
+                (3usize, 7usize, 64usize)
+            };
+            match snap.anim_state {
+                Some(EnemyAnimState::Death) => {
+                    let death_len = n.saturating_sub(death_start).clamp(1, 7);
+                    let step = ((snap.anim_time * 8.0) as usize).min(death_len - 1);
+                    (death_start + step).min(n - 1)
+                }
+                Some(EnemyAnimState::Pain) => (pain_row * 8 + rot).min(n - 1),
+                Some(EnemyAnimState::Attack) => {
+                    let row = 4 + ((snap.anim_time * 8.0) as usize) % attack_rows;
+                    (row * 8 + rot).min(n - 1)
+                }
+                Some(EnemyAnimState::Walk | EnemyAnimState::Run) => {
+                    let row = ((snap.anim_time * 6.0) as usize) % 4;
+                    (row * 8 + rot).min(n - 1)
+                }
+                _ => {
+                    let row = ((snap.anim_time * 2.0) as usize) % 2;
+                    (row * 8 + rot).min(n - 1)
+                }
+            }
+        } else if snap.classname == "explosivebarrel" {
+            if snap.anim_state == Some(EnemyAnimState::Death) {
+                let start = 2.min(n - 1);
+                (start + (snap.anim_time * 10.0) as usize).min(n - 1)
+            } else {
+                ((sim_time as f32 * 4.0) as usize) % 2.min(n)
+            }
+        } else if n > 1 {
+            ((sim_time as f32 * 4.0) as usize) % n
+        } else {
+            0
+        };
+
+        let (ref img, left_e, right_e, up_e, down_e) = spr.frames[frame_idx];
+        let scale = snap.scale.max(0.1);
+        let l = left_e * scale;
+        let r = right_e * scale;
+        let u = up_e * scale;
+        let d = down_e * scale;
+        // Align sprite bottom cleanly onto floor: monsters/barrels have `mins[2] = -24.0`,
+        // pickups sit directly on their floor `origin.z`.
+        let is_actor =
+            snap.classname.starts_with("monster_") || snap.classname == "explosivebarrel";
+        let base_z = if is_actor {
+            snap.origin[2] - 24.0 - d
+        } else {
+            snap.origin[2] - d
+        };
+        let o = [snap.origin[0], snap.origin[1], base_z];
+
+        let base_light = world_renderer
+            .and_then(|wr| {
+                wr.world
+                    .sampler
+                    .sample(
+                        Vec3f64 {
+                            x: f64::from(snap.origin[0]),
+                            y: f64::from(snap.origin[1]),
+                            z: f64::from(snap.origin[2] + 8.0),
+                        },
+                        &light_input,
+                        false,
+                    )
+                    .ok()
+                    .map(|s| [s.color.x as f32, s.color.y as f32, s.color.z as f32])
+            })
+            .unwrap_or([0.9, 0.9, 0.9]);
+        let col = Vec4 {
+            x: base_light[0].clamp(0.28, 1.0),
+            y: base_light[1].clamp(0.28, 1.0),
+            z: base_light[2].clamp(0.28, 1.0),
+            w: 1.0,
+        };
+        let corners = [
+            (
+                [
+                    o[0] + right[0] * l + up[0] * u,
+                    o[1] + right[1] * l + up[1] * u,
+                    o[2] + right[2] * l + up[2] * u,
+                ],
+                [0.0f32, 0.0f32],
+            ),
+            (
+                [
+                    o[0] + right[0] * r + up[0] * u,
+                    o[1] + right[1] * r + up[1] * u,
+                    o[2] + right[2] * r + up[2] * u,
+                ],
+                [1.0f32, 0.0f32],
+            ),
+            (
+                [
+                    o[0] + right[0] * r + up[0] * d,
+                    o[1] + right[1] * r + up[1] * d,
+                    o[2] + right[2] * r + up[2] * d,
+                ],
+                [1.0f32, 1.0f32],
+            ),
+            (
+                [
+                    o[0] + right[0] * l + up[0] * d,
+                    o[1] + right[1] * l + up[1] * d,
+                    o[2] + right[2] * l + up[2] * d,
+                ],
+                [0.0f32, 1.0f32],
+            ),
+        ];
+        let verts: Vec<quake_render::submissions::RenderVertex> = corners
+            .iter()
+            .map(|(p, uv)| quake_render::submissions::RenderVertex {
+                position: project_pos(*p),
+                color: col,
+                tex_coord: quake_contracts::math::Vec2 { x: uv[0], y: uv[1] },
+            })
+            .collect();
+        batches.push(quake_render::submissions::DrawBatch {
+            space: if world_space {
+                quake_render::submissions::BatchSpace::World
+            } else {
+                quake_render::submissions::BatchSpace::Clip
+            },
+            primitive: Rc::new(quake_render::submissions::BatchPrimitive::Triangles),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            state: quake_render::submissions::RenderState {
+                blend_source: quake_render::submissions::BlendFactor::SrcAlpha,
+                blend_destination: quake_render::submissions::BlendFactor::OneMinusSrcAlpha,
+                depth_test: quake_render::submissions::DepthTest::LessEqual,
+                depth_write: true,
+                alpha_test: quake_render::submissions::AlphaTest::Ge128,
+                cull: quake_render::submissions::CullMode::None,
+                depth_range: [0.0, 1.0],
+                polygon_offset: None,
+            },
+            texture: Rc::new(quake_render::submissions::TextureBinding::BindImage {
+                image: img.clone(),
+            }),
+            texturing: quake_render::submissions::BatchTexturing::Single { vertices: verts },
+            lighting: quake_render::submissions::BatchLighting::Vertex,
+            fog: q1_fog.filter(|f| f.density > 0.0).map(|f| {
+                quake_render::submissions::BatchFog::Exp2 {
+                    effect: None,
+                    color: Vec3 {
+                        x: f.color[0] as f32,
+                        y: f.color[1] as f32,
+                        z: f.color[2] as f32,
+                    },
+                    density: f.density,
+                }
+            }),
+            texture_effect: None,
+        });
+    }
+    if batches.is_empty() {
+        Vec::new()
+    } else {
+        vec![quake_render::submissions::RenderOperation::Draw { batches }]
+    }
+}
+
 /// Emit glowing additive 3D world-space effects using smooth radial glow sprites (NO flat
 /// white squares or crossed diamonds!): crisp subtle bullet tracers, railgun beams with core+halo,
 /// jagged multi-segment lightning bolts, radial muzzle flashes/explosions, and glowing projectile orbs.
@@ -9378,6 +9617,14 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     }
                     continue;
                 }
+                if snap.model.to_ascii_lowercase().ends_with(".spr") {
+                    lvl.map_model_cache.ensure_q1_sprite_loaded(
+                        &lvl.map_reader,
+                        &snap.model,
+                        &lvl.images,
+                    );
+                    continue;
+                }
                 lvl.map_model_cache
                     .ensure_loaded(&lvl.map_reader, &snap.model);
                 if load_q2_md5 && snap.model.ends_with(".md2") {
@@ -9389,6 +9636,14 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 }
             }
             for snap in &enemy_snaps {
+                if snap.model.to_ascii_lowercase().ends_with(".spr") {
+                    lvl.enemy_model_cache.ensure_q1_sprite_loaded(
+                        &lvl.enemy_reader,
+                        &snap.model,
+                        &lvl.images,
+                    );
+                    continue;
+                }
                 lvl.enemy_model_cache
                     .ensure_loaded(&lvl.enemy_reader, &snap.model);
                 let effective_enemy_model: &str = if snap.model.ends_with("/lower.md3")
@@ -11653,6 +11908,38 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 ) {
                     trailing_ops.push(quake_render::scene_submissions::SceneOperation::Operation(
                         bsp_op,
+                    ));
+                }
+                for spr_op in build_q1_sprite_entity_ops(
+                    &map_snaps,
+                    &lvl.map_model_cache,
+                    lvl.world_model_renderer.as_ref(),
+                    &entity_in_view,
+                    listener_origin,
+                    &listener_axis,
+                    vp,
+                    view_input.world_space_batches,
+                    lvl.gameplay.world_q1_fog,
+                    sim_time,
+                ) {
+                    trailing_ops.push(quake_render::scene_submissions::SceneOperation::Operation(
+                        spr_op,
+                    ));
+                }
+                for spr_op in build_q1_sprite_entity_ops(
+                    &enemy_snaps,
+                    &lvl.enemy_model_cache,
+                    lvl.world_model_renderer.as_ref(),
+                    &entity_in_view,
+                    listener_origin,
+                    &listener_axis,
+                    vp,
+                    view_input.world_space_batches,
+                    lvl.gameplay.world_q1_fog,
+                    sim_time,
+                ) {
+                    trailing_ops.push(quake_render::scene_submissions::SceneOperation::Operation(
+                        spr_op,
                     ));
                 }
                 let shadow_origins: Vec<[f32; 3]> = if ui.menus.settings.dynamic_shadows {
