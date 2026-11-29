@@ -1146,6 +1146,7 @@ pub struct PlayerController {
     pub view_roll: f32,
     /// Smooth stair-step camera offset (`CG_StepOffset`, decays toward 0).
     pub step_smooth_offset: f32,
+    pub prev_step_smooth_offset: f32,
     pub fire_cooldown: f32,
     /// Authentic Q1 `attack_finished = time + 0.2` post-release lockout for `0.10s` rapid weapons.
     pub q1_held_release_cooldown: f32,
@@ -1474,6 +1475,7 @@ impl PlayerController {
             punch_pitch: 0.0,
             view_roll: 0.0,
             step_smooth_offset: 0.0,
+            prev_step_smooth_offset: 0.0,
             fire_cooldown: 0.0,
             q1_held_release_cooldown: 0.0,
             fire_anim_timer: 0.0,
@@ -1961,7 +1963,9 @@ impl PlayerController {
         } else {
             0.0
         };
-        [ix, iy, iz + eye_z + bob + self.step_smooth_offset + extra_z]
+        let smooth_step = self.prev_step_smooth_offset
+            + (self.step_smooth_offset - self.prev_step_smooth_offset) * a;
+        [ix, iy, iz + eye_z + bob + smooth_step + extra_z]
     }
 
     /// Apply instantaneous velocity knockback (explosions / rocket jumping / Q3 `PMF_TIME_KNOCKBACK`).
@@ -2134,6 +2138,7 @@ impl PlayerController {
         let dt = dt.min(0.125);
         self.sim_time += dt;
         self.prev_origin = self.origin;
+        self.prev_step_smooth_offset = self.step_smooth_offset;
         self.apply_mouse_look(input);
 
         // Keep `move_profile` synchronized if legacy host code mutated `self.spec` or `self.n64_physics`.
@@ -2208,8 +2213,17 @@ impl PlayerController {
                 }
             }
             GameFamily::Q2 => {
-                if self.step_smooth_offset.abs() > 0.05 {
-                    self.step_smooth_offset *= (1.0 - dt * 14.0).clamp(0.0, 1.0);
+                // Authentic Q2 `100ms` linear stair glide (`cl_ents.c:1391-1393`): a 16u step smooths
+                // over 0.10s (`160 u/s`), scaling proportionally if multiple stairs are stacked quickly.
+                let abs_off = self.step_smooth_offset.abs();
+                if abs_off > 0.05 {
+                    let rate = (abs_off / 0.10).max(160.0);
+                    let delta = rate * dt;
+                    if delta >= abs_off {
+                        self.step_smooth_offset = 0.0;
+                    } else {
+                        self.step_smooth_offset -= self.step_smooth_offset.signum() * delta;
+                    }
                 } else {
                     self.step_smooth_offset = 0.0;
                 }
@@ -2550,9 +2564,16 @@ impl PlayerController {
                 }
             }
             GameFamily::Q2 => {
-                if self.on_ground && step_dz > 2.5 && step_dz <= eff_profile.step_height + 2.0 {
+                if step_dz.abs() > 32.0 {
+                    self.step_smooth_offset = 0.0;
+                    self.prev_step_smooth_offset = 0.0;
+                } else if self.on_ground
+                    && !jumped
+                    && step_dz.abs() >= 3.0
+                    && step_dz.abs() <= eff_profile.step_height + 2.0
+                {
                     self.step_smooth_offset =
-                        (self.step_smooth_offset - step_dz).clamp(-20.0, 20.0);
+                        (self.step_smooth_offset - step_dz).clamp(-36.0, 36.0);
                 }
             }
         }
@@ -3687,5 +3708,60 @@ mod tests {
         };
         q2_64.step(0.025, &mut down, &collider);
         assert_eq!(q2_64.n64_crouch_warn_times, 3);
+    }
+
+    #[test]
+    fn q2_stair_camera_interpolation_is_continuous_without_jumps() {
+        let mut world = UnifiedWorld::new();
+        world.add_brush(PlanarBrush::from_aabb(
+            vec3(-256.0, -128.0, -32.0),
+            vec3(512.0, 128.0, 0.0),
+            ContentMask::SOLID,
+            SurfaceFlags::NONE,
+        ));
+        for step in 1..=4 {
+            let x0 = (step as f32) * 32.0;
+            let z1 = (step as f32) * 16.0;
+            world.add_brush(PlanarBrush::from_aabb(
+                vec3(x0, -128.0, 0.0),
+                vec3(512.0, 128.0, z1),
+                ContentMask::SOLID,
+                SurfaceFlags::NONE,
+            ));
+        }
+        let collider = WorldCollider::from_unified(world);
+
+        for variant in [MoveVariant::Q2Classic, MoveVariant::Q2Rerelease] {
+            let dt = variant.tick_dt();
+            let mut pc = PlayerController::with_variant(variant, [-32.0, 0.0, 24.125], 0.0);
+            pc.bob_scale = 0.0;
+            let mut prev_cam_z = pc.interpolated_eye_origin(1.0)[2];
+            let mut input = PlayerInputState {
+                forward: true,
+                ..Default::default()
+            };
+            let ticks = (1.2 / dt).round() as usize;
+            for _ in 0..ticks {
+                pc.step(dt, &mut input, &collider);
+                for &alpha in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                    let cam_z = pc.interpolated_eye_origin(alpha)[2];
+                    let dz = cam_z - prev_cam_z;
+                    assert!(
+                        dz >= -0.25,
+                        "{variant:?} camera dipped on stairs! dz={dz:.3}, cam_z={cam_z:.3}, prev={prev_cam_z:.3}"
+                    );
+                    assert!(
+                        dz <= 4.5,
+                        "{variant:?} camera jumped abruptly on stairs! dz={dz:.3}, cam_z={cam_z:.3}, prev={prev_cam_z:.3}"
+                    );
+                    prev_cam_z = cam_z;
+                }
+            }
+            assert!(
+                pc.origin[2] >= 84.0,
+                "{variant:?} should have climbed all 4 stairs (z >= 84), got z={}",
+                pc.origin[2]
+            );
+        }
     }
 }
