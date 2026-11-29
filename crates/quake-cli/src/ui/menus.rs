@@ -695,12 +695,15 @@ pub struct AnthologyMenus {
     // Native play flow
     pub native_family: GameFamily,
     pub native_edition: String,
+    pub native_show_addons: bool,
     pub campaign_page: usize,
     pub horde_family: GameFamily,
     pub horde_page: usize,
     pub mp_family: GameFamily,
     pub mp_page: usize,
     pub native_preset_id: Option<String>,
+    pub native_launch_mode: String,
+    pub preferred_launch_mode: Option<String>,
     pub native_skill: String,
     pub native_arena: Option<String>,
     pub arena_page: usize,
@@ -830,12 +833,15 @@ impl AnthologyMenus {
             presets,
             native_family: GameFamily::Q1,
             native_edition: "classic".to_string(),
+            native_show_addons: false,
             campaign_page: 0,
             horde_family: GameFamily::Q1,
             horde_page: 0,
             mp_family: GameFamily::Q1,
             mp_page: 0,
             native_preset_id: None,
+            native_launch_mode: "campaign".to_string(),
+            preferred_launch_mode: None,
             native_skill: "1".to_string(),
             native_arena: None,
             arena_page: 0,
@@ -993,14 +999,17 @@ impl AnthologyMenus {
                 self.controller.open_menu(MENU_MULTIPLAYER);
             }
             "difficulty" | MENU_NATIVE_DIFFICULTY => {
+                self.native_show_addons = false;
                 self.native_family = GameFamily::Q1;
-                if let Some((pid, sk)) = self
-                    .native_campaigns()
+                if let Some((pid, prod_id, sk)) = self
+                    .native_pack_presets()
                     .first()
-                    .map(|p| (p.id.clone(), p.default_skill.clone()))
+                    .map(|p| (p.id.clone(), p.product_id.clone(), p.default_skill.clone()))
                 {
                     self.native_preset_id = Some(pid);
                     self.native_skill = sk;
+                    self.native_launch_mode = "campaign".to_string();
+                    self.native_arena = self.default_map_for_launch(&prod_id, "campaign");
                 }
                 self.controller.open_menu(MENU_NATIVE_FAMILY);
                 self.controller.open_menu(MENU_NATIVE_CAMPAIGN);
@@ -1673,6 +1682,7 @@ impl AnthologyMenus {
     // Native Campaigns & Custom Builder Helpers
     // -------------------------------------------------------------------------
 
+    #[cfg(test)]
     fn native_campaigns(&self) -> Vec<&NativePreset> {
         let sp_presets: Vec<&NativePreset> = self
             .presets
@@ -1712,6 +1722,58 @@ impl AnthologyMenus {
                 }
             })
             .collect()
+    }
+
+    /// Unified game-first pack list for `MENU_NATIVE_CAMPAIGN`:
+    /// - When `native_show_addons` is true, lists all installed community add-ons (`QDOOM`, `Honey`,
+    ///   `Rubicon 2`, etc.) across all families in one clean list.
+    /// - Otherwise lists every official pack in `native_family` + `native_edition` (including MP
+    ///   packs like QuakeWorld & CTF packs so nothing is hidden), keeping add-ons cleanly in Add-ons.
+    pub fn native_pack_presets(&self) -> Vec<&NativePreset> {
+        if self.native_show_addons {
+            return self
+                .presets
+                .iter()
+                .filter(|p| p.id == p.product_id && is_addon_product_id(&p.product_id))
+                .collect();
+        }
+        let fam_packs: Vec<&NativePreset> = self
+            .presets
+            .iter()
+            .filter(|p| {
+                p.id == p.product_id
+                    && p.family == self.native_family
+                    && !is_addon_product_id(&p.product_id)
+            })
+            .collect();
+        let has_both_editions = fam_packs.iter().any(|p| p.edition == "classic")
+            && fam_packs.iter().any(|p| p.edition == "rerelease");
+        if has_both_editions && self.native_family != GameFamily::Q3 {
+            fam_packs
+                .into_iter()
+                .filter(|p| {
+                    if self.native_edition == "classic" {
+                        p.edition == "classic" || p.edition == "quakeworld"
+                    } else {
+                        p.edition == "rerelease"
+                    }
+                })
+                .collect()
+        } else {
+            fam_packs
+        }
+    }
+
+    fn has_installed_addons(&self) -> bool {
+        self.presets
+            .iter()
+            .any(|p| p.id == p.product_id && is_addon_product_id(&p.product_id))
+    }
+
+    /// Resolve smart default map for `(product, launch_mode)` when opening Game setup or changing Mode.
+    fn default_map_for_launch(&self, product_id: &str, launch_mode: &str) -> Option<String> {
+        let prod = self.find_product(product_id)?;
+        Some(default_map_for_launch_mode(prod, launch_mode))
     }
 
     pub fn horde_presets(&self) -> Vec<&NativePreset> {
@@ -2545,25 +2607,20 @@ impl AnthologyMenus {
                 .enumerate()
                 {
                     let has = self.presets.iter().any(|p| {
-                        p.family == *fam
-                            && p.mode == "singleplayer"
-                            && p.rules == "standard"
-                            && self
-                                .find_product(&p.product_id)
-                                .is_none_or(|prod| !is_multiplayer_only_product(prod))
+                        p.id == p.product_id
+                            && p.family == *fam
+                            && !is_addon_product_id(&p.product_id)
                     });
                     controls.push(
                         btn(&format!("game:{}", family_code(*fam)), label, i, true)
                             .with_enabled(!self.busy && has),
                     );
                 }
-                let has_horde = self.presets.iter().any(|p| p.rules == "horde");
                 controls.push(
-                    btn("horde", "Horde mode", 3, true)
-                        .with_enabled(!self.busy && (has_horde || self.products.is_empty())),
+                    btn("game:addons", "Add-ons", 3, true)
+                        .with_enabled(!self.busy && self.has_installed_addons()),
                 );
-                controls.push(btn("multiplayer", "Multiplayer", 4, true));
-                controls.push(btn("custom", "Custom game", 5, true));
+                controls.push(btn("custom", "Custom game", 4, true));
                 controls.push(back_wide());
                 UiMenu {
                     id: id.into(),
@@ -2573,29 +2630,30 @@ impl AnthologyMenus {
                 }
             }
             MENU_NATIVE_CAMPAIGN => {
-                let fam_presets: Vec<&NativePreset> = self
-                    .presets
-                    .iter()
-                    .filter(|p| {
-                        p.family == self.native_family
-                            && p.mode == "singleplayer"
-                            && p.rules == "standard"
-                            && self
-                                .find_product(&p.product_id)
-                                .is_none_or(|prod| !is_multiplayer_only_product(prod))
-                    })
-                    .collect();
-                let has_toggle = self.native_family != GameFamily::Q3
-                    && fam_presets.iter().any(|p| p.edition == "classic")
-                    && fam_presets.iter().any(|p| p.edition == "rerelease");
+                let fam_packs: Vec<&NativePreset> = if self.native_show_addons {
+                    Vec::new()
+                } else {
+                    self.presets
+                        .iter()
+                        .filter(|p| {
+                            p.id == p.product_id
+                                && p.family == self.native_family
+                                && !is_addon_product_id(&p.product_id)
+                        })
+                        .collect()
+                };
+                let has_toggle = !self.native_show_addons
+                    && self.native_family != GameFamily::Q3
+                    && fam_packs.iter().any(|p| p.edition == "classic")
+                    && fam_packs.iter().any(|p| p.edition == "rerelease");
                 let offset = usize::from(has_toggle);
-                let campaigns = self.native_campaigns();
+                let packs = self.native_pack_presets();
                 let per_page = 8 - offset;
-                let pages = campaigns.len().div_ceil(per_page).max(1);
+                let pages = packs.len().div_ceil(per_page).max(1);
                 let page = self.campaign_page.min(pages - 1);
 
                 let mut controls = Vec::new();
-                for (idx, preset) in campaigns
+                for (idx, preset) in packs
                     .iter()
                     .skip(page * per_page)
                     .take(per_page)
@@ -2629,12 +2687,12 @@ impl AnthologyMenus {
                     }
                 }
                 if pages > 1 {
-                    controls.push(btn(
-                        "campaign-page",
-                        &format!("More campaigns ({}/{pages})", page + 1),
-                        8,
-                        true,
-                    ));
+                    let more_lbl = if self.native_show_addons {
+                        format!("More add-ons ({}/{pages})", page + 1)
+                    } else {
+                        format!("More packs ({}/{pages})", page + 1)
+                    };
+                    controls.push(btn("campaign-page", &more_lbl, 8, true));
                 }
                 controls.push(back_wide());
                 UiMenu {
@@ -2729,117 +2787,19 @@ impl AnthologyMenus {
                     scroll: None,
                 }
             }
-            MENU_MULTIPLAYER => {
-                let show_edition = self.mp_family != GameFamily::Q3;
-                let start_row = 1 + usize::from(show_edition);
-                let presets = self.multiplayer_presets();
-                // Rows `start_row..8` span `y = 147..374` (`180..374` with edition toggle),
-                // leaving clean vertical clearance above the utility row at `y = 382.0`.
-                let max_without_pager = 8 - start_row;
-                let needs_pager = presets.len() > max_without_pager;
-                let per_page = if needs_pager {
-                    max_without_pager - 1
-                } else {
-                    max_without_pager
-                };
-                let pages = presets.len().div_ceil(per_page.max(1)).max(1);
-                let page = self.mp_page.min(pages - 1);
-
-                let mut controls = Vec::new();
-                for (idx, preset) in presets
-                    .iter()
-                    .skip(page * per_page)
-                    .take(per_page)
-                    .enumerate()
-                {
-                    let label = if preset.unavailable.is_some() {
-                        format!("{} (unavailable)", preset.label)
-                    } else {
-                        preset.label.clone()
-                    };
-                    controls.push(
-                        btn(
-                            &format!("preset:{}", preset.id),
-                            &label,
-                            start_row + idx,
-                            true,
-                        )
-                        .with_enabled(!self.busy && preset.unavailable.is_none()),
-                    );
-                }
-                for (fam, lbl, rx, rw) in [
-                    (GameFamily::Q1, "Quake", 64.0, 165.0),
-                    (GameFamily::Q2, "Quake II", 237.0, 166.0),
-                    (GameFamily::Q3, "Quake III", 411.0, 165.0),
-                ] {
-                    let text = if self.mp_family == fam {
-                        format!("> {lbl}")
-                    } else {
-                        lbl.to_string()
-                    };
-                    controls.push(
-                        UiControl::button(
-                            format!("ui:startup:mp-family:{}", family_code(fam)),
-                            text,
-                            UiRect::new(rx, 114.0, rw, 29.0),
-                        )
-                        .with_enabled(!self.busy),
-                    );
-                }
-                if show_edition {
-                    for (i, (ed, lbl)) in [("classic", "Classic"), ("rerelease", "Rerelease")]
-                        .iter()
-                        .enumerate()
-                    {
-                        let text = if self.native_edition == *ed {
-                            format!("> {lbl}")
-                        } else {
-                            (*lbl).to_string()
-                        };
-                        controls.push(
-                            UiControl::button(
-                                format!("ui:startup:edition-{ed}"),
-                                text,
-                                UiRect::new(if i == 0 { 64.0 } else { 328.0 }, 147.0, 248.0, 29.0),
-                            )
-                            .with_enabled(!self.busy),
-                        );
-                    }
-                }
-                if needs_pager {
-                    controls.push(btn(
-                        "mp-page",
-                        &format!("More modes ({}/{pages})", page + 1),
-                        7,
-                        true,
-                    ));
-                }
-                for (idx, (cid, lbl)) in [
-                    ("ui:startup:browse", "Find servers"),
-                    ("ui:startup:local-lobby", "Local lobbies"),
-                    ("ui:startup:hosting", "Host a game"),
-                    ("ui:startup:custom", "Custom"),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    controls.push(
-                        UiControl::button(
-                            *cid,
-                            *lbl,
-                            UiRect::new(64.0 + idx as f32 * 130.0, 382.0, 122.0, 25.0),
-                        )
-                        .with_enabled(!self.busy),
-                    );
-                }
-                controls.push(back_wide());
-                UiMenu {
-                    id: id.into(),
-                    title: String::new(),
-                    controls,
-                    scroll: None,
-                }
-            }
+            MENU_MULTIPLAYER => UiMenu {
+                id: id.into(),
+                title: String::new(),
+                controls: vec![
+                    btn("browse", "Find servers", 0, true),
+                    btn("local-lobby", "Local lobbies", 1, true),
+                    btn("hosting", "Host a game", 2, true),
+                    btn("quick-skirmish", "Offline bot match", 3, true),
+                    btn("custom-mp", "Custom multiplayer", 4, true),
+                    back_wide(),
+                ],
+                scroll: None,
+            },
             MENU_ARENA_SELECTION => {
                 let arena_prod = self
                     .native_preset_id
@@ -2889,15 +2849,101 @@ impl AnthologyMenus {
                     .and_then(|pid| self.presets.iter().find(|p| p.id == pid));
                 let mut controls = Vec::new();
                 if let Some(p) = preset {
-                    let diffs = difficulties_for_product(&p.product_id);
-                    for (i, (did, lbl)) in diffs.iter().enumerate() {
-                        let txt = if self.native_skill == *did {
-                            format!("> {lbl}")
-                        } else {
-                            (*lbl).to_string()
-                        };
-                        controls.push(btn(&format!("difficulty:{did}"), &txt, i, true));
+                    let prod = self.find_product(&p.product_id);
+                    // Row 0: Mode (`Campaign`, `Horde`, `Deathmatch`, `TDM`, `CTF`, `Tourney`, `Co-op`, `Tag`, ...)
+                    let mode_pairs = launch_mode_choices_for_product(prod);
+                    let mode_choices: Vec<UiChoice> = mode_pairs
+                        .iter()
+                        .map(|(cid, lbl)| UiChoice::new(*cid, *lbl))
+                        .collect();
+                    let active_mode = if mode_pairs
+                        .iter()
+                        .any(|(cid, _)| *cid == self.native_launch_mode)
+                    {
+                        self.native_launch_mode.clone()
+                    } else {
+                        mode_pairs
+                            .first()
+                            .map(|(cid, _)| (*cid).to_string())
+                            .unwrap_or_else(|| "campaign".to_string())
+                    };
+                    controls.push(UiControl {
+                        id: "ui:startup:launch-mode".into(),
+                        label: "Mode".into(),
+                        rect: UiRect::new(64.0, 114.0, 512.0, 29.0),
+                        enabled: !self.busy,
+                        visible: true,
+                        kind: UiControlKind::Choice {
+                            selected: active_mode.clone(),
+                            choices: mode_choices,
+                        },
+                    });
+
+                    // Row 1: Map selector (auto-defaults cleanly for the chosen mode, cycles all pack maps!)
+                    let maps: Vec<String> = prod
+                        .map(|pr| pr.maps.clone())
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| {
+                            prod.map(|pr| vec![pr.default_map.clone()])
+                                .unwrap_or_default()
+                        });
+                    let selected_map = self
+                        .native_arena
+                        .as_ref()
+                        .filter(|m| maps.is_empty() || maps.iter().any(|x| x == *m))
+                        .cloned()
+                        .or_else(|| prod.map(|pr| default_map_for_launch_mode(pr, &active_mode)))
+                        .or_else(|| maps.first().cloned())
+                        .unwrap_or_default();
+                    let map_choices: Vec<UiChoice> = maps
+                        .iter()
+                        .map(|m| {
+                            let short = m
+                                .strip_prefix("maps/")
+                                .unwrap_or(m)
+                                .strip_suffix(".bsp")
+                                .unwrap_or(m);
+                            UiChoice::new(m.clone(), short.to_string())
+                        })
+                        .collect();
+                    if !map_choices.is_empty() {
+                        controls.push(UiControl {
+                            id: "ui:startup:launch-map".into(),
+                            label: "Map".into(),
+                            rect: UiRect::new(64.0, 147.0, 512.0, 29.0),
+                            enabled: !self.busy,
+                            visible: true,
+                            kind: UiControlKind::Choice {
+                                selected: selected_map,
+                                choices: map_choices,
+                            },
+                        });
                     }
+
+                    // Row 2: Difficulty selector (authentic game-specific skill names)
+                    let diffs = difficulties_for_product(&p.product_id);
+                    let diff_choices: Vec<UiChoice> = diffs
+                        .iter()
+                        .map(|(did, lbl)| UiChoice::new(*did, *lbl))
+                        .collect();
+                    let active_diff = if diffs.iter().any(|(did, _)| *did == self.native_skill) {
+                        self.native_skill.clone()
+                    } else {
+                        p.default_skill.clone()
+                    };
+                    controls.push(UiControl {
+                        id: "ui:startup:launch-difficulty".into(),
+                        label: "Difficulty".into(),
+                        rect: UiRect::new(64.0, 180.0, 512.0, 29.0),
+                        enabled: !self.busy,
+                        visible: true,
+                        kind: UiControlKind::Choice {
+                            selected: active_diff,
+                            choices: diff_choices,
+                        },
+                    });
+
+                    // Rows 3 & 4 (Team Arena only): Clan choices
                     if p.product_id == "q3-missionpack" {
                         let teams: Vec<UiChoice> = ["Stroggs", "Pagans", "Crusaders", "Intruders"]
                             .iter()
@@ -2906,7 +2952,7 @@ impl AnthologyMenus {
                         controls.push(UiControl {
                             id: "ui:startup:team:player".into(),
                             label: "Your team".into(),
-                            rect: menu_row(5),
+                            rect: UiRect::new(64.0, 213.0, 512.0, 29.0),
                             enabled: !self.busy,
                             visible: true,
                             kind: UiControlKind::Choice {
@@ -2917,7 +2963,7 @@ impl AnthologyMenus {
                         controls.push(UiControl {
                             id: "ui:startup:team:opponent".into(),
                             label: "Opponent".into(),
-                            rect: menu_row(6),
+                            rect: UiRect::new(64.0, 246.0, 512.0, 29.0),
                             enabled: !self.busy,
                             visible: true,
                             kind: UiControlKind::Choice {
@@ -2926,6 +2972,17 @@ impl AnthologyMenus {
                             },
                         });
                     }
+
+                    // Action buttons: Browse maps (if >1), Customize (Mix & Match), Play!
+                    if maps.len() > 1 {
+                        controls.push(btn("browse-maps", "Browse maps...", 5, true));
+                    }
+                    controls.push(btn(
+                        "customize-preset",
+                        "Customize (Mix & Match)...",
+                        6,
+                        true,
+                    ));
                     controls.push(
                         btn("play-preset", "Play", 7, true)
                             .with_enabled(!self.busy && p.unavailable.is_none()),
@@ -6412,7 +6469,88 @@ impl AnthologyMenus {
         match id {
             "ui:startup:play-game" => {
                 self.status.clear();
+                self.preferred_launch_mode = None;
                 self.controller.open_menu(MENU_NATIVE_FAMILY);
+                return;
+            }
+            "ui:startup:quick-skirmish" => {
+                self.status.clear();
+                self.preferred_launch_mode = Some("deathmatch".to_string());
+                self.controller.open_menu(MENU_NATIVE_FAMILY);
+                return;
+            }
+            "ui:startup:custom-mp" => {
+                self.status.clear();
+                self.custom.mode = "deathmatch".to_string();
+                self.custom.rules = "standard".to_string();
+                if let Some(m) = self.default_map_for_launch(&self.custom.map_product, "deathmatch")
+                {
+                    self.custom.map = m;
+                }
+                self.dropdown = None;
+                self.controller.open_menu(MENU_SESSION);
+                return;
+            }
+            "ui:startup:browse-maps" => {
+                self.arena_page = 0;
+                self.controller.open_menu(MENU_ARENA_SELECTION);
+                return;
+            }
+            "ui:startup:customize-preset" => {
+                if let Some(preset) = self
+                    .native_preset_id
+                    .as_deref()
+                    .and_then(|pid| self.presets.iter().find(|p| p.id == pid))
+                    .cloned()
+                {
+                    let (eng_mode, eng_rules) =
+                        launch_mode_to_engine_mode_rules(&self.native_launch_mode);
+                    let prod_id = preset.product_id.clone();
+                    let map = self
+                        .native_arena
+                        .clone()
+                        .or_else(|| self.default_map_for_launch(&prod_id, &self.native_launch_mode))
+                        .unwrap_or_default();
+                    let (def_model, def_skin) = self
+                        .find_product(&prod_id)
+                        .map(|p| {
+                            let m = p
+                                .models
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "player".to_string());
+                            let s = p
+                                .skins_by_model
+                                .get(&m)
+                                .and_then(|v| v.first())
+                                .cloned()
+                                .unwrap_or_else(|| "default".to_string());
+                            (m, s)
+                        })
+                        .unwrap_or_else(|| ("player".to_string(), "default".to_string()));
+                    self.custom.product = prod_id.clone();
+                    self.custom.map_product = prod_id.clone();
+                    if !map.is_empty() {
+                        self.custom.map = map;
+                    }
+                    self.custom.movement = prod_id.clone();
+                    self.custom.character = prod_id;
+                    self.custom.model = def_model;
+                    self.custom.skin = def_skin;
+                    self.custom.weapons = "native".to_string();
+                    self.custom.enemies = "native".to_string();
+                    self.custom.mode = eng_mode.to_string();
+                    self.custom.rules = eng_rules.to_string();
+                    self.custom.skill = self.native_skill.clone();
+                    self.custom.grapple = if matches!(eng_rules, "ctf" | "threewave" | "lmctf") {
+                        "enabled".to_string()
+                    } else {
+                        "disabled".to_string()
+                    };
+                    self.dropdown = None;
+                    self.status.clear();
+                    self.controller.open_menu(MENU_SESSION);
+                }
                 return;
             }
             "ui:startup:horde" => {
@@ -6604,87 +6742,26 @@ impl AnthologyMenus {
                     .cloned()
                 {
                     let launch_product = preset.product_id.clone();
-                    let map = self.native_arena.clone().unwrap_or_else(|| {
-                        let prod = self.find_product(&launch_product);
-                        let pick_dm_map = |p: &CatalogProductInfo| -> Option<String> {
-                            p.maps
-                                .iter()
-                                .find(|m| {
-                                    let f = m.to_ascii_lowercase();
-                                    let base = f.rsplit('/').next().unwrap_or(&f);
-                                    matches!(
-                                        base,
-                                        "dm1.bsp"
-                                            | "dm2.bsp"
-                                            | "dm3.bsp"
-                                            | "dm4.bsp"
-                                            | "dm5.bsp"
-                                            | "dm6.bsp"
-                                    ) || base.starts_with("q2dm")
-                                        || (base.starts_with("q3dm") && base != "q3dm0.bsp")
-                                })
-                                .or_else(|| {
-                                    p.maps.iter().find(|m| {
-                                        let f = m.to_ascii_lowercase();
-                                        let base = f.rsplit('/').next().unwrap_or(&f);
-                                        base.starts_with("dm")
-                                            || base.starts_with("rdm")
-                                            || base.starts_with("xdm")
-                                            || base.starts_with("q3dm")
-                                    })
-                                })
-                                .cloned()
-                        };
-                        let mode_map = prod.and_then(|p| match preset.rules.as_str() {
-                            "horde" => p
-                                .maps
-                                .iter()
-                                .find(|m| m.to_ascii_lowercase().contains("horde"))
-                                .cloned()
-                                .or_else(|| pick_dm_map(p)),
-                            "deathball" => p
-                                .maps
-                                .iter()
-                                .find(|m| m.to_ascii_lowercase().contains("dball"))
-                                .cloned()
-                                .or_else(|| pick_dm_map(p)),
-                            "tag" => pick_dm_map(p),
-                            "ctf" | "threewave" | "lmctf" | "1fctf" | "obelisk" | "harvester" => p
-                                .maps
-                                .iter()
-                                .find(|m| {
-                                    let low = m.to_ascii_lowercase();
-                                    low.contains("ctf") || low.contains("mpterra")
-                                })
-                                .cloned()
-                                .or_else(|| pick_dm_map(p)),
-                            "tourney" => p
-                                .maps
-                                .iter()
-                                .find(|m| m.to_ascii_lowercase().contains("tourney"))
-                                .cloned()
-                                .or_else(|| pick_dm_map(p)),
-                            "standard" if preset.mode == "deathmatch" => pick_dm_map(p),
-                            _ => None,
-                        });
-                        mode_map
-                            .or_else(|| prod.map(|p| p.default_map.clone()))
-                            .unwrap_or_default()
-                    });
+                    let (mode, rules) = launch_mode_to_engine_mode_rules(&self.native_launch_mode);
+                    let map = self
+                        .native_arena
+                        .clone()
+                        .or_else(|| {
+                            self.default_map_for_launch(&launch_product, &self.native_launch_mode)
+                        })
+                        .unwrap_or_default();
                     let skill = self.native_skill.parse::<i32>().unwrap_or(1);
-                    let mode = if preset.rules == "horde" {
-                        "singleplayer"
-                    } else if preset.mode == "coop" {
-                        "coop"
-                    } else if preset.mode == "deathmatch"
-                        || preset.family == GameFamily::Q3
-                        || is_deathmatch_rules(&preset.rules)
-                    {
-                        "deathmatch"
+                    let grapple = matches!(rules, "ctf" | "threewave" | "lmctf");
+                    let title = if self.native_launch_mode == "campaign" {
+                        preset.label
                     } else {
-                        preset.mode.as_str()
+                        let mode_lbl = launch_mode_label(&self.native_launch_mode);
+                        if preset.label.contains(" — ") {
+                            preset.label
+                        } else {
+                            format!("{} — {mode_lbl}", preset.label)
+                        }
                     };
-                    let grapple = matches!(preset.rules.as_str(), "ctf" | "threewave" | "lmctf");
                     out.push(MenuEffect::LaunchGame {
                         product: launch_product.clone(),
                         weapons_product: None,
@@ -6696,11 +6773,11 @@ impl AnthologyMenus {
                         movement_spec: None,
                         map,
                         mode: mode.into(),
-                        rules: preset.rules,
+                        rules: rules.into(),
                         skill,
                         grapple,
                         seats: 1,
-                        title: preset.label,
+                        title,
                         hosting_kind: "offline".into(),
                         hosting_port: 26000,
                     });
@@ -6708,24 +6785,23 @@ impl AnthologyMenus {
                 return;
             }
             "ui:startup:campaign-page" => {
-                let fam_presets: Vec<&NativePreset> = self
-                    .presets
-                    .iter()
-                    .filter(|p| {
-                        p.family == self.native_family
-                            && p.mode == "singleplayer"
-                            && p.rules == "standard"
-                            && self
-                                .find_product(&p.product_id)
-                                .is_none_or(|prod| !is_multiplayer_only_product(prod))
+                let has_toggle = !self.native_show_addons
+                    && self.native_family != GameFamily::Q3
+                    && self.presets.iter().any(|p| {
+                        p.id == p.product_id
+                            && p.family == self.native_family
+                            && !is_addon_product_id(&p.product_id)
+                            && p.edition == "classic"
                     })
-                    .collect();
-                let has_toggle = self.native_family != GameFamily::Q3
-                    && fam_presets.iter().any(|p| p.edition == "classic")
-                    && fam_presets.iter().any(|p| p.edition == "rerelease");
+                    && self.presets.iter().any(|p| {
+                        p.id == p.product_id
+                            && p.family == self.native_family
+                            && !is_addon_product_id(&p.product_id)
+                            && p.edition == "rerelease"
+                    });
                 let per_page = 8 - usize::from(has_toggle);
-                let campaigns = self.native_campaigns();
-                let pages = campaigns.len().div_ceil(per_page).max(1);
+                let packs = self.native_pack_presets();
+                let pages = packs.len().div_ceil(per_page).max(1);
                 self.campaign_page = (self.campaign_page + 1) % pages;
                 return;
             }
@@ -7276,11 +7352,16 @@ impl AnthologyMenus {
 
         // Prefix-dispatched buttons
         if let Some(fam) = id.strip_prefix("ui:startup:game:") {
-            self.native_family = match fam {
-                "q2" => GameFamily::Q2,
-                "q3" => GameFamily::Q3,
-                _ => GameFamily::Q1,
-            };
+            if fam == "addons" {
+                self.native_show_addons = true;
+            } else {
+                self.native_show_addons = false;
+                self.native_family = match fam {
+                    "q2" => GameFamily::Q2,
+                    "q3" => GameFamily::Q3,
+                    _ => GameFamily::Q1,
+                };
+            }
             self.campaign_page = 0;
             self.status.clear();
             self.controller.open_menu(MENU_NATIVE_CAMPAIGN);
@@ -7310,20 +7391,27 @@ impl AnthologyMenus {
             if let Some(preset) = self.presets.iter().find(|p| p.id == pid).cloned() {
                 self.native_preset_id = Some(preset.id.clone());
                 self.native_skill = preset.default_skill.clone();
-                self.native_arena = None;
-                self.status.clear();
-                if preset.id == "q3-baseq3" {
-                    self.arena_page = 0;
-                    self.controller.open_menu(MENU_ARENA_SELECTION);
+                let initial_mode = if preset.id != preset.product_id {
+                    // Explicit mode preset (e.g. `:horde`, `:dm`, `:coop`, `:ctf`)
+                    preset_to_launch_mode(&preset)
+                } else if let Some(pref) = self.preferred_launch_mode.as_deref() {
+                    pref.to_string()
                 } else {
-                    self.controller.open_menu(MENU_NATIVE_DIFFICULTY);
-                }
+                    preset_to_launch_mode(&preset)
+                };
+                self.native_launch_mode = initial_mode.clone();
+                self.native_arena = self.default_map_for_launch(&preset.product_id, &initial_mode);
+                self.status.clear();
+                self.controller.open_menu(MENU_NATIVE_DIFFICULTY);
             }
             return;
         }
         if let Some(map) = id.strip_prefix("ui:arena:map:") {
             self.native_arena = Some(map.to_string());
-            self.controller.open_menu(MENU_NATIVE_DIFFICULTY);
+            self.controller.close_menu();
+            if self.controller.active_menu() != Some(MENU_NATIVE_DIFFICULTY) {
+                self.controller.open_menu(MENU_NATIVE_DIFFICULTY);
+            }
             return;
         }
         if let Some(diff) = id.strip_prefix("ui:startup:difficulty:") {
@@ -7634,6 +7722,26 @@ impl AnthologyMenus {
                 "server-sort" => {
                     self.browser.sort_order = value.to_string();
                     self.browser.page = 0;
+                    return;
+                }
+                "launch-mode" => {
+                    self.native_launch_mode = value.to_string();
+                    if let Some(prod_id) = self
+                        .native_preset_id
+                        .as_deref()
+                        .and_then(|pid| self.presets.iter().find(|p| p.id == pid))
+                        .map(|p| p.product_id.clone())
+                    {
+                        self.native_arena = self.default_map_for_launch(&prod_id, value);
+                    }
+                    return;
+                }
+                "launch-map" => {
+                    self.native_arena = Some(value.to_string());
+                    return;
+                }
+                "launch-difficulty" => {
+                    self.native_skill = value.to_string();
                     return;
                 }
                 "team:player" => {
@@ -8016,10 +8124,14 @@ impl AnthologyMenus {
         let startup_title: Option<&str> = match active.as_str() {
             MENU_MAIN => Some("QUAKE"),
             MENU_NATIVE_FAMILY => Some("Play a game"),
-            MENU_NATIVE_CAMPAIGN => Some(family_label(self.native_family)),
+            MENU_NATIVE_CAMPAIGN => Some(if self.native_show_addons {
+                "Add-ons"
+            } else {
+                family_label(self.native_family)
+            }),
             MENU_HORDE => Some("Horde mode"),
             MENU_MULTIPLAYER => Some("Multiplayer"),
-            MENU_NATIVE_DIFFICULTY => Some("Difficulty"),
+            MENU_NATIVE_DIFFICULTY => Some("Game setup"),
             MENU_SESSION => Some("Custom game"),
             MENU_ROSTER => Some("Custom roster"),
             MENU_SELECT => Some("Choose"),
@@ -8099,26 +8211,25 @@ impl AnthologyMenus {
             }
         }
         if active == MENU_NATIVE_CAMPAIGN {
-            let fam_presets: Vec<&NativePreset> = self
-                .presets
-                .iter()
-                .filter(|p| {
-                    p.family == self.native_family
-                        && p.mode == "singleplayer"
-                        && p.rules == "standard"
-                        && self
-                            .find_product(&p.product_id)
-                            .is_none_or(|prod| !is_multiplayer_only_product(prod))
+            let has_toggle = !self.native_show_addons
+                && self.native_family != GameFamily::Q3
+                && self.presets.iter().any(|p| {
+                    p.id == p.product_id
+                        && p.family == self.native_family
+                        && !is_addon_product_id(&p.product_id)
+                        && p.edition == "classic"
                 })
-                .collect();
-            let has_toggle = self.native_family != GameFamily::Q3
-                && fam_presets.iter().any(|p| p.edition == "classic")
-                && fam_presets.iter().any(|p| p.edition == "rerelease");
+                && self.presets.iter().any(|p| {
+                    p.id == p.product_id
+                        && p.family == self.native_family
+                        && !is_addon_product_id(&p.product_id)
+                        && p.edition == "rerelease"
+                });
             let per_page = 8 - usize::from(has_toggle);
-            let campaigns = self.native_campaigns();
-            let pages = campaigns.len().div_ceil(per_page).max(1);
+            let packs = self.native_pack_presets();
+            let pages = packs.len().div_ceil(per_page).max(1);
             let page = self.campaign_page.min(pages - 1);
-            if let Some(unavail) = campaigns
+            if let Some(unavail) = packs
                 .iter()
                 .skip(page * per_page)
                 .take(per_page)
@@ -9115,6 +9226,161 @@ fn difficulties_for_product(product: &str) -> Vec<(&'static str, &'static str)> 
     }
 }
 
+fn is_addon_product_id(id: &str) -> bool {
+    id.contains("-addon-") || id.starts_with("addon:")
+}
+
+fn launch_mode_choices_for_product(
+    prod: Option<&CatalogProductInfo>,
+) -> Vec<(&'static str, &'static str)> {
+    let mp_only = prod.is_some_and(is_multiplayer_only_product);
+    let mut choices = Vec::with_capacity(12);
+    if !mp_only {
+        choices.push(("campaign", "Campaign"));
+    }
+    choices.extend_from_slice(&[
+        ("horde", "Horde"),
+        ("deathmatch", "Deathmatch"),
+        ("tdm", "Team Deathmatch"),
+        ("ctf", "Capture the Flag"),
+        ("tourney", "Tournament (1v1)"),
+        ("coop", "Co-op"),
+        ("tag", "Tag"),
+        ("1fctf", "One Flag CTF"),
+        ("obelisk", "Overload"),
+        ("harvester", "Harvester"),
+        ("deathball", "Deathball"),
+    ]);
+    choices
+}
+
+fn launch_mode_label(launch_mode: &str) -> &'static str {
+    match launch_mode {
+        "campaign" => "Campaign",
+        "horde" => "Horde",
+        "deathmatch" => "Deathmatch",
+        "tdm" => "Team Deathmatch",
+        "ctf" => "Capture the Flag",
+        "tourney" => "Tournament (1v1)",
+        "coop" => "Co-op",
+        "tag" => "Tag",
+        "1fctf" => "One Flag CTF",
+        "obelisk" => "Overload",
+        "harvester" => "Harvester",
+        "deathball" => "Deathball",
+        _ => "Campaign",
+    }
+}
+
+fn launch_mode_to_engine_mode_rules(launch_mode: &str) -> (&'static str, &'static str) {
+    match launch_mode {
+        "horde" => ("singleplayer", "horde"),
+        "coop" => ("coop", "standard"),
+        "deathmatch" => ("deathmatch", "standard"),
+        "tdm" => ("deathmatch", "tdm"),
+        "ctf" => ("deathmatch", "ctf"),
+        "tourney" => ("deathmatch", "tourney"),
+        "tag" => ("deathmatch", "tag"),
+        "1fctf" => ("deathmatch", "1fctf"),
+        "obelisk" => ("deathmatch", "obelisk"),
+        "harvester" => ("deathmatch", "harvester"),
+        "deathball" => ("deathmatch", "deathball"),
+        _ => ("singleplayer", "standard"),
+    }
+}
+
+fn preset_to_launch_mode(preset: &NativePreset) -> String {
+    match preset.rules.as_str() {
+        "horde" => "horde".to_string(),
+        "ctf" | "threewave" | "lmctf" => "ctf".to_string(),
+        "1fctf" => "1fctf".to_string(),
+        "obelisk" => "obelisk".to_string(),
+        "harvester" => "harvester".to_string(),
+        "tourney" => "tourney".to_string(),
+        "tag" => "tag".to_string(),
+        "deathball" => "deathball".to_string(),
+        "tdm" => "tdm".to_string(),
+        _ => match preset.mode.as_str() {
+            "coop" => "coop".to_string(),
+            "deathmatch" => "deathmatch".to_string(),
+            _ => "campaign".to_string(),
+        },
+    }
+}
+
+fn default_map_for_launch_mode(prod: &CatalogProductInfo, launch_mode: &str) -> String {
+    let pick_dm_map = || -> Option<String> {
+        prod.maps
+            .iter()
+            .find(|m| {
+                let f = m.to_ascii_lowercase();
+                let base = f.rsplit('/').next().unwrap_or(&f);
+                matches!(
+                    base,
+                    "dm1.bsp" | "dm2.bsp" | "dm3.bsp" | "dm4.bsp" | "dm5.bsp" | "dm6.bsp"
+                ) || base.starts_with("q2dm")
+                    || (base.starts_with("q3dm") && base != "q3dm0.bsp")
+            })
+            .or_else(|| {
+                prod.maps.iter().find(|m| {
+                    let f = m.to_ascii_lowercase();
+                    let base = f.rsplit('/').next().unwrap_or(&f);
+                    base.starts_with("dm")
+                        || base.starts_with("rdm")
+                        || base.starts_with("xdm")
+                        || base.starts_with("q3dm")
+                })
+            })
+            .cloned()
+    };
+    let pick_non_start_map = || -> Option<String> {
+        prod.maps
+            .iter()
+            .find(|m| {
+                let f = m.to_ascii_lowercase();
+                let base = f.rsplit('/').next().unwrap_or(&f);
+                base != "start.bsp" && base != "end.bsp"
+            })
+            .cloned()
+    };
+    let mode_map = match launch_mode {
+        "horde" => prod
+            .maps
+            .iter()
+            .find(|m| m.to_ascii_lowercase().contains("horde"))
+            .cloned()
+            .or_else(pick_dm_map)
+            .or_else(pick_non_start_map),
+        "deathball" => prod
+            .maps
+            .iter()
+            .find(|m| m.to_ascii_lowercase().contains("dball"))
+            .cloned()
+            .or_else(pick_dm_map)
+            .or_else(pick_non_start_map),
+        "ctf" | "1fctf" | "obelisk" | "harvester" => prod
+            .maps
+            .iter()
+            .find(|m| {
+                let low = m.to_ascii_lowercase();
+                low.contains("ctf") || low.contains("mpterra")
+            })
+            .cloned()
+            .or_else(pick_dm_map)
+            .or_else(pick_non_start_map),
+        "tourney" => prod
+            .maps
+            .iter()
+            .find(|m| m.to_ascii_lowercase().contains("tourney"))
+            .cloned()
+            .or_else(pick_dm_map)
+            .or_else(pick_non_start_map),
+        "deathmatch" | "tdm" | "tag" => pick_dm_map().or_else(pick_non_start_map),
+        _ => None,
+    };
+    mode_map.unwrap_or_else(|| prod.default_map.clone())
+}
+
 fn is_multiplayer_only_product(p: &CatalogProductInfo) -> bool {
     let title_low = p.title.to_ascii_lowercase();
     p.id.ends_with("-ctf")
@@ -9144,25 +9410,39 @@ fn is_deathmatch_rules(rules: &str) -> bool {
 fn build_native_presets(products: &[CatalogProductInfo]) -> Vec<NativePreset> {
     let is_installed = |id: &str| products.iter().any(|p| p.id == id && p.installed);
 
-    // 1. Pure Singleplayer Campaigns across ALL editions (Classic & Rerelease) and families (Q1, Q2, Q3).
-    // Never filter out or redirect `-classic-` editions of `dopa`, `mg1`, `mg3`, `quake64`, `mg2`, `n64`, or add-ons!
+    // 1. Unified base pack presets across ALL installed products (Classic, Rerelease, QuakeWorld,
+    //    expansions, MP packs, and add-ons) so every installed pack is reachable from Game Setup!
     let mut campaigns = Vec::new();
     for p in products {
         if !p.installed
-            || (p.edition != "classic" && p.edition != "rerelease")
-            || is_multiplayer_only_product(p)
+            || (p.edition != "classic" && p.edition != "rerelease" && p.edition != "quakeworld")
         {
             continue;
         }
         let def_skill = if p.family == GameFamily::Q3 { "2" } else { "1" };
+        let mp_only = is_multiplayer_only_product(p);
+        let (mode, rules) = if mp_only {
+            let r = if p.id.ends_with("-lmctf") {
+                "lmctf"
+            } else if p.id.ends_with("-ctf")
+                || p.title.to_ascii_lowercase().contains("capture the flag")
+            {
+                "ctf"
+            } else {
+                "standard"
+            };
+            ("deathmatch", r)
+        } else {
+            ("singleplayer", "standard")
+        };
         campaigns.push(NativePreset {
             id: p.id.clone(),
             product_id: p.id.clone(),
             label: p.title.clone(),
             family: p.family,
             edition: p.edition.clone(),
-            mode: "singleplayer".into(),
-            rules: "standard".into(),
+            mode: mode.into(),
+            rules: rules.into(),
             default_skill: def_skill.into(),
             unavailable: None,
         });
@@ -10628,5 +10908,173 @@ mod tests {
         assert_eq!(menus.saves[0].thumbnail_dims, Some((160, 100)));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unified_game_setup_supports_qdoom_horde_q2_rerelease_horde_and_customize_prefill() {
+        let mut prods = test_products();
+        prods.push(CatalogProductInfo {
+            id: "q1-classic-addon-qdoom".into(),
+            title: "QDOOM".into(),
+            family: GameFamily::Q1,
+            edition: "classic".into(),
+            installed: true,
+            default_map: "maps/start.bsp".into(),
+            maps: vec!["maps/start.bsp".into(), "maps/e1m1_q1.bsp".into()],
+            map_labels: HashMap::new(),
+            models: vec!["player".into()],
+            skins_by_model: HashMap::new(),
+        });
+        prods.push(CatalogProductInfo {
+            id: "q2-rerelease-baseq2".into(),
+            title: "Quake II".into(),
+            family: GameFamily::Q2,
+            edition: "rerelease".into(),
+            installed: true,
+            default_map: "maps/base1.bsp".into(),
+            maps: vec!["maps/base1.bsp".into(), "maps/q2dm1.bsp".into()],
+            map_labels: HashMap::new(),
+            models: vec!["male".into()],
+            skins_by_model: HashMap::new(),
+        });
+
+        let mut menus = AnthologyMenus::new(prods, AllSettings::default(), "q1-classic-id1");
+        let ctx = MenuHostContext {
+            in_game: false,
+            active_product: "q1-classic-id1".into(),
+            active_map: "maps/start.bsp".into(),
+            active_family: GameFamily::Q1,
+            renderer_backend: "gl".into(),
+            window_width: 1280,
+            window_height: 720,
+            fullscreen: false,
+            display_modes: vec![],
+            audio_devices: vec![],
+            user_root: None,
+            is_hosting: false,
+        };
+        let mut out = Vec::new();
+
+        // 1. Play a game -> Add-ons -> QDOOM -> Game setup -> Mode = Horde -> launches QDOOM Horde on e1m1_q1!
+        menus.handle_button(MENU_MAIN, "ui:startup:play-game", &ctx, &mut out);
+        assert_eq!(menus.active_menu_id(), Some(MENU_NATIVE_FAMILY));
+        let fam_menu = menus.build_menu(MENU_NATIVE_FAMILY, &ctx);
+        assert!(
+            fam_menu
+                .controls
+                .iter()
+                .any(|c| c.id == "ui:startup:game:addons"),
+            "Play a game must expose Add-ons directly"
+        );
+        assert!(
+            !fam_menu.controls.iter().any(|c| c.id == "ui:startup:horde"),
+            "Play a game must not duplicate separate Horde preset list"
+        );
+
+        menus.handle_button(MENU_NATIVE_FAMILY, "ui:startup:game:addons", &ctx, &mut out);
+        assert_eq!(menus.active_menu_id(), Some(MENU_NATIVE_CAMPAIGN));
+        assert!(menus
+            .native_pack_presets()
+            .iter()
+            .any(|p| p.product_id == "q1-classic-addon-qdoom"));
+
+        menus.handle_button(
+            MENU_NATIVE_CAMPAIGN,
+            "ui:startup:preset:q1-classic-addon-qdoom",
+            &ctx,
+            &mut out,
+        );
+        assert_eq!(menus.active_menu_id(), Some(MENU_NATIVE_DIFFICULTY));
+        // Switch Mode to Horde -> auto-selects non-start map `maps/e1m1_q1.bsp`!
+        menus.handle_choice("ui:startup:launch-mode", "horde", &mut out);
+        assert_eq!(menus.native_launch_mode, "horde");
+        assert_eq!(menus.native_arena.as_deref(), Some("maps/e1m1_q1.bsp"));
+
+        out.clear();
+        menus.handle_button(
+            MENU_NATIVE_DIFFICULTY,
+            "ui:startup:play-preset",
+            &ctx,
+            &mut out,
+        );
+        assert!(matches!(
+            out.first(),
+            Some(MenuEffect::LaunchGame { product, map, mode, rules, .. })
+                if product == "q1-classic-addon-qdoom"
+                    && map == "maps/e1m1_q1.bsp"
+                    && mode == "singleplayer"
+                    && rules == "horde"
+        ));
+
+        // 2. Customize (Mix & Match) pre-fills Custom Game with exact QDOOM Horde selections!
+        out.clear();
+        menus.handle_button(
+            MENU_NATIVE_DIFFICULTY,
+            "ui:startup:customize-preset",
+            &ctx,
+            &mut out,
+        );
+        assert_eq!(menus.active_menu_id(), Some(MENU_SESSION));
+        assert_eq!(menus.custom.product, "q1-classic-addon-qdoom");
+        assert_eq!(menus.custom.map_product, "q1-classic-addon-qdoom");
+        assert_eq!(menus.custom.map, "maps/e1m1_q1.bsp");
+        assert_eq!(menus.custom.rules, "horde");
+
+        // 3. Play a game -> Quake II -> Rerelease -> Quake II -> Mode = Horde -> launches Q2 Rerelease Horde!
+        menus.handle_button(MENU_MAIN, "ui:startup:play-game", &ctx, &mut out);
+        menus.handle_button(MENU_NATIVE_FAMILY, "ui:startup:game:q2", &ctx, &mut out);
+        menus.handle_button(
+            MENU_NATIVE_CAMPAIGN,
+            "ui:startup:edition-rerelease",
+            &ctx,
+            &mut out,
+        );
+        assert!(menus
+            .native_pack_presets()
+            .iter()
+            .any(|p| p.product_id == "q2-rerelease-baseq2"));
+        menus.handle_button(
+            MENU_NATIVE_CAMPAIGN,
+            "ui:startup:preset:q2-rerelease-baseq2",
+            &ctx,
+            &mut out,
+        );
+        menus.handle_choice("ui:startup:launch-mode", "horde", &mut out);
+        out.clear();
+        menus.handle_button(
+            MENU_NATIVE_DIFFICULTY,
+            "ui:startup:play-preset",
+            &ctx,
+            &mut out,
+        );
+        assert!(matches!(
+            out.first(),
+            Some(MenuEffect::LaunchGame { product, map, mode, rules, .. })
+                if product == "q2-rerelease-baseq2"
+                    && map == "maps/q2dm1.bsp"
+                    && mode == "singleplayer"
+                    && rules == "horde"
+        ));
+
+        // 4. Multiplayer -> Offline bot match pre-selects Deathmatch in Game setup!
+        menus.handle_button(MENU_MAIN, "ui:startup:multiplayer", &ctx, &mut out);
+        assert_eq!(menus.active_menu_id(), Some(MENU_MULTIPLAYER));
+        menus.handle_button(
+            MENU_MULTIPLAYER,
+            "ui:startup:quick-skirmish",
+            &ctx,
+            &mut out,
+        );
+        assert_eq!(menus.active_menu_id(), Some(MENU_NATIVE_FAMILY));
+        menus.handle_button(MENU_NATIVE_FAMILY, "ui:startup:game:q2", &ctx, &mut out);
+        menus.handle_button(
+            MENU_NATIVE_CAMPAIGN,
+            "ui:startup:preset:q2-rerelease-baseq2",
+            &ctx,
+            &mut out,
+        );
+        assert_eq!(menus.active_menu_id(), Some(MENU_NATIVE_DIFFICULTY));
+        assert_eq!(menus.native_launch_mode, "deathmatch");
+        assert_eq!(menus.native_arena.as_deref(), Some("maps/q2dm1.bsp"));
     }
 }
