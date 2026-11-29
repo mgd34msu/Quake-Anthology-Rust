@@ -7595,6 +7595,37 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
         if ui.is_menu() {
             ui.menus.poll_background();
         }
+        // Poll non-blocking LLM OAuth sign-in, model discovery, and console `llm_ask`/`llm_exec` threads.
+        {
+            let llm_poll = ui.llm.poll();
+            if llm_poll.changed {
+                ui.llm
+                    .sync_to_ui(&mut ui.menus.settings, &mut ui.menus.llm_view);
+            }
+            for line in llm_poll.console_lines {
+                ui.push_console(line);
+            }
+            for cmd in llm_poll.exec_commands {
+                ui.push_console(format!("> {cmd}"));
+                execute_console_command(
+                    &cmd,
+                    &corpus_root,
+                    user_root.as_deref(),
+                    &mut owned_catalog,
+                    preloaded_catalog,
+                    &images,
+                    &mut display,
+                    &mut audio,
+                    &mut level,
+                    &mut ui,
+                    &mut input_state,
+                    &mut active_gamma,
+                    persist_prefs,
+                    &mut should_quit,
+                    sim,
+                );
+            }
+        }
 
         // Poll SDL2 GameController (dual-stick curves, deadzones, gyro, weapon wheel, rumble - Item 24).
         if let Some(pad) = gamepad.as_mut() {
@@ -13610,6 +13641,47 @@ fn apply_menu_effects(
                     sim,
                 );
             }
+            MenuEffect::LlmSignIn => {
+                ui.llm.start_subscription_signin();
+                ui.llm
+                    .sync_to_ui(&mut ui.menus.settings, &mut ui.menus.llm_view);
+            }
+            MenuEffect::LlmCancelSignIn => {
+                ui.llm.cancel_signin();
+                ui.llm
+                    .sync_to_ui(&mut ui.menus.settings, &mut ui.menus.llm_view);
+            }
+            MenuEffect::LlmSignOut => {
+                let prov = ui.menus.settings.llm_provider.clone();
+                ui.llm.remove_credential(&prov);
+                ui.menus.settings.llm_api_key.clear();
+                ui.llm
+                    .sync_to_ui(&mut ui.menus.settings, &mut ui.menus.llm_view);
+            }
+            MenuEffect::LlmSelectProvider(prov) => {
+                ui.llm.select_provider(&prov);
+                ui.menus.settings.llm_api_key.clear();
+                ui.llm
+                    .sync_to_ui(&mut ui.menus.settings, &mut ui.menus.llm_view);
+            }
+            MenuEffect::LlmSaveSettings => {
+                let prov = ui.menus.settings.llm_provider.clone();
+                let model = ui.menus.settings.llm_model.clone();
+                let effort = ui.menus.settings.llm_reasoning_effort.clone();
+                let key = ui.menus.settings.llm_api_key.clone();
+                let base_url = ui.menus.settings.llm_base_url.clone();
+                ui.llm
+                    .save_settings(&prov, &model, &effort, &key, &base_url);
+                ui.menus.settings.llm_api_key.clear();
+                ui.llm
+                    .sync_to_ui(&mut ui.menus.settings, &mut ui.menus.llm_view);
+            }
+            MenuEffect::LlmRefreshModels => {
+                let prov = ui.llm.current_provider();
+                ui.llm.start_refresh_models(prov);
+                ui.llm
+                    .sync_to_ui(&mut ui.menus.settings, &mut ui.menus.llm_view);
+            }
         }
     }
 }
@@ -14398,6 +14470,48 @@ fn execute_console_command(
                 "  save [slot], load [slot], noclip, god, fly, give [all|health|armor],",
             );
             ui.push_console("  kill, fov, gamma, sensitivity, volume, status, menu, quit");
+            ui.push_console("  llm_ask <question>, llm_exec <request>, llm_cancel");
+        }
+        "llm_ask" => {
+            let prompt = line
+                .trim_start()
+                .strip_prefix(head)
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            if prompt.is_empty() {
+                ui.push_console("Usage: llm_ask <question>");
+            } else {
+                let instructions = "You are the assistant in this running Quake Anthology engine console. Answer concisely in plain text without Markdown formatting.";
+                match ui.llm.start_console_request(prompt, instructions, false) {
+                    Ok(()) => ui.push_console("LLM thinking..."),
+                    Err(err) => ui.push_console(format!("llm_ask: {err}")),
+                }
+            }
+        }
+        "llm_exec" => {
+            let prompt = line
+                .trim_start()
+                .strip_prefix(head)
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            if prompt.is_empty() {
+                ui.push_console("Usage: llm_exec <request>");
+            } else {
+                let instructions = "Translate the user's request into literal Quake Anthology console commands separated by semicolons or newlines (available: map, game, mapgame, weapons, movement, save, load, noclip, god, fly, give, kill, fov, gamma, sensitivity, volume, status, menu). Return ONLY literal console commands with no prose or Markdown.";
+                match ui.llm.start_console_request(prompt, instructions, true) {
+                    Ok(()) => ui.push_console("LLM translating command..."),
+                    Err(err) => ui.push_console(format!("llm_exec: {err}")),
+                }
+            }
+        }
+        "llm_cancel" => {
+            if ui.llm.cancel_console_request() {
+                ui.push_console("LLM request canceled.");
+            } else {
+                ui.push_console("No active LLM request.");
+            }
         }
         "save" => {
             let slot = parts.get(1).copied().unwrap_or("quicksave");

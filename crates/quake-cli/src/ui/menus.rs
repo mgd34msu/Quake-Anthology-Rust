@@ -184,6 +184,12 @@ pub enum MenuEffect {
     ApplyPlayerSettings,
     PersistSettings,
     RunConsoleCommand(String),
+    LlmSignIn,
+    LlmCancelSignIn,
+    LlmSignOut,
+    LlmSelectProvider(String),
+    LlmSaveSettings,
+    LlmRefreshModels,
 }
 
 #[derive(Clone, Debug)]
@@ -745,6 +751,8 @@ pub struct AnthologyMenus {
     library_create_name: HashMap<String, String>,
     library_status: HashMap<String, String>,
     library_entries: HashMap<String, Vec<LibraryItem>>,
+    /// Live LLM sign-in & discovered model state synced from `LiveLlmHost`.
+    pub llm_view: crate::llm_host::LlmMenuView,
 
     // Mods
     mods_query: String,
@@ -892,6 +900,7 @@ impl AnthologyMenus {
             library_create_name: HashMap::new(),
             library_status: HashMap::new(),
             library_entries: HashMap::new(),
+            llm_view: crate::llm_host::LlmMenuView::default(),
             mods_query: String::new(),
             mods_selected: None,
             mods: Vec::new(),
@@ -5513,12 +5522,26 @@ impl AnthologyMenus {
 
     fn build_llm_menu(&self) -> UiMenu {
         let provider = self.settings.llm_provider.as_str();
+        let pending = self.llm_view.signin_pending;
+        let selected_meta = self
+            .llm_view
+            .models
+            .iter()
+            .find(|m| m.id == self.settings.llm_model);
+        let mut effort_choices = vec![UiChoice::new("", "Model default")];
+        let supported_efforts: Vec<String> = selected_meta
+            .map(|m| m.reasoning_efforts.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["low".to_string(), "medium".to_string(), "high".to_string()]);
+        for eff in &supported_efforts {
+            effort_choices.push(UiChoice::new(eff.clone(), eff.clone()));
+        }
         let mut controls = vec![
             UiControl {
                 id: "ui:llm:provider".into(),
                 label: "Provider".into(),
                 rect: menu_row(0),
-                enabled: true,
+                enabled: !pending,
                 visible: true,
                 kind: UiControlKind::Choice {
                     selected: self.settings.llm_provider.clone(),
@@ -5531,7 +5554,9 @@ impl AnthologyMenus {
             },
             UiControl::button(
                 "ui:llm:status",
-                if self.settings.llm_configured {
+                if pending {
+                    "Waiting for browser sign-in"
+                } else if self.settings.llm_configured {
                     "Credential stored"
                 } else {
                     "No credential stored"
@@ -5550,36 +5575,32 @@ impl AnthologyMenus {
                     }
                 ),
                 menu_row(2),
-            ),
+            )
+            .with_enabled(!pending),
             UiControl {
                 id: "ui:llm:effort".into(),
                 label: "Reasoning effort".into(),
                 rect: menu_row(3),
-                enabled: !self.settings.llm_model.is_empty(),
+                enabled: !pending && !self.settings.llm_model.is_empty(),
                 visible: true,
                 kind: UiControlKind::Choice {
                     selected: self.settings.llm_reasoning_effort.clone(),
-                    choices: vec![
-                        UiChoice::new("", "Model default"),
-                        UiChoice::new("low", "low"),
-                        UiChoice::new("medium", "medium"),
-                        UiChoice::new("high", "high"),
-                    ],
+                    choices: effort_choices,
                 },
             },
         ];
         if provider == "chatgpt-subscription" {
-            controls.push(UiControl::button(
-                "ui:llm:signin",
-                "Sign in with ChatGPT",
-                menu_row(4),
-            ));
             controls.push(
-                UiControl::button("ui:llm:cancel-signin", "Cancel sign-in", menu_row(5)).disabled(),
+                UiControl::button("ui:llm:signin", "Sign in with ChatGPT", menu_row(4))
+                    .with_enabled(!pending),
+            );
+            controls.push(
+                UiControl::button("ui:llm:cancel-signin", "Cancel sign-in", menu_row(5))
+                    .with_enabled(pending),
             );
             controls.push(
                 UiControl::button("ui:llm:signout", "Sign out", menu_row(6))
-                    .with_enabled(self.settings.llm_configured),
+                    .with_enabled(!pending && self.settings.llm_configured),
             );
         } else {
             controls.push(UiControl {
@@ -5621,11 +5642,29 @@ impl AnthologyMenus {
                 );
             }
         }
-        controls.push(UiControl::button(
-            "ui:llm:save",
-            "Save settings",
-            menu_row(8),
-        ));
+        // Row 8: Save settings + Refresh models (exact TS split layout!)
+        controls.push(
+            UiControl::button(
+                "ui:llm:save",
+                "Save settings",
+                UiRect::new(64.0, menu_row(8).y, 248.0, menu_row(8).height),
+            )
+            .with_enabled(!pending),
+        );
+        controls.push(
+            UiControl::button(
+                "ui:llm:refresh",
+                if self.llm_view.catalog_loading {
+                    "Loading models..."
+                } else {
+                    "Refresh models"
+                },
+                UiRect::new(328.0, menu_row(8).y, 248.0, menu_row(8).height),
+            )
+            .with_enabled(
+                !pending && !self.llm_view.catalog_loading && self.settings.llm_configured,
+            ),
+        );
         let msg = if !self.settings.llm_status.is_empty() {
             self.settings.llm_status.as_str()
         } else if self.settings.llm_model.is_empty() {
@@ -5648,23 +5687,40 @@ impl AnthologyMenus {
     }
 
     fn build_llm_models_menu(&self) -> UiMenu {
-        let models = ["gpt-4.1", "gpt-4.1-mini", "o4-mini"];
+        let models = if !self.llm_view.models.is_empty() {
+            self.llm_view.models.clone()
+        } else {
+            crate::llm_host::fallback_models_for_provider(&self.settings.llm_provider)
+        };
+        let per_page = 9usize;
+        let pages = models.len().div_ceil(per_page).max(1);
+        let page = self.llm_view.model_page.min(pages - 1);
         let mut controls: Vec<UiControl> = models
             .iter()
+            .skip(page * per_page)
+            .take(per_page)
             .enumerate()
             .map(|(i, m)| {
-                let prefix = if self.settings.llm_model == *m {
+                let prefix = if self.settings.llm_model == m.id {
                     "> "
                 } else {
                     ""
                 };
-                UiControl::button(
-                    format!("ui:llm:pick-model:{m}"),
-                    format!("{prefix}{m}"),
-                    menu_row(i),
-                )
+                let label = if m.recommended {
+                    format!("{prefix}{} (recommended)", m.id)
+                } else {
+                    format!("{prefix}{}", m.id)
+                };
+                UiControl::button(format!("ui:llm:pick-model:{}", m.id), label, menu_row(i))
             })
             .collect();
+        if pages > 1 {
+            controls.push(UiControl::button(
+                "ui:llm:models-page",
+                format!("More models ({}/{pages})", page + 1),
+                menu_row(9),
+            ));
+        }
         controls.push(UiControl::button(
             "ui:llm:models-back",
             "Back",
@@ -7091,18 +7147,43 @@ impl AnthologyMenus {
             }
             // LLM buttons
             "ui:llm:model" => {
+                self.llm_view.model_page = 0;
                 self.controller.open_menu(MENU_SETTINGS_LLM_MODELS);
                 return;
             }
+            "ui:llm:models-page" => {
+                let total = if !self.llm_view.models.is_empty() {
+                    self.llm_view.models.len()
+                } else {
+                    crate::llm_host::fallback_models_for_provider(&self.settings.llm_provider).len()
+                };
+                let pages = total.div_ceil(9).max(1);
+                self.llm_view.model_page = (self.llm_view.model_page + 1) % pages;
+                return;
+            }
             "ui:llm:signin" => {
-                self.settings.llm_status =
-                    "Browser OAuth sign-in is configured in your environment.".into();
+                self.llm_view.signin_pending = true;
+                self.settings.llm_status = "Waiting for browser sign-in...".into();
+                out.push(MenuEffect::LlmSignIn);
+                return;
+            }
+            "ui:llm:cancel-signin" => {
+                self.llm_view.signin_pending = false;
+                self.settings.llm_status = "Sign-in canceled".into();
+                out.push(MenuEffect::LlmCancelSignIn);
                 return;
             }
             "ui:llm:signout" | "ui:llm:remove-key" => {
                 self.settings.llm_api_key.clear();
                 self.settings.llm_configured = false;
                 self.settings.llm_status = "Credential removed.".into();
+                out.push(MenuEffect::LlmSignOut);
+                return;
+            }
+            "ui:llm:refresh" => {
+                self.llm_view.catalog_loading = true;
+                self.settings.llm_status = "Loading models... Settings can still be saved.".into();
+                out.push(MenuEffect::LlmRefreshModels);
                 return;
             }
             "ui:llm:save" => {
@@ -7110,6 +7191,7 @@ impl AnthologyMenus {
                     self.settings.llm_configured = true;
                 }
                 self.settings.llm_status = "Saved".into();
+                out.push(MenuEffect::LlmSaveSettings);
                 out.push(MenuEffect::PersistSettings);
                 return;
             }
@@ -7890,6 +7972,7 @@ impl AnthologyMenus {
             "ui:llm:provider" => {
                 self.settings.llm_provider = value.to_string();
                 self.settings.llm_status.clear();
+                out.push(MenuEffect::LlmSelectProvider(value.to_string()));
             }
             "ui:llm:effort" => self.settings.llm_reasoning_effort = value.to_string(),
             _ => return,

@@ -1723,6 +1723,7 @@ impl SyncedSettingsSnapshot {
 pub struct OverlayUiState {
     mode: UiMode,
     pub menus: AnthologyMenus,
+    pub llm: crate::llm_host::LiveLlmHost,
     pub console_lines: Vec<String>,
     pub console_input: String,
     pub command_history: Vec<String>,
@@ -1769,7 +1770,14 @@ impl OverlayUiState {
             profiler_open: settings.profiler_overlay,
             ..ExtendedHudState::default()
         };
-        let menus = AnthologyMenus::new(products, settings, active_product);
+        let mut menus = AnthologyMenus::new(products, settings, active_product);
+        let mut llm =
+            crate::llm_host::LiveLlmHost::open(quake_app::bootstrap::llm_settings_directory());
+        let active_prov = llm.current_provider();
+        if llm.is_configured(active_prov) {
+            llm.start_refresh_models(active_prov);
+        }
+        llm.sync_to_ui(&mut menus.settings, &mut menus.llm_view);
         Self {
             mode: if menu_open {
                 UiMode::Menu
@@ -1777,6 +1785,7 @@ impl OverlayUiState {
                 UiMode::Gameplay
             },
             menus,
+            llm,
             console_lines: vec![
                 "Quake Anthology (Rust) - Type 'help' for commands (Tab to complete)".to_string(),
                 "Controls: WASD move, Mouse look, Space jump, Click fire, ` console, Esc menu"

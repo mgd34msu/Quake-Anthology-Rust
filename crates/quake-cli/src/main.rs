@@ -6,6 +6,7 @@
 mod audio_host;
 mod gameplay;
 mod graphical;
+pub mod llm_host;
 mod menu_art_assets;
 pub mod mod_supervisor_bridge;
 pub mod network_host;
@@ -2982,25 +2983,26 @@ fn run_application(mut options: CliOptions) -> i32 {
     let _combined = bootstrap::lifecycle_result(result.clone(), close.clone());
     let outcome = match (result, close) {
         (Ok(frame), Ok(())) => {
-            let text = if options.app.dedicated {
-                format!(
-                    "Quake Anthology {} (dedicated server frame {})",
-                    VERSION, frame
-                )
-            } else if options.is_menu {
-                format!(
-                    "Quake Anthology {} (menu {} map {} frame {})",
-                    VERSION, options.app.product, options.app.map, frame
-                )
-            } else {
-                format!(
-                    "Quake Anthology {} ({} map {} frame {})",
-                    VERSION, options.app.product, options.app.map, frame
-                )
-            };
-            recent.push(format!("{text}\n"));
-            record_recent(format!("{text}\n"));
-            write_stdout(&format!("{}\n", text));
+            let print_exit_summary =
+                options.app.dedicated || options.app.hidden || options.app.frame_limit.is_some();
+            if print_exit_summary {
+                let text = if options.app.dedicated {
+                    format!(
+                        "Quake Anthology {} (dedicated server frame {})",
+                        VERSION, frame
+                    )
+                } else if options.is_menu {
+                    format!("Quake Anthology {} (menu frame {})", VERSION, frame)
+                } else {
+                    format!(
+                        "Quake Anthology {} ({} map {} frame {})",
+                        VERSION, options.app.product, options.app.map, frame
+                    )
+                };
+                recent.push(format!("{text}\n"));
+                record_recent(format!("{text}\n"));
+                write_stdout(&format!("{}\n", text));
+            }
             if let Some(mut handle) = splash_handle.take() {
                 handle.close();
             }

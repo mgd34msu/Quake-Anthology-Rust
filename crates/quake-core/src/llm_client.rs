@@ -366,9 +366,250 @@ fn read_http_bytes(
     Ok(raw)
 }
 
-/// `fetchLlmResponse` (`request.ts`): one plaintext-HTTP exchange.
-/// `https://` is the named TLS remainder (`std` has no TLS client);
-/// callers surface it instead of the generic reach message.
+fn parse_curl_header_dump(raw_headers: &[u8]) -> Result<(u16, Vec<(String, String)>), LlmError> {
+    let text = String::from_utf8_lossy(raw_headers);
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 3 < bytes.len() && &bytes[i..i + 4] == b"\r\n\r\n" {
+            let block = text[start..i].trim();
+            if !block.is_empty() {
+                blocks.push(block);
+            }
+            i += 4;
+            start = i;
+            continue;
+        }
+        if i + 1 < bytes.len() && &bytes[i..i + 2] == b"\n\n" {
+            let block = text[start..i].trim();
+            if !block.is_empty() {
+                blocks.push(block);
+            }
+            i += 2;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        blocks.push(tail);
+    }
+    // Use the final non-1xx HTTP header block (skipping `HTTP/1.1 100 Continue` or proxy CONNECT).
+    let mut chosen: Option<(u16, Vec<(String, String)>)> = None;
+    for block in blocks {
+        let mut lines = block.lines();
+        let Some(status_line) = lines.next() else {
+            continue;
+        };
+        let Some(status) = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        let mut hdrs = Vec::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                hdrs.push((name.trim().to_string(), value.trim().to_string()));
+            }
+        }
+        chosen = Some((status, hdrs));
+    }
+    chosen.ok_or_else(|| {
+        settings_error("Could not reach the LLM service. Check its URL and connection.")
+    })
+}
+
+fn curl_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => {}
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+struct TempFileGuard(std::path::PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn create_private_temp_file(prefix: &str) -> Result<TempFileGuard, LlmError> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("quake-anthology-{prefix}-{pid}-{nanos}-{seq}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| {
+                settings_error("Could not reach the LLM service. Check its URL and connection.")
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|_| {
+                settings_error("Could not reach the LLM service. Check its URL and connection.")
+            })?;
+    }
+    Ok(TempFileGuard(path))
+}
+
+fn fetch_https_via_curl(
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    cancelled: &AtomicBool,
+    read_timeout: Duration,
+) -> Result<LlmHttpResponse, LlmError> {
+    use std::process::{Command, Stdio};
+
+    check_request_abort(cancelled)?;
+    let cfg_guard = create_private_temp_file("curl-cfg")?;
+    let hdr_guard = create_private_temp_file("curl-hdr")?;
+
+    let mut cfg = String::new();
+    cfg.push_str(&format!("url = {}\n", curl_quote(url)));
+    cfg.push_str(&format!("request = {}\n", curl_quote(method)));
+    cfg.push_str(&format!(
+        "dump-header = {}\n",
+        curl_quote(&hdr_guard.0.to_string_lossy())
+    ));
+    for (name, value) in headers {
+        let line = format!("{name}: {value}");
+        cfg.push_str(&format!("header = {}\n", curl_quote(&line)));
+    }
+    std::fs::write(&cfg_guard.0, cfg.as_bytes()).map_err(|_| {
+        settings_error("Could not reach the LLM service. Check its URL and connection.")
+    })?;
+
+    let max_secs = read_timeout.as_secs().max(5).to_string();
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--no-buffer",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        &max_secs,
+        "--config",
+    ])
+    .arg(&cfg_guard.0);
+    if !body.is_empty() {
+        cmd.args(["--data-binary", "@-"]);
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|_| {
+        settings_error(
+            "TLS is unavailable in this build (curl not found); install curl to reach HTTPS LLM services.",
+        )
+    })?;
+
+    if !body.is_empty() {
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = body.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+            });
+        }
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut out);
+        }
+        out
+    });
+
+    let deadline = std::time::Instant::now() + read_timeout + Duration::from_secs(5);
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader_handle.join();
+            return Err(cancelled_error());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let body_bytes = reader_handle.join().unwrap_or_default();
+                let raw_headers = std::fs::read(&hdr_guard.0).unwrap_or_default();
+                if raw_headers.is_empty() && !status.success() {
+                    return Err(settings_error(
+                        "Could not reach the LLM service. Check its URL and connection.",
+                    ));
+                }
+                let (http_status, resp_headers) = parse_curl_header_dump(&raw_headers)?;
+                // Match TS `redirect: "error"`: never silently accept unfollowed 3xx redirects.
+                if (300..=399).contains(&http_status) {
+                    return Err(settings_error(
+                        "Could not reach the LLM service. Unexpected redirect response.",
+                    ));
+                }
+                check_request_abort(cancelled)?;
+                return Ok(LlmHttpResponse {
+                    status: http_status,
+                    headers: resp_headers,
+                    body: body_bytes,
+                });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return Err(settings_error(
+                        "Could not reach the LLM service. Check its URL and connection.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return Err(settings_error(
+                    "Could not reach the LLM service. Check its URL and connection.",
+                ));
+            }
+        }
+    }
+}
+
+/// `fetchLlmResponse` (`request.ts`): plaintext `http://` over `TcpStream`, and
+/// `https://` over TLS via system `curl` with private `0600` header config + cancel support.
 pub fn fetch_llm_response(
     url: &str,
     method: &str,
@@ -380,9 +621,7 @@ pub fn fetch_llm_response(
     check_request_abort(cancelled)?;
     let parsed = parse_http_url(url)?;
     if parsed.https {
-        return Err(settings_error(
-            "TLS is unavailable in this build; use an http:// endpoint or a build with a TLS client to reach the LLM service.",
-        ));
+        return fetch_https_via_curl(url, method, headers, body, cancelled, read_timeout);
     }
     let address = resolve_socket(&parsed.host, parsed.port)?;
     let mut stream =
@@ -1605,6 +1844,10 @@ pub fn discover_codex_models(
 
 /// `CLIENT_ID` in `src/llm/auth.ts`.
 pub const OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+/// Production OAuth authorize URL (`src/llm/auth.ts`).
+pub const OAUTH_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
+/// Production OAuth token URL (`src/llm/auth.ts`).
+pub const OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 /// `callbackPort ?? 1455` in `loginSubscription` (`auth.ts`).
 pub const OAUTH_CALLBACK_PORT_DEFAULT: u16 = 1455;
 /// `callbackTimeoutMs ?? 180_000` in `loginSubscription` (`auth.ts`).
