@@ -5570,6 +5570,87 @@ fn build_bsp_box_ops(
     }
 }
 
+/// Resolve the exact Q1 `.spr` frame index for a QDOOM monster, explosive barrel, or pickup.
+/// Returns `None` once a non-corpse explosion (`explosivebarrel`, `monster_lostsoul`,
+/// `monster_painelemental`) has finished its death burst so it vanishes cleanly.
+fn qdoom_sprite_frame_index(
+    classname: &str,
+    frame_count: usize,
+    anim_state: Option<EnemyAnimState>,
+    anim_time: f32,
+    rel_yaw_deg: f32,
+    sim_time: f64,
+) -> Option<usize> {
+    if frame_count == 0 {
+        return None;
+    }
+    if frame_count >= 46 && classname.starts_with("monster_") {
+        // Doom 8-angle directional sprite sheet (`[pose_row * 8 + rot]`, followed by regular death
+        // frames and optional gib-death frames). Exact counts measured from `qdoom/pak0.pak` so
+        // regular deaths clamp on the flat corpse frame and NEVER advance into mid-air gib frames!
+        let rot = (((rel_yaw_deg.rem_euclid(360.0) + 22.5) / 45.0).floor() as usize) % 8;
+        let (walk_rows, atk_start, atk_rows, pain_row, death_start, death_len, vanish_on_death) =
+            match classname {
+                "monster_zombieman" | "monster_shotgunguy" => (4, 4, 2, 6, 56, 5, false),
+                "monster_chainguy" => (4, 4, 2, 6, 56, 7, false),
+                "monster_imp" => (4, 4, 3, 7, 64, 5, false),
+                "monster_pinky" | "monster_spectre" => (4, 4, 3, 7, 64, 6, false),
+                "monster_lostsoul" => (2, 2, 2, 4, 40, 6, true),
+                "monster_cacodemon" => (1, 1, 3, 4, 48, 6, false),
+                "monster_hellknight" | "monster_baron" => (4, 4, 3, 7, 64, 7, false),
+                "monster_revenant" => (6, 6, 5, 11, 96, 5, false),
+                "monster_fatso" | "monster_mancubus" => (6, 6, 3, 9, 80, 10, false),
+                "monster_arachnotron" => (6, 6, 2, 8, 72, 7, false),
+                "monster_painelemental" => (3, 3, 3, 6, 56, 6, true),
+                "monster_archvile" => (6, 6, 10, 19, 160, 9, false),
+                "monster_cyberdemon" => (4, 4, 2, 6, 56, 9, false),
+                "monster_spidermastermind" | "monster_spidermaster" => (6, 6, 2, 8, 72, 10, false),
+                _ => (4, 4, 3, 7, 64, 5, false),
+            };
+        return match anim_state {
+            Some(EnemyAnimState::Death) => {
+                let raw_step = (anim_time.max(0.0) * 8.0) as usize;
+                if vanish_on_death && raw_step >= death_len {
+                    return None;
+                }
+                let step = raw_step.min(death_len.saturating_sub(1));
+                Some((death_start + step).min(frame_count - 1))
+            }
+            Some(EnemyAnimState::Pain) => Some((pain_row * 8 + rot).min(frame_count - 1)),
+            Some(EnemyAnimState::Attack) => {
+                let row = atk_start + ((anim_time.max(0.0) * 8.0) as usize) % atk_rows.max(1);
+                Some((row * 8 + rot).min(frame_count - 1))
+            }
+            Some(EnemyAnimState::Walk | EnemyAnimState::Run) => {
+                let row = ((anim_time.max(0.0) * 6.0) as usize) % walk_rows.max(1);
+                Some((row * 8 + rot).min(frame_count - 1))
+            }
+            _ => {
+                let idle_rows = walk_rows.clamp(1, 2);
+                let row = ((anim_time.max(0.0) * 2.0) as usize) % idle_rows;
+                Some((row * 8 + rot).min(frame_count - 1))
+            }
+        };
+    }
+    if classname == "explosivebarrel" {
+        if anim_state == Some(EnemyAnimState::Death) {
+            let start = 2.min(frame_count - 1);
+            let burst_len = frame_count.saturating_sub(start).max(1);
+            let step = (anim_time.max(0.0) * 10.0) as usize;
+            if step >= burst_len {
+                return None;
+            }
+            return Some((start + step).min(frame_count - 1));
+        }
+        return Some(((sim_time as f32 * 4.0) as usize) % 2.min(frame_count));
+    }
+    if frame_count > 1 {
+        Some(((sim_time as f32 * 4.0) as usize) % frame_count)
+    } else {
+        Some(0)
+    }
+}
+
 /// Render Q1 `.spr` billboard entities (e.g. QDOOM 8-angle Doom monsters, explosive barrels,
 /// and Doom medikit/armor/keycard sprites) with world lightmap sampling, upright cylindrical
 /// billboarding, alpha-tested depth writes, and Doom 8-direction animation frame selection.
@@ -5633,54 +5714,19 @@ fn build_q1_sprite_entity_ops(
         if spr.frames.is_empty() {
             continue;
         }
-        let n = spr.frames.len();
-        let frame_idx = if n >= 56 && snap.classname.starts_with("monster_") {
-            // Doom 8-angle directional sprite sheet (`[pose_row * 8 + rot]`, followed by death frames).
-            let dx = camera_origin.x - snap.origin[0];
-            let dy = camera_origin.y - snap.origin[1];
-            let view_yaw = dy.atan2(dx).to_degrees();
-            let rel = (view_yaw - snap.angles[1]).rem_euclid(360.0);
-            let rot = (((rel + 22.5) / 45.0).floor() as usize) % 8;
-            let two_frame_attack = matches!(
-                snap.classname.as_str(),
-                "monster_zombieman" | "monster_shotgunguy" | "monster_chainguy"
-            );
-            let (attack_rows, pain_row, death_start) = if two_frame_attack {
-                (2usize, 6usize, 56usize)
-            } else {
-                (3usize, 7usize, 64usize)
-            };
-            match snap.anim_state {
-                Some(EnemyAnimState::Death) => {
-                    let death_len = n.saturating_sub(death_start).clamp(1, 7);
-                    let step = ((snap.anim_time * 8.0) as usize).min(death_len - 1);
-                    (death_start + step).min(n - 1)
-                }
-                Some(EnemyAnimState::Pain) => (pain_row * 8 + rot).min(n - 1),
-                Some(EnemyAnimState::Attack) => {
-                    let row = 4 + ((snap.anim_time * 8.0) as usize) % attack_rows;
-                    (row * 8 + rot).min(n - 1)
-                }
-                Some(EnemyAnimState::Walk | EnemyAnimState::Run) => {
-                    let row = ((snap.anim_time * 6.0) as usize) % 4;
-                    (row * 8 + rot).min(n - 1)
-                }
-                _ => {
-                    let row = ((snap.anim_time * 2.0) as usize) % 2;
-                    (row * 8 + rot).min(n - 1)
-                }
-            }
-        } else if snap.classname == "explosivebarrel" {
-            if snap.anim_state == Some(EnemyAnimState::Death) {
-                let start = 2.min(n - 1);
-                (start + (snap.anim_time * 10.0) as usize).min(n - 1)
-            } else {
-                ((sim_time as f32 * 4.0) as usize) % 2.min(n)
-            }
-        } else if n > 1 {
-            ((sim_time as f32 * 4.0) as usize) % n
-        } else {
-            0
+        let dx = camera_origin.x - snap.origin[0];
+        let dy = camera_origin.y - snap.origin[1];
+        let view_yaw = dy.atan2(dx).to_degrees();
+        let rel_yaw = view_yaw - snap.angles[1];
+        let Some(frame_idx) = qdoom_sprite_frame_index(
+            &snap.classname,
+            spr.frames.len(),
+            snap.anim_state,
+            snap.anim_time,
+            rel_yaw,
+            sim_time,
+        ) else {
+            continue;
         };
 
         let (ref img, left_e, right_e, up_e, down_e) = spr.frames[frame_idx];
@@ -5689,11 +5735,10 @@ fn build_q1_sprite_entity_ops(
         let r = right_e * scale;
         let u = up_e * scale;
         let d = down_e * scale;
-        // Align sprite bottom cleanly onto floor: monsters/barrels have `mins[2] = -24.0`,
-        // pickups sit directly on their floor `origin.z`.
-        let is_actor =
-            snap.classname.starts_with("monster_") || snap.classname == "explosivebarrel";
-        let base_z = if is_actor {
+        // Align sprite bottom cleanly onto floor: monsters have `mins[2] = -24.0` (origin 24u above
+        // floor), while floor-anchored `explosivebarrel` (`mins[2] = 0.0`) and pickups sit directly
+        // on `snap.origin[2]`.
+        let base_z = if snap.classname.starts_with("monster_") {
             snap.origin[2] - 24.0 - d
         } else {
             snap.origin[2] - d
@@ -16927,6 +16972,78 @@ mod model_anim_tests {
         assert!(
             moving_bots >= 1,
             "expected Q3 bots to report real locomotion velocity & continuous legs_anim_time"
+        );
+    }
+
+    #[test]
+    fn qdoom_death_sprites_clamp_on_flat_corpse_and_never_enter_gib_frames() {
+        // Verify exact final regular-death corpse frames from `qdoom/pak0.pak` at `anim_time = 10.0`
+        // (must NEVER step past regular death into mid-air gib explosion frames!).
+        let cases: &[(&str, usize, usize)] = &[
+            ("monster_zombieman", 70, 60),
+            ("monster_shotgunguy", 70, 60),
+            ("monster_chainguy", 69, 62),
+            ("monster_imp", 77, 68),
+            ("monster_pinky", 70, 69),
+            ("monster_cacodemon", 54, 53),
+            ("monster_hellknight", 71, 70),
+            ("monster_baron", 71, 70),
+            ("monster_revenant", 101, 100),
+            ("monster_fatso", 90, 89),
+            ("monster_arachnotron", 79, 78),
+            ("monster_archvile", 169, 168),
+            ("monster_cyberdemon", 65, 64),
+            ("monster_spidermastermind", 82, 81),
+        ];
+        for &(cls, total_frames, expected_final_corpse) in cases {
+            let f = qdoom_sprite_frame_index(
+                cls,
+                total_frames,
+                Some(EnemyAnimState::Death),
+                10.0,
+                0.0,
+                10.0,
+            );
+            assert_eq!(
+                f,
+                Some(expected_final_corpse),
+                "{cls} death animation must clamp on flat corpse frame {expected_final_corpse}, got {f:?}"
+            );
+        }
+        // Exploding non-corpse sprites (`monster_lostsoul`, `monster_painelemental`, `explosivebarrel`)
+        // must return `None` once their death burst completes so they vanish cleanly.
+        assert_eq!(
+            qdoom_sprite_frame_index(
+                "monster_lostsoul",
+                46,
+                Some(EnemyAnimState::Death),
+                10.0,
+                0.0,
+                10.0
+            ),
+            None
+        );
+        assert_eq!(
+            qdoom_sprite_frame_index(
+                "monster_painelemental",
+                62,
+                Some(EnemyAnimState::Death),
+                10.0,
+                0.0,
+                10.0
+            ),
+            None
+        );
+        assert_eq!(
+            qdoom_sprite_frame_index(
+                "explosivebarrel",
+                7,
+                Some(EnemyAnimState::Death),
+                10.0,
+                0.0,
+                10.0
+            ),
+            None
         );
     }
 }

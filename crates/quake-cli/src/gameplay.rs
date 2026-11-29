@@ -31165,8 +31165,8 @@ fn classify_enemy(
                 0.0,
                 0,
                 EnemyAttackStyle::Melee,
-                [-12.0, -12.0, -24.0],
-                [12.0, 12.0, 16.0],
+                [-12.0, -12.0, 0.0],
+                [12.0, 12.0, 32.0],
                 false,
                 true,
             )),
@@ -35188,12 +35188,20 @@ mod tests {
                     .any(|e| !e.explosive && e.model.ends_with(".spr")),
                 "{map_name} native qdoom enemies must use .spr Doom sprites!"
             );
+            let barrels: Vec<_> = gp_native
+                .enemies
+                .iter()
+                .filter(|e| e.explosive && e.classname == "explosivebarrel")
+                .collect();
             assert!(
-                gp_native
-                    .enemies
-                    .iter()
-                    .any(|e| e.explosive && e.classname == "explosivebarrel"),
+                !barrels.is_empty(),
                 "{map_name} must spawn ExplosiveBarrel entities!"
+            );
+            assert!(
+                barrels
+                    .iter()
+                    .all(|b| b.mins[2] == 0.0 && b.maxs[2] >= 30.0),
+                "{map_name} ExplosiveBarrel must be floor-anchored (`mins[2] == 0.0`, `maxs[2] == 32.0`) so it never sinks under the floor!"
             );
             assert!(
                 gp_native.pickups.len() >= 10,
