@@ -4969,7 +4969,7 @@ fn load_level_with_catalog_full(
         skill,
         spawn,
     );
-    gameplay.set_match_rules(rules);
+    gameplay.set_match_rules_with_collider(rules, Some(&collider));
     gameplay.apply_map_context(map_product_id, &normalized_map);
     // Load real compiled Q3 `.aas` or Q1/Q2 Rerelease KEX `.nav` via `quake-bots` when present!
     let nav_stem = normalized_map
@@ -16264,5 +16264,120 @@ mod model_anim_tests {
         assert!(nh_q1.q1_sbar.is_some(), "expected Q1 status bar");
         assert!(nh_q1.q1_faces[4].is_some(), "expected Q1 Ranger face1");
         assert!(w_q2.contains_key("HYPERBLASTER") && a_q2.contains_key("HYPERBLASTER"));
+    }
+
+    #[test]
+    fn horde_waves_never_spawn_monsters_inside_architecture_on_real_bsp_maps() {
+        let Ok(catalog) = quake_content::catalog_index::discover_installed_content_sync(
+            "/home/buzzkill/Projects/qfiles",
+            None,
+            quake_content::catalog_products::EXPECTED_PRODUCTS,
+            0,
+        ) else {
+            return;
+        };
+
+        for (product, fam, map_path) in [
+            ("q1-classic-id1", GameFamily::Q1, "maps/e1m1.bsp"),
+            ("q1-classic-id1", GameFamily::Q1, "maps/dm1.bsp"),
+            ("q1-rerelease-mg1", GameFamily::Q1, "maps/horde1.bsp"),
+            ("q2-classic-baseq2", GameFamily::Q2, "maps/base1.bsp"),
+            ("q2-classic-baseq2", GameFamily::Q2, "maps/q2dm1.bsp"),
+            ("q3-baseq3", GameFamily::Q3, "maps/q3dm1.bsp"),
+        ] {
+            let Ok(reader) = CatalogSceneAssetReader::from_catalog(&catalog, product) else {
+                continue;
+            };
+            let Ok(Some(asset)) = reader.read(map_path) else {
+                continue;
+            };
+            let world = match fam {
+                GameFamily::Q1 => {
+                    let g = quake_formats::q1_bsp::decode_q1_world_full_with_sidecars(
+                        &asset.bytes,
+                        map_path,
+                        None,
+                        None,
+                    )
+                    .expect("decode q1 bsp");
+                    DecodedWorld::Q1(g)
+                }
+                GameFamily::Q2 => {
+                    let g =
+                        quake_formats::q2_map::decode_q2_world_full(&asset.bytes, map_path, None)
+                            .expect("decode q2 bsp");
+                    DecodedWorld::Q2(g)
+                }
+                GameFamily::Q3 => {
+                    let parsed = quake_formats::q3_bsp::parse_q3_bsp(&asset.bytes, map_path)
+                        .expect("parse q3 bsp");
+                    DecodedWorld::Q3(quake_formats::q3_bsp::adapt_q3_bsp_full(&parsed))
+                }
+            };
+            let entities_text = match &world {
+                DecodedWorld::Q1(g) => g.entities.as_str(),
+                DecodedWorld::Q2(g) => g.entities.as_str(),
+                DecodedWorld::Q3(g) => g.entities.as_str(),
+            };
+            let spawn = LevelGameplay::find_player_spawn_for_target(entities_text, None)
+                .unwrap_or(([0.0, 0.0, 32.0], 0.0));
+            let collider = WorldCollider::from_decoded(&world);
+            let mut player = PlayerController::new(fam, spawn.0, spawn.1);
+            let mut gp = LevelGameplay::from_decoded_mixed_full(
+                &world,
+                fam,
+                fam,
+                product,
+                &HashMap::new(),
+                fam,
+                product,
+                fam,
+                &[],
+                "singleplayer",
+                1,
+                spawn,
+            );
+            gp.apply_map_context(product, map_path);
+            gp.set_match_rules_with_collider("horde", Some(&collider));
+
+            // Verify Wave 1, Wave 2 (including staggered reinforcements), AND Boss Wave 3 (`±32u` bosses!)
+            // spawn with ZERO enemies embedded inside BSP geometry, brush movers, or unwalkable corners!
+            for expected_wave in 1..=3u32 {
+                assert_eq!(
+                    gp.horde_wave(),
+                    expected_wave,
+                    "{product} {map_path}: expected Wave {expected_wave}"
+                );
+                assert!(
+                    gp.horde_enemies_remaining() >= 3,
+                    "{product} {map_path} Wave {expected_wave}: expected >= 3 hostiles"
+                );
+                // Let staggered squads arrive for 2.5s and check every single spawned hostile!
+                for step_i in 1..=25 {
+                    gp.step(
+                        0.1,
+                        (expected_wave as f64) * 10.0 + step_i as f64 * 0.1,
+                        &mut player,
+                        &collider,
+                    );
+                }
+                let issues = gp.horde_spawn_integrity_check(&collider);
+                assert!(
+                    issues.is_empty(),
+                    "{product} {map_path} Wave {expected_wave} had stuck/embedded monsters: {issues:?}"
+                );
+                if expected_wave < 3 {
+                    let _ = gp.kill_ai();
+                    for step_i in 1..=55 {
+                        gp.step(
+                            0.05,
+                            (expected_wave as f64) * 10.0 + 3.0 + step_i as f64 * 0.05,
+                            &mut player,
+                            &collider,
+                        );
+                    }
+                }
+            }
+        }
     }
 }

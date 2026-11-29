@@ -9258,7 +9258,7 @@ impl LevelGameplay {
                 true
             }
             "rules" => {
-                self.set_match_rules(arg);
+                self.set_match_rules_with_collider(arg, Some(collider));
                 true
             }
             "grant_key" => {
@@ -9564,7 +9564,14 @@ impl LevelGameplay {
     }
 
     /// Configure live match rules (`"standard"`, `"ctf"`, `"1fctf"`, `"threewave"`, `"lmctf"`, `"obelisk"`, `"harvester"`, `"tourney"`, `"tag"`, `"deathball"`, `"horde"`).
+    #[cfg(test)]
     pub fn set_match_rules(&mut self, rules: &str) {
+        self.set_match_rules_with_collider(rules, None);
+    }
+
+    /// Configure live match rules with BSP world collision validation so Horde Wave 1 and
+    /// arena spawns never appear inside solid walls, floors, ceilings, or brush movers.
+    pub fn set_match_rules_with_collider(&mut self, rules: &str, collider: Option<&WorldCollider>) {
         let lower = rules.trim().to_ascii_lowercase();
         self.match_rules = match lower.as_str() {
             "ctf" => MatchRuleKind::Ctf,
@@ -9736,7 +9743,7 @@ impl LevelGameplay {
                 // Ensure the player starts Wave 1 with a combat-ready loadout + starter ammo.
                 self.grant_horde_wave_loadout(1);
                 let anchor = self.spawn_origin;
-                self.spawn_horde_wave(1, anchor, None);
+                self.spawn_horde_wave(1, anchor, collider);
             }
             MatchRuleKind::Standard => {}
         }
@@ -25305,8 +25312,14 @@ impl LevelGameplay {
                         let mut warped = 0usize;
                         for b_idx in 0..batch_size {
                             if let Some(class) = self.horde_pending_spawns.pop() {
-                                let base = points[(self.enemies.len() + b_idx) % points.len()];
-                                if self.spawn_single_horde_enemy(class, base, b_idx) {
+                                let start_idx = self.enemies.len() + b_idx;
+                                if self.spawn_single_horde_enemy(
+                                    class,
+                                    &points,
+                                    start_idx,
+                                    player.origin,
+                                    Some(collider),
+                                ) {
                                     warped += 1;
                                 }
                             }
@@ -25319,41 +25332,69 @@ impl LevelGameplay {
                     }
                 }
 
-                // 3. Anti-stuck straggler relocation on regular singleplayer maps:
-                //    if a Horde enemy is stranded far away (`> 1350u`) behind closed/winding geometry
-                //    with no LOS, warp it cleanly into the player's nearby arena ring with teleport fog!
-                if !self.is_authored_horde_map {
-                    self.horde_relocate_timer -= dt;
-                    if self.horde_relocate_timer <= 0.0 {
-                        self.horde_relocate_timer = 5.5;
-                        let player_eye =
-                            [player.origin[0], player.origin[1], player.origin[2] + 22.0];
-                        let mut stragglers: Vec<usize> = Vec::new();
-                        for (idx, e) in self.enemies.iter().enumerate() {
-                            if !e.alive || e.dormant || e.explosive || e.crucified || e.friendly {
-                                continue;
-                            }
-                            let dx = e.origin[0] - player.origin[0];
-                            let dy = e.origin[1] - player.origin[1];
-                            let dz = e.origin[2] - player.origin[2];
-                            let d2 = dx * dx + dy * dy + dz * dz;
-                            if d2 > 1350.0 * 1350.0 {
-                                let e_eye =
-                                    [e.origin[0], e.origin[1], e.origin[2] + e.height * 0.6];
-                                if collider.trace_ray(e_eye, player_eye).fraction < 0.99 {
-                                    stragglers.push(idx);
+                // 3. Architecture-unstuck + anti-stuck straggler relocation:
+                //    - Immediately rescue any Horde enemy embedded inside solid BSP/mover geometry
+                //      (e.g. if a door/lift closed on it) to a verified open arena position!
+                //    - On regular singleplayer maps, also relocate far-away occluded stragglers
+                //      (`> 1350u` with no LOS) into the player's nearby arena ring with teleport fog!
+                self.horde_relocate_timer -= dt;
+                if self.horde_relocate_timer <= 0.0 {
+                    self.horde_relocate_timer = 2.0;
+                    let player_eye = [player.origin[0], player.origin[1], player.origin[2] + 22.0];
+                    let solid_movers = self.solid_mover_aabbs();
+                    let mut to_relocate: Vec<(usize, [f32; 3], [f32; 3], bool)> = Vec::new();
+                    for (idx, e) in self.enemies.iter().enumerate() {
+                        if !e.alive || e.dormant || e.explosive || e.crucified || e.friendly {
+                            continue;
+                        }
+                        let tr = collider.trace_box(e.origin, e.origin, e.mins, e.maxs);
+                        let in_solid = tr.allsolid
+                            || tr.startsolid
+                            || aabb_overlaps_any_mover(e.origin, e.mins, e.maxs, &solid_movers);
+                        let dx = e.origin[0] - player.origin[0];
+                        let dy = e.origin[1] - player.origin[1];
+                        let dz = e.origin[2] - player.origin[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        let far_occluded = !self.is_authored_horde_map
+                            && d2 > 1350.0 * 1350.0
+                            && collider
+                                .trace_ray(
+                                    [e.origin[0], e.origin[1], e.origin[2] + e.height * 0.6],
+                                    player_eye,
+                                )
+                                .fraction
+                                < 0.99;
+                        if in_solid || far_occluded {
+                            to_relocate.push((idx, e.mins, e.maxs, e.flying));
+                        }
+                    }
+                    if !to_relocate.is_empty() {
+                        let points = self.pick_horde_spawn_points(player.origin, Some(collider));
+                        for (k, (eidx, emins, emaxs, eflying)) in
+                            to_relocate.into_iter().take(4).enumerate()
+                        {
+                            let mut resolved = None;
+                            for attempt in 0..points.len() {
+                                let cand = points[(k + attempt) % points.len()];
+                                if let Some(valid_pos) = self.resolve_valid_monster_spawn(
+                                    cand,
+                                    emins,
+                                    emaxs,
+                                    eflying,
+                                    player.origin,
+                                    &solid_movers,
+                                    collider,
+                                    Some(eidx),
+                                ) {
+                                    resolved = Some(valid_pos);
+                                    break;
                                 }
                             }
-                        }
-                        if !stragglers.is_empty() {
-                            let points =
-                                self.pick_horde_spawn_points(player.origin, Some(collider));
-                            for (k, eidx) in stragglers.into_iter().take(4).enumerate() {
-                                let base = points[k % points.len()];
-                                let dest = [base[0], base[1], base[2] + 6.0];
+                            if let Some(dest) = resolved {
                                 if let Some(e) = self.enemies.get_mut(eidx) {
                                     e.origin = dest;
                                     e.velocity = [0.0; 3];
+                                    e.grounded = !eflying;
                                     e.nav_path.clear();
                                     e.nav_repath_timer = 0.0;
                                     e.alerted = true;
@@ -25624,34 +25665,32 @@ impl LevelGameplay {
                 raw.push(pt);
             }
         };
+        // Authored Horde spawn nodes sit on the floor (`horde.qc:439` adds `+24z` on spawn!).
         for &pt in &self.horde_authored_spawns {
+            push_unique([pt[0], pt[1], pt[2] + 24.0]);
+        }
+        // Always include DM spawns, harvested monster origins, and floor-lifted pickup spots as
+        // fallback candidates so wide Boss monsters (`±32u`) can always find open floor space!
+        for &(sp, _) in &self.dm_spawns {
+            push_unique(sp);
+        }
+        for &pt in &self.horde_spawn_points {
             push_unique(pt);
         }
-        if self.horde_authored_spawns.is_empty() {
-            for &(sp, _) in &self.dm_spawns {
-                push_unique(sp);
-            }
-            for &pt in &self.horde_spawn_points {
-                push_unique(pt);
-            }
-            for p in &self.pickups {
-                push_unique([p.origin[0], p.origin[1], p.origin[2] + 8.0]);
-            }
+        for p in &self.pickups {
+            push_unique([p.origin[0], p.origin[1], p.origin[2] + 24.0]);
         }
 
-        // Filter out points inside solid brushes when a collider is available.
+        // Quick pre-filter: discard points in lava/slime/sky when a collider is present.
         let valid: Vec<[f32; 3]> = raw
             .into_iter()
             .filter(|&pt| {
                 if let Some(col) = collider {
-                    let test_pt = [pt[0], pt[1], pt[2] + 8.0];
-                    let tr = col.trace_box(
-                        test_pt,
-                        [test_pt[0], test_pt[1], test_pt[2] - 2.0],
-                        [-16.0, -16.0, -24.0],
-                        [16.0, 16.0, 32.0],
-                    );
-                    !tr.allsolid && !tr.startsolid
+                    if col.point_is_sky(pt) {
+                        return false;
+                    }
+                    let liq = col.point_liquid(pt);
+                    !matches!(liq, LiquidKind::Lava | LiquidKind::Slime)
                 } else {
                     true
                 }
@@ -25659,49 +25698,36 @@ impl LevelGameplay {
             .collect();
 
         if !valid.is_empty() {
-            // Prefer points in the active combat arena ring around `anchor` (especially critical on
-            // large singleplayer maps so wave enemies warp into nearby rooms instead of 3000u away!).
+            // Order ALL candidates by proximity tier around `anchor`:
+            // Tier 1 (`180..950u`, same floor band) -> Tier 2 (`150..1650u`) -> Tier 3 (`>= 96u`) -> rest.
+            // Keeping all tiers in the list lets `resolve_valid_monster_spawn` try nearby spots first
+            // while still falling back to wider rooms for `±32u` Bosses (Shambler/Ogre/Tank)!
             let dist_sq = |pt: [f32; 3]| -> f32 {
                 let dx = pt[0] - anchor[0];
                 let dy = pt[1] - anchor[1];
                 let dz = pt[2] - anchor[2];
                 dx * dx + dy * dy + dz * dz
             };
-            let mut tier1: Vec<[f32; 3]> = valid
-                .iter()
-                .copied()
-                .filter(|&pt| {
-                    let d2 = dist_sq(pt);
-                    let dz = (pt[2] - anchor[2]).abs();
-                    (180.0 * 180.0..=950.0 * 950.0).contains(&d2) && dz <= 192.0
-                })
-                .collect();
-            if tier1.len() >= 2 {
-                tier1.sort_by(|a, b| dist_sq(*a).total_cmp(&dist_sq(*b)));
-                return tier1;
-            }
-            let mut tier2: Vec<[f32; 3]> = valid
-                .iter()
-                .copied()
-                .filter(|&pt| {
-                    let d2 = dist_sq(pt);
-                    (150.0 * 150.0..=1650.0 * 1650.0).contains(&d2)
-                })
-                .collect();
-            if !tier2.is_empty() {
-                tier2.sort_by(|a, b| dist_sq(*a).total_cmp(&dist_sq(*b)));
-                return tier2;
-            }
-            let mut tier3: Vec<[f32; 3]> = valid
-                .iter()
-                .copied()
-                .filter(|&pt| dist_sq(pt) >= 96.0 * 96.0)
-                .collect();
-            if !tier3.is_empty() {
-                tier3.sort_by(|a, b| dist_sq(*a).total_cmp(&dist_sq(*b)));
-                return tier3;
-            }
-            return valid;
+            let tier_of = |pt: [f32; 3]| -> u8 {
+                let d2 = dist_sq(pt);
+                let dz = (pt[2] - anchor[2]).abs();
+                if (180.0 * 180.0..=950.0 * 950.0).contains(&d2) && dz <= 192.0 {
+                    0
+                } else if (150.0 * 150.0..=1650.0 * 1650.0).contains(&d2) {
+                    1
+                } else if d2 >= 96.0 * 96.0 {
+                    2
+                } else {
+                    3
+                }
+            };
+            let mut ordered = valid;
+            ordered.sort_by(|a, b| {
+                tier_of(*a)
+                    .cmp(&tier_of(*b))
+                    .then_with(|| dist_sq(*a).total_cmp(&dist_sq(*b)))
+            });
+            return ordered;
         }
 
         // Last-resort synthetic arena ring for empty test maps with zero entities.
@@ -25717,40 +25743,352 @@ impl LevelGameplay {
         fallback
     }
 
-    fn spawn_single_horde_enemy(&mut self, class: &str, base: [f32; 3], index: usize) -> bool {
-        let jitter_x = ((index as f32) * 1.7).cos() * 28.0;
-        let jitter_y = ((index as f32) * 1.7).sin() * 28.0;
-        let origin = [base[0] + jitter_x, base[1] + jitter_y, base[2] + 4.0];
-        if let Some(mut enemy) = classify_enemy(
+    /// Resolve a collision-verified, floor-grounded, architecture-free, non-overlapping, and
+    /// horizontally mobile spawn origin for a monster with exact bounding box `(mins, maxs)`.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_valid_monster_spawn(
+        &self,
+        candidate: [f32; 3],
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        flying: bool,
+        player_origin: [f32; 3],
+        solid_movers: &[([f32; 3], [f32; 3])],
+        collider: &WorldCollider,
+        skip_enemy_idx: Option<usize>,
+    ) -> Option<[f32; 3]> {
+        let foot_lift = (-mins[2]).max(24.0);
+        // Detect whether this collider actually contains BSP world geometry (vs empty unit-test worlds).
+        let has_world_geo = collider
+            .trace_ray(
+                [candidate[0], candidate[1], candidate[2] + 64.0],
+                [candidate[0], candidate[1], candidate[2] - 2048.0],
+            )
+            .fraction
+            < 1.0
+            || collider
+                .trace_ray(
+                    [player_origin[0], player_origin[1], player_origin[2] + 64.0],
+                    [
+                        player_origin[0],
+                        player_origin[1],
+                        player_origin[2] - 2048.0,
+                    ],
+                )
+                .fraction
+                < 1.0;
+
+        // Horizontal safety margin so monsters never spawn skin-tight wedged against walls/corners.
+        let pad_mins = [mins[0] - 2.0, mins[1] - 2.0, mins[2]];
+        let pad_maxs = [maxs[0] + 2.0, maxs[1] + 2.0, maxs[2] + 2.0];
+
+        let xy_offsets: [(f32, f32); 17] = [
+            (0.0, 0.0),
+            (36.0, 0.0),
+            (-36.0, 0.0),
+            (0.0, 36.0),
+            (0.0, -36.0),
+            (26.0, 26.0),
+            (-26.0, 26.0),
+            (26.0, -26.0),
+            (-26.0, -26.0),
+            (64.0, 0.0),
+            (-64.0, 0.0),
+            (0.0, 64.0),
+            (0.0, -64.0),
+            (48.0, 48.0),
+            (-48.0, 48.0),
+            (48.0, -48.0),
+            (-48.0, -48.0),
+        ];
+        let z_lifts_center: [f32; 5] = [
+            0.0,
+            12.0,
+            foot_lift + 2.0,
+            foot_lift + 16.0,
+            foot_lift + 32.0,
+        ];
+        let z_lifts_ring: [f32; 3] = [0.0, foot_lift + 4.0, foot_lift + 20.0];
+
+        for (o_idx, &(ox, oy)) in xy_offsets.iter().enumerate() {
+            let z_lifts: &[f32] = if o_idx == 0 {
+                &z_lifts_center
+            } else {
+                &z_lifts_ring
+            };
+            for &oz in z_lifts {
+                let test_pt = [candidate[0] + ox, candidate[1] + oy, candidate[2] + oz];
+                if collider.point_is_sky(test_pt) {
+                    continue;
+                }
+                let liq = collider.point_liquid(test_pt);
+                if matches!(liq, LiquidKind::Lava | LiquidKind::Slime)
+                    || (!flying && liq == LiquidKind::Water)
+                {
+                    continue;
+                }
+
+                // 1. Verify static BSP clearance at the probe position.
+                let clear = collider.trace_box(test_pt, test_pt, mins, maxs);
+                if clear.allsolid || clear.startsolid {
+                    continue;
+                }
+
+                // 2. Ground non-flying monsters cleanly onto solid floor beneath `test_pt`.
+                let final_pos = if flying {
+                    test_pt
+                } else {
+                    let drop = collider.trace_box(
+                        test_pt,
+                        [test_pt[0], test_pt[1], test_pt[2] - 128.0],
+                        mins,
+                        maxs,
+                    );
+                    if drop.allsolid || drop.startsolid {
+                        continue;
+                    }
+                    if has_world_geo && (drop.fraction >= 1.0 || drop.normal[2] < 0.65) {
+                        continue;
+                    }
+                    if drop.fraction < 1.0 {
+                        [drop.endpos[0], drop.endpos[1], drop.endpos[2] + 1.0]
+                    } else {
+                        test_pt
+                    }
+                };
+
+                // Reject if landing dropped into liquid or sky.
+                if collider.point_is_sky(final_pos) {
+                    continue;
+                }
+                let land_liq = collider.point_liquid(final_pos);
+                if matches!(land_liq, LiquidKind::Lava | LiquidKind::Slime)
+                    || (!flying && land_liq == LiquidKind::Water)
+                {
+                    continue;
+                }
+
+                // 3. Re-verify clearance at final landed origin with horizontal padding so the
+                //    monster is never wedged flush inside a wall/pillar/ceiling.
+                let landed_clear = collider.trace_box(final_pos, final_pos, pad_mins, pad_maxs);
+                if landed_clear.allsolid || landed_clear.startsolid {
+                    continue;
+                }
+
+                // 4. Verify floor support & that the monster can actually step out of its spawn spot!
+                if has_world_geo {
+                    if !flying && !enemy_check_bottom(collider, final_pos, mins, maxs) {
+                        continue;
+                    }
+                    let mut can_move = false;
+                    for dir_idx in 0..8usize {
+                        let ang = (dir_idx as f32) * std::f32::consts::FRAC_PI_4;
+                        let step_dst = [
+                            final_pos[0] + ang.cos() * 24.0,
+                            final_pos[1] + ang.sin() * 24.0,
+                            final_pos[2],
+                        ];
+                        let tr = collider.trace_box(final_pos, step_dst, mins, maxs);
+                        if !tr.allsolid
+                            && !tr.startsolid
+                            && tr.fraction >= 0.75
+                            && (flying || enemy_check_bottom(collider, tr.endpos, mins, maxs))
+                        {
+                            can_move = true;
+                            break;
+                        }
+                    }
+                    if !can_move {
+                        continue;
+                    }
+                }
+
+                // 5. Reject if intersecting any solid brush mover (closed doors, lifts, walls).
+                if aabb_overlaps_any_mover(final_pos, pad_mins, pad_maxs, solid_movers) {
+                    continue;
+                }
+
+                // 6. Never telefrag/clip into the player.
+                let pdx = final_pos[0] - player_origin[0];
+                let pdy = final_pos[1] - player_origin[1];
+                let pdz = (final_pos[2] - player_origin[2]).abs();
+                if pdx * pdx + pdy * pdy < 84.0 * 84.0 && pdz < 72.0 {
+                    continue;
+                }
+
+                // 7. Never spawn overlapping another live monster!
+                let overlaps_enemy = self.enemies.iter().enumerate().any(|(idx, other)| {
+                    if Some(idx) == skip_enemy_idx || !other.alive || other.dormant {
+                        return false;
+                    }
+                    let a_mn = [
+                        final_pos[0] + mins[0] - 4.0,
+                        final_pos[1] + mins[1] - 4.0,
+                        final_pos[2] + mins[2],
+                    ];
+                    let a_mx = [
+                        final_pos[0] + maxs[0] + 4.0,
+                        final_pos[1] + maxs[1] + 4.0,
+                        final_pos[2] + maxs[2],
+                    ];
+                    let b_mn = [
+                        other.origin[0] + other.mins[0],
+                        other.origin[1] + other.mins[1],
+                        other.origin[2] + other.mins[2],
+                    ];
+                    let b_mx = [
+                        other.origin[0] + other.maxs[0],
+                        other.origin[1] + other.maxs[1],
+                        other.origin[2] + other.maxs[2],
+                    ];
+                    a_mn[0] < b_mx[0]
+                        && a_mx[0] > b_mn[0]
+                        && a_mn[1] < b_mx[1]
+                        && a_mx[1] > b_mn[1]
+                        && a_mn[2] < b_mx[2]
+                        && a_mx[2] > b_mn[2]
+                });
+                if overlaps_enemy {
+                    continue;
+                }
+
+                return Some(final_pos);
+            }
+        }
+        None
+    }
+
+    /// Diagnostic check verifying every alive Horde enemy is clear of solid BSP/mover geometry,
+    /// floor-supported, and able to move horizontally (returns any stuck-enemy descriptions).
+    #[cfg(test)]
+    pub fn horde_spawn_integrity_check(&self, collider: &WorldCollider) -> Vec<String> {
+        let solid_movers = self.solid_mover_aabbs();
+        let mut issues = Vec::new();
+        for (idx, e) in self.enemies.iter().enumerate() {
+            if !e.alive || e.dormant || e.explosive || e.crucified || e.friendly {
+                continue;
+            }
+            let clear = collider.trace_box(e.origin, e.origin, e.mins, e.maxs);
+            if clear.allsolid || clear.startsolid {
+                issues.push(format!(
+                    "enemy[{idx}] {} at {:?} is inside solid BSP geometry",
+                    e.classname, e.origin
+                ));
+                continue;
+            }
+            if aabb_overlaps_any_mover(e.origin, e.mins, e.maxs, &solid_movers) {
+                issues.push(format!(
+                    "enemy[{idx}] {} at {:?} overlaps a solid brush mover",
+                    e.classname, e.origin
+                ));
+                continue;
+            }
+            let mut can_move = false;
+            for dir_idx in 0..8usize {
+                let ang = (dir_idx as f32) * std::f32::consts::FRAC_PI_4;
+                let dst = [
+                    e.origin[0] + ang.cos() * 20.0,
+                    e.origin[1] + ang.sin() * 20.0,
+                    e.origin[2],
+                ];
+                let tr = collider.trace_box(e.origin, dst, e.mins, e.maxs);
+                if !tr.allsolid
+                    && !tr.startsolid
+                    && tr.fraction >= 0.75
+                    && (e.flying || enemy_check_bottom(collider, tr.endpos, e.mins, e.maxs))
+                {
+                    can_move = true;
+                    break;
+                }
+            }
+            if !can_move {
+                issues.push(format!(
+                    "enemy[{idx}] {} at {:?} has zero clear horizontal escape directions",
+                    e.classname, e.origin
+                ));
+            }
+        }
+        issues
+    }
+
+    fn spawn_single_horde_enemy(
+        &mut self,
+        class: &str,
+        points: &[[f32; 3]],
+        start_idx: usize,
+        player_origin: [f32; 3],
+        collider: Option<&WorldCollider>,
+    ) -> bool {
+        if points.is_empty() {
+            return false;
+        }
+        let fallback_base = points[start_idx % points.len()];
+        let Some(mut enemy) = classify_enemy(
             class,
-            origin,
+            fallback_base,
             0.0,
             self.enemy_family,
             self.map_family,
             0,
             None,
-        ) {
-            enemy.actor_slot = 10 + self.enemies.len();
-            // Horde enemies must NOT be infinite-respawn DM bots so clearing a wave advances cleanly!
-            enemy.is_bot = false;
-            enemy.alerted = true;
-            enemy.ambush = false;
-            enemy.anim_state = EnemyAnimState::Run;
-            let rules = self.title_preset.rules;
-            Self::apply_enemy_edition_rules(
-                &mut enemy,
-                self.enemy_family,
-                rules.rerelease_features,
-                self.is_n64_map,
-                self.skill,
-                &rules,
-            );
-            self.enemies.push(enemy);
-            self.spawn_horde_telefog(origin);
-            true
+        ) else {
+            return false;
+        };
+
+        let resolved_origin = if let Some(col) = collider {
+            let solid_movers = self.solid_mover_aabbs();
+            let mut found = None;
+            for attempt in 0..points.len() {
+                let cand = points[(start_idx + attempt) % points.len()];
+                if let Some(pos) = self.resolve_valid_monster_spawn(
+                    cand,
+                    enemy.mins,
+                    enemy.maxs,
+                    enemy.flying,
+                    player_origin,
+                    &solid_movers,
+                    col,
+                    None,
+                ) {
+                    found = Some(pos);
+                    break;
+                }
+            }
+            // Never force-spawn an enemy inside solid architecture if no valid position exists!
+            let Some(valid_pos) = found else {
+                return false;
+            };
+            valid_pos
         } else {
-            false
-        }
+            // Synthetic collider-less tests: small deterministic spread without clipping real walls.
+            let ang = (start_idx as f32) * 1.7;
+            [
+                fallback_base[0] + ang.cos() * 24.0,
+                fallback_base[1] + ang.sin() * 24.0,
+                fallback_base[2] + 4.0,
+            ]
+        };
+
+        enemy.origin = resolved_origin;
+        enemy.grounded = !enemy.flying;
+        enemy.actor_slot = 10 + self.enemies.len();
+        // Horde enemies must NOT be infinite-respawn DM bots so clearing a wave advances cleanly!
+        enemy.is_bot = false;
+        enemy.alerted = true;
+        enemy.ambush = false;
+        enemy.anim_state = EnemyAnimState::Run;
+        let rules = self.title_preset.rules;
+        Self::apply_enemy_edition_rules(
+            &mut enemy,
+            self.enemy_family,
+            rules.rerelease_features,
+            self.is_n64_map,
+            self.skill,
+            &rules,
+        );
+        self.enemies.push(enemy);
+        self.spawn_horde_telefog(resolved_origin);
+        true
     }
 
     fn spawn_horde_wave(&mut self, wave: u32, anchor: [f32; 3], collider: Option<&WorldCollider>) {
@@ -25874,8 +26212,7 @@ impl LevelGameplay {
         let points = self.pick_horde_spawn_points(anchor, collider);
         let mut spawned = 0i32;
         for (i, &class) in plan.iter().take(immediate_count).enumerate() {
-            let base = points[i % points.len()];
-            if self.spawn_single_horde_enemy(class, base, i) {
+            if self.spawn_single_horde_enemy(class, &points, i, anchor, collider) {
                 spawned += 1;
             }
         }
@@ -30888,6 +31225,32 @@ fn change_yaw(current: f32, ideal: f32, max_delta: f32) -> f32 {
 
 /// Authentic Quake `M_CheckBottom` (`sv_move.c` / `m_move.c`): ensures a ground monster does not
 /// walk off cliffs, bridges, or sharp drop-offs (> 24u below feet).
+fn aabb_overlaps_any_mover(
+    origin: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    solid_movers: &[([f32; 3], [f32; 3])],
+) -> bool {
+    let a_mn = [
+        origin[0] + mins[0],
+        origin[1] + mins[1],
+        origin[2] + mins[2],
+    ];
+    let a_mx = [
+        origin[0] + maxs[0],
+        origin[1] + maxs[1],
+        origin[2] + maxs[2],
+    ];
+    solid_movers.iter().any(|(b_mn, b_mx)| {
+        a_mn[0] < b_mx[0]
+            && a_mx[0] > b_mn[0]
+            && a_mn[1] < b_mx[1]
+            && a_mx[1] > b_mn[1]
+            && a_mn[2] < b_mx[2]
+            && a_mx[2] > b_mn[2]
+    })
+}
+
 fn enemy_check_bottom(
     collider: &WorldCollider,
     origin: [f32; 3],
