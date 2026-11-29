@@ -1724,43 +1724,89 @@ impl AnthologyMenus {
             .collect()
     }
 
+    fn native_pack_has_edition_toggle(&self) -> bool {
+        if !self.native_show_addons && self.native_family == GameFamily::Q3 {
+            return false;
+        }
+        let mut has_classic = false;
+        let mut has_rerelease = false;
+        for p in &self.presets {
+            if p.id != p.product_id {
+                continue;
+            }
+            let in_view = if self.native_show_addons {
+                is_addon_product_id(&p.product_id)
+            } else {
+                p.family == self.native_family && !is_addon_product_id(&p.product_id)
+            };
+            if !in_view {
+                continue;
+            }
+            if p.edition == "classic" {
+                has_classic = true;
+            } else if p.edition == "rerelease" {
+                has_rerelease = true;
+            }
+        }
+        has_classic && has_rerelease
+    }
+
     /// Unified game-first pack list for `MENU_NATIVE_CAMPAIGN`:
     /// - When `native_show_addons` is true, lists all installed community add-ons (`QDOOM`, `Honey`,
-    ///   `Rubicon 2`, etc.) across all families in one clean list.
+    ///   `Rubicon 2`, etc.) deduplicated by edition (respecting the `Classic` / `Rerelease` toggle).
     /// - Otherwise lists every official pack in `native_family` + `native_edition` (including MP
     ///   packs like QuakeWorld & CTF packs so nothing is hidden), keeping add-ons cleanly in Add-ons.
     pub fn native_pack_presets(&self) -> Vec<&NativePreset> {
-        if self.native_show_addons {
-            return self
-                .presets
-                .iter()
-                .filter(|p| p.id == p.product_id && is_addon_product_id(&p.product_id))
-                .collect();
-        }
-        let fam_packs: Vec<&NativePreset> = self
+        let raw_packs: Vec<&NativePreset> = self
             .presets
             .iter()
             .filter(|p| {
                 p.id == p.product_id
-                    && p.family == self.native_family
-                    && !is_addon_product_id(&p.product_id)
+                    && if self.native_show_addons {
+                        is_addon_product_id(&p.product_id)
+                    } else {
+                        p.family == self.native_family && !is_addon_product_id(&p.product_id)
+                    }
             })
             .collect();
-        let has_both_editions = fam_packs.iter().any(|p| p.edition == "classic")
-            && fam_packs.iter().any(|p| p.edition == "rerelease");
-        if has_both_editions && self.native_family != GameFamily::Q3 {
-            fam_packs
-                .into_iter()
-                .filter(|p| {
-                    if self.native_edition == "classic" {
-                        p.edition == "classic" || p.edition == "quakeworld"
-                    } else {
-                        p.edition == "rerelease"
+        if self.native_pack_has_edition_toggle() {
+            if self.native_show_addons {
+                // Deduplicate Classic/Rerelease pairs of the same add-on while preserving order
+                // and keeping single-edition add-ons reachable.
+                let mut order: Vec<(&'static str, String)> = Vec::new();
+                let mut by_key: HashMap<(&'static str, String), Vec<&NativePreset>> =
+                    HashMap::new();
+                for p in raw_packs {
+                    let key = (family_code(p.family), p.label.to_ascii_lowercase());
+                    if !by_key.contains_key(&key) {
+                        order.push(key.clone());
                     }
-                })
-                .collect()
+                    by_key.entry(key).or_default().push(p);
+                }
+                order
+                    .into_iter()
+                    .filter_map(|key| {
+                        let list = by_key.get(&key)?;
+                        list.iter()
+                            .find(|p| p.edition == self.native_edition)
+                            .or_else(|| list.first())
+                            .copied()
+                    })
+                    .collect()
+            } else {
+                raw_packs
+                    .into_iter()
+                    .filter(|p| {
+                        if self.native_edition == "classic" {
+                            p.edition == "classic" || p.edition == "quakeworld"
+                        } else {
+                            p.edition == "rerelease"
+                        }
+                    })
+                    .collect()
+            }
         } else {
-            fam_packs
+            raw_packs
         }
     }
 
@@ -2630,22 +2676,7 @@ impl AnthologyMenus {
                 }
             }
             MENU_NATIVE_CAMPAIGN => {
-                let fam_packs: Vec<&NativePreset> = if self.native_show_addons {
-                    Vec::new()
-                } else {
-                    self.presets
-                        .iter()
-                        .filter(|p| {
-                            p.id == p.product_id
-                                && p.family == self.native_family
-                                && !is_addon_product_id(&p.product_id)
-                        })
-                        .collect()
-                };
-                let has_toggle = !self.native_show_addons
-                    && self.native_family != GameFamily::Q3
-                    && fam_packs.iter().any(|p| p.edition == "classic")
-                    && fam_packs.iter().any(|p| p.edition == "rerelease");
+                let has_toggle = self.native_pack_has_edition_toggle();
                 let offset = usize::from(has_toggle);
                 let packs = self.native_pack_presets();
                 let per_page = 8 - offset;
@@ -6785,20 +6816,7 @@ impl AnthologyMenus {
                 return;
             }
             "ui:startup:campaign-page" => {
-                let has_toggle = !self.native_show_addons
-                    && self.native_family != GameFamily::Q3
-                    && self.presets.iter().any(|p| {
-                        p.id == p.product_id
-                            && p.family == self.native_family
-                            && !is_addon_product_id(&p.product_id)
-                            && p.edition == "classic"
-                    })
-                    && self.presets.iter().any(|p| {
-                        p.id == p.product_id
-                            && p.family == self.native_family
-                            && !is_addon_product_id(&p.product_id)
-                            && p.edition == "rerelease"
-                    });
+                let has_toggle = self.native_pack_has_edition_toggle();
                 let per_page = 8 - usize::from(has_toggle);
                 let packs = self.native_pack_presets();
                 let pages = packs.len().div_ceil(per_page).max(1);
@@ -8211,20 +8229,7 @@ impl AnthologyMenus {
             }
         }
         if active == MENU_NATIVE_CAMPAIGN {
-            let has_toggle = !self.native_show_addons
-                && self.native_family != GameFamily::Q3
-                && self.presets.iter().any(|p| {
-                    p.id == p.product_id
-                        && p.family == self.native_family
-                        && !is_addon_product_id(&p.product_id)
-                        && p.edition == "classic"
-                })
-                && self.presets.iter().any(|p| {
-                    p.id == p.product_id
-                        && p.family == self.native_family
-                        && !is_addon_product_id(&p.product_id)
-                        && p.edition == "rerelease"
-                });
+            let has_toggle = self.native_pack_has_edition_toggle();
             let per_page = 8 - usize::from(has_toggle);
             let packs = self.native_pack_presets();
             let pages = packs.len().div_ceil(per_page).max(1);
@@ -10926,6 +10931,18 @@ mod tests {
             skins_by_model: HashMap::new(),
         });
         prods.push(CatalogProductInfo {
+            id: "q1-rerelease-addon-qdoom".into(),
+            title: "QDOOM".into(),
+            family: GameFamily::Q1,
+            edition: "rerelease".into(),
+            installed: true,
+            default_map: "maps/start.bsp".into(),
+            maps: vec!["maps/start.bsp".into(), "maps/e1m1_q1.bsp".into()],
+            map_labels: HashMap::new(),
+            models: vec!["player".into()],
+            skins_by_model: HashMap::new(),
+        });
+        prods.push(CatalogProductInfo {
             id: "q2-rerelease-baseq2".into(),
             title: "Quake II".into(),
             family: GameFamily::Q2,
@@ -10973,10 +10990,44 @@ mod tests {
 
         menus.handle_button(MENU_NATIVE_FAMILY, "ui:startup:game:addons", &ctx, &mut out);
         assert_eq!(menus.active_menu_id(), Some(MENU_NATIVE_CAMPAIGN));
-        assert!(menus
-            .native_pack_presets()
+        // Add-ons with both Classic & Rerelease editions must NEVER duplicate: 1 entry per add-on + edition toggle!
+        let classic_addons = menus.native_pack_presets();
+        assert_eq!(
+            classic_addons.iter().filter(|p| p.label == "QDOOM").count(),
+            1,
+            "QDOOM must appear exactly once in Classic Add-ons"
+        );
+        assert!(classic_addons
             .iter()
             .any(|p| p.product_id == "q1-classic-addon-qdoom"));
+        let addon_menu = menus.build_menu(MENU_NATIVE_CAMPAIGN, &ctx);
+        assert!(addon_menu
+            .controls
+            .iter()
+            .any(|c| c.id == "ui:startup:edition-rerelease"));
+        // Switching Add-ons to Rerelease selects `q1-rerelease-addon-qdoom` (still 1 entry, zero duplicates),
+        // then switch back to Classic to continue testing Classic QDOOM Horde.
+        menus.handle_button(
+            MENU_NATIVE_CAMPAIGN,
+            "ui:startup:edition-rerelease",
+            &ctx,
+            &mut out,
+        );
+        let rr_addons = menus.native_pack_presets();
+        assert_eq!(
+            rr_addons.iter().filter(|p| p.label == "QDOOM").count(),
+            1,
+            "QDOOM must appear exactly once in Rerelease Add-ons"
+        );
+        assert!(rr_addons
+            .iter()
+            .any(|p| p.product_id == "q1-rerelease-addon-qdoom"));
+        menus.handle_button(
+            MENU_NATIVE_CAMPAIGN,
+            "ui:startup:edition-classic",
+            &ctx,
+            &mut out,
+        );
 
         menus.handle_button(
             MENU_NATIVE_CAMPAIGN,
