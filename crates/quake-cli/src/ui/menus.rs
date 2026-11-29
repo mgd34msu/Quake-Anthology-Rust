@@ -6640,7 +6640,8 @@ impl AnthologyMenus {
                                 .maps
                                 .iter()
                                 .find(|m| m.to_ascii_lowercase().contains("horde"))
-                                .cloned(),
+                                .cloned()
+                                .or_else(|| pick_dm_map(p)),
                             "deathball" => p
                                 .maps
                                 .iter()

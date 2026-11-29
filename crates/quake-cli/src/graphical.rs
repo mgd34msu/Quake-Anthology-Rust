@@ -12257,6 +12257,8 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             ui.ext_hud.blue_score = b_score;
             ui.ext_hud.carrying_flag = lvl.gameplay.carrying_flag;
             ui.ext_hud.horde_wave = lvl.gameplay.horde_wave();
+            ui.ext_hud.horde_enemies_remaining = lvl.gameplay.horde_enemies_remaining();
+            ui.ext_hud.horde_countdown = lvl.gameplay.horde_countdown();
             ui.ext_hud.damage_indicators = lvl.gameplay.damage_indicators().to_vec();
             ui.ext_hud.captions = lvl
                 .gameplay

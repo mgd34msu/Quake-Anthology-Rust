@@ -4364,6 +4364,14 @@ pub struct LevelGameplay {
     deathball_tick_accum: f32,
     horde_wave_cooldown: f32,
     horde_spawn_points: Vec<[f32; 3]>,
+    horde_authored_spawns: Vec<[f32; 3]>,
+    horde_supply_points: Vec<[f32; 3]>,
+    is_authored_horde_map: bool,
+    horde_pending_spawns: Vec<&'static str>,
+    horde_spawn_timer: f32,
+    horde_relocate_timer: f32,
+    horde_powerup_chance: f32,
+    horde_wave_cleared_announced: bool,
     rng: u32,
     time: f64,
 }
@@ -4860,6 +4868,9 @@ impl LevelGameplay {
         let mut dm_spawns: Vec<([f32; 3], f32)> = Vec::new();
         let mut raw_intermissions: Vec<([f32; 3], [f32; 3], Option<String>)> = Vec::new();
         let mut horde_spawn_points: Vec<[f32; 3]> = Vec::new();
+        let mut horde_authored_spawns: Vec<[f32; 3]> = Vec::new();
+        let mut horde_supply_points: Vec<[f32; 3]> = Vec::new();
+        let mut is_authored_horde_map = false;
         let mut red_flag_home: Option<[f32; 3]> = None;
         let mut blue_flag_home: Option<[f32; 3]> = None;
         let mut portal_surfaces: Vec<([f32; 3], Option<String>)> = Vec::new();
@@ -5139,7 +5150,23 @@ impl LevelGameplay {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
 
-                if classname == "info_player_deathmatch"
+                if classname == "info_monster_start"
+                    || classname == "info_monster_start_ranged"
+                    || classname == "info_monster_start_flying"
+                    || classname == "info_monster_start_boss"
+                {
+                    is_authored_horde_map = true;
+                    horde_authored_spawns.push(origin);
+                    horde_spawn_points.push(origin);
+                    continue;
+                } else if classname == "horde_manager" {
+                    is_authored_horde_map = true;
+                    continue;
+                } else if classname == "info_horde_ammo" || classname == "info_horde_item" {
+                    is_authored_horde_map = true;
+                    horde_supply_points.push(origin);
+                    continue;
+                } else if classname == "info_player_deathmatch"
                     || classname == "team_ctf_redspawn"
                     || classname == "team_ctf_bluespawn"
                     || classname == "team_ctf_redplayer"
@@ -7586,6 +7613,14 @@ impl LevelGameplay {
             deathball_tick_accum: 0.0,
             horde_wave_cooldown: 0.0,
             horde_spawn_points,
+            horde_authored_spawns,
+            horde_supply_points,
+            is_authored_horde_map,
+            horde_pending_spawns: Vec::new(),
+            horde_spawn_timer: 0.0,
+            horde_relocate_timer: 6.0,
+            horde_powerup_chance: 0.06,
+            horde_wave_cleared_announced: false,
             rng: 0x1337_cafe,
             time: 0.0,
         };
@@ -8874,6 +8909,7 @@ impl LevelGameplay {
                 killed += 1;
             }
         }
+        self.horde_pending_spawns.clear();
         self.pending_banner = Some(format!("KILLED {killed} AI ACTORS"));
         killed
     }
@@ -9425,6 +9461,28 @@ impl LevelGameplay {
         self.horde_wave
     }
 
+    /// Total hostiles remaining in the active Horde wave (live enemies + queued reinforcements).
+    pub fn horde_enemies_remaining(&self) -> u32 {
+        if self.match_rules != MatchRuleKind::Horde {
+            return 0;
+        }
+        let alive = self
+            .enemies
+            .iter()
+            .filter(|e| e.alive && !e.dormant && !e.explosive && !e.crucified && !e.friendly)
+            .count();
+        (alive + self.horde_pending_spawns.len()) as u32
+    }
+
+    /// Remaining seconds in the inter-wave Horde breather countdown (`0.0` during active wave combat).
+    pub fn horde_countdown(&self) -> f32 {
+        if self.match_rules == MatchRuleKind::Horde && self.horde_enemies_remaining() == 0 {
+            self.horde_wave_cooldown.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
     /// Remaining underwater air in seconds (12.0 max, Item 2).
     pub fn air_remaining(&self) -> f32 {
         self.air_remaining
@@ -9638,19 +9696,47 @@ impl LevelGameplay {
                 self.engine_modes.add(HordeController::new(1));
                 self.horde_wave = 1;
                 self.horde_wave_cooldown = 0.0;
-                // Remove infinite-respawn DM bots so Wave 1 spawns cleanly on DM / Q3 arena maps!
-                self.enemies.retain(|e| !e.is_bot || e.explosive);
-                self.recompute_total_enemies();
-                let alive_now = self
-                    .enemies
-                    .iter()
-                    .any(|e| e.alive && !e.dormant && !e.explosive && !e.crucified);
-                if !alive_now {
-                    self.spawn_horde_wave(1);
-                } else {
-                    self.pending_banner = Some("HORDE WAVE 1!".to_string());
-                    self.push_caption("[Horde Wave 1 started]", 3.0);
+                self.horde_pending_spawns.clear();
+                self.horde_spawn_timer = 0.0;
+                self.horde_relocate_timer = 6.0;
+                self.horde_powerup_chance = 0.06;
+                self.horde_wave_cleared_announced = false;
+                // Transform regular singleplayer/DM maps into pure wave-survival Horde arenas:
+                // clear all authored static campaign monsters & DM bots (their origins were already
+                // harvested into `horde_spawn_points` during level load!).
+                self.enemies.retain(|e| e.explosive || e.crucified);
+                self.kills = 0;
+                self.total_enemies = 0;
+                // Convert one-time singleplayer map pickups into respawning Horde arena supplies!
+                for p in &mut self.pickups {
+                    if !p.one_shot && p.respawn_delay > 60.0 {
+                        p.respawn_delay = match p.effect {
+                            PickupEffect::Powerup { .. } => 45.0,
+                            PickupEffect::Armor { .. } | PickupEffect::Weapon { .. } => 25.0,
+                            _ => 20.0,
+                        };
+                        p.respawn_timer = 0.0;
+                    }
                 }
+                // On authored `horde1..4.bsp` maps with `info_horde_ammo` / `info_horde_item` entities,
+                // seed initial pickups at those supply nodes so the arena has supplies on Wave 1.
+                if !self.horde_supply_points.is_empty() {
+                    let supply_pts = self.horde_supply_points.clone();
+                    for (idx, pt) in supply_pts.into_iter().take(12).enumerate() {
+                        self.spawn_horde_supply_pickup(pt, idx, false);
+                    }
+                }
+                // On regular non-authored Horde maps, unlock singleplayer key-locked doors so
+                // progression gates don't partition the arena or trap wave monsters.
+                if !self.is_authored_horde_map {
+                    for m in &mut self.movers {
+                        m.required_key = KeyFlags::NONE;
+                    }
+                }
+                // Ensure the player starts Wave 1 with a combat-ready loadout + starter ammo.
+                self.grant_horde_wave_loadout(1);
+                let anchor = self.spawn_origin;
+                self.spawn_horde_wave(1, anchor, None);
             }
             MatchRuleKind::Standard => {}
         }
@@ -14151,7 +14237,7 @@ impl LevelGameplay {
         self.step_enemies(dt, player, collider);
 
         // Step active match rules (CTF, LMCTF, Tag, Deathball, Horde).
-        self.step_match_rules(dt, player);
+        self.step_match_rules(dt, player, collider);
 
         // Step live multi-language guest mod supervisor bridge (`sync_entities_in -> step -> drain -> sync_entities_out`)!
         self.step_mod_bridge(dt, player);
@@ -16604,7 +16690,10 @@ impl LevelGameplay {
                     }
                 }
                 TriggerKind::ChangeLevel => {
-                    if !tr.triggered_once && !tr.target.is_empty() {
+                    if self.match_rules != MatchRuleKind::Horde
+                        && !tr.triggered_once
+                        && !tr.target.is_empty()
+                    {
                         tr.triggered_once = true;
                         tr.enabled = false;
                         tr.cooldown = 2.0;
@@ -20034,6 +20123,10 @@ impl LevelGameplay {
         // Place dropped items cleanly on the floor where the enemy stood (`origin.z + mins.z + 2.0`),
         // NOT floating at chest/eye height (`origin.z + 6.0` + `z_lift`)!
         let drop_pos = [origin[0], origin[1], origin[2] + enemy_mins_z + 2.0];
+        // Authentic Horde mode escalating powerup / supply drops (`horde.qc:1963-2013` `horde_spawn_powerup`).
+        if self.match_rules == MatchRuleKind::Horde {
+            self.maybe_spawn_horde_kill_drop(drop_pos);
+        }
         // Authentic Q2 Rerelease `SPAWNFLAG_MONSTER_NO_DROP (1 << 18)` suppresses death drops.
         if enemy_fam == GameFamily::Q2 && (enemy_spawnflags & (1 << 18)) != 0 {
             return;
@@ -24943,7 +25036,7 @@ impl LevelGameplay {
         }
     }
 
-    fn step_match_rules(&mut self, dt: f32, player: &PlayerController) {
+    fn step_match_rules(&mut self, dt: f32, player: &PlayerController, collider: &WorldCollider) {
         match self.match_rules {
             MatchRuleKind::Standard
             | MatchRuleKind::Obelisk
@@ -25186,44 +25279,509 @@ impl LevelGameplay {
                 }
             }
             MatchRuleKind::Horde => {
+                // 1. Keep all live Horde enemies relentlessly hunting the player (never sleeping in side rooms!).
+                for e in &mut self.enemies {
+                    if e.alive && !e.dormant && !e.explosive && !e.crucified && !e.friendly {
+                        e.alerted = true;
+                        e.ambush = false;
+                    }
+                }
+
+                // 2. Staggered squad reinforcements: warp queued wave enemies into the player's arena ring.
+                if !self.horde_pending_spawns.is_empty() {
+                    self.horde_spawn_timer -= dt;
+                    let active_alive = self
+                        .enemies
+                        .iter()
+                        .filter(|e| {
+                            e.alive && !e.dormant && !e.explosive && !e.crucified && !e.friendly
+                        })
+                        .count();
+                    if self.horde_spawn_timer <= 0.0 && active_alive < 10 {
+                        let batch_size = (10 - active_alive)
+                            .min(3)
+                            .min(self.horde_pending_spawns.len());
+                        let points = self.pick_horde_spawn_points(player.origin, Some(collider));
+                        let mut warped = 0usize;
+                        for b_idx in 0..batch_size {
+                            if let Some(class) = self.horde_pending_spawns.pop() {
+                                let base = points[(self.enemies.len() + b_idx) % points.len()];
+                                if self.spawn_single_horde_enemy(class, base, b_idx) {
+                                    warped += 1;
+                                }
+                            }
+                        }
+                        if warped > 0 {
+                            self.total_enemies += warped as i32;
+                            self.play_horde_teleport_sound(player.origin);
+                        }
+                        self.horde_spawn_timer = 1.85;
+                    }
+                }
+
+                // 3. Anti-stuck straggler relocation on regular singleplayer maps:
+                //    if a Horde enemy is stranded far away (`> 1350u`) behind closed/winding geometry
+                //    with no LOS, warp it cleanly into the player's nearby arena ring with teleport fog!
+                if !self.is_authored_horde_map {
+                    self.horde_relocate_timer -= dt;
+                    if self.horde_relocate_timer <= 0.0 {
+                        self.horde_relocate_timer = 5.5;
+                        let player_eye =
+                            [player.origin[0], player.origin[1], player.origin[2] + 22.0];
+                        let mut stragglers: Vec<usize> = Vec::new();
+                        for (idx, e) in self.enemies.iter().enumerate() {
+                            if !e.alive || e.dormant || e.explosive || e.crucified || e.friendly {
+                                continue;
+                            }
+                            let dx = e.origin[0] - player.origin[0];
+                            let dy = e.origin[1] - player.origin[1];
+                            let dz = e.origin[2] - player.origin[2];
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 > 1350.0 * 1350.0 {
+                                let e_eye =
+                                    [e.origin[0], e.origin[1], e.origin[2] + e.height * 0.6];
+                                if collider.trace_ray(e_eye, player_eye).fraction < 0.99 {
+                                    stragglers.push(idx);
+                                }
+                            }
+                        }
+                        if !stragglers.is_empty() {
+                            let points =
+                                self.pick_horde_spawn_points(player.origin, Some(collider));
+                            for (k, eidx) in stragglers.into_iter().take(4).enumerate() {
+                                let base = points[k % points.len()];
+                                let dest = [base[0], base[1], base[2] + 6.0];
+                                if let Some(e) = self.enemies.get_mut(eidx) {
+                                    e.origin = dest;
+                                    e.velocity = [0.0; 3];
+                                    e.nav_path.clear();
+                                    e.nav_repath_timer = 0.0;
+                                    e.alerted = true;
+                                }
+                                self.spawn_horde_telefog(dest);
+                            }
+                        }
+                    }
+                }
+
+                // 4. Wave-clear check -> breather supply drop -> next escalating wave!
                 let any_alive = self
                     .enemies
                     .iter()
-                    .any(|e| e.alive && !e.dormant && !e.explosive && !e.crucified);
-                if !any_alive {
+                    .any(|e| e.alive && !e.dormant && !e.explosive && !e.crucified && !e.friendly);
+                if !any_alive && self.horde_pending_spawns.is_empty() {
+                    if !self.horde_wave_cleared_announced {
+                        self.horde_wave_cleared_announced = true;
+                        self.horde_wave_cooldown = 2.2;
+                        let cleared_wave = self.horde_wave;
+                        // Clean up old corpses between waves and refresh arena pickups!
+                        self.enemies
+                            .retain(|e| e.alive || e.explosive || e.crucified);
+                        for p in &mut self.pickups {
+                            if !p.one_shot {
+                                p.respawn_timer = 0.0;
+                            }
+                        }
+                        // Drop an inter-wave supply reward (guaranteed Powerup on Boss Wave clear!).
+                        let drop_pts = self.pick_horde_spawn_points(player.origin, Some(collider));
+                        let drop_anchor = drop_pts.first().copied().unwrap_or(player.origin);
+                        let drop_pt = [
+                            player.origin[0] * 0.7 + drop_anchor[0] * 0.3,
+                            player.origin[1] * 0.7 + drop_anchor[1] * 0.3,
+                            player.origin[2] + 4.0,
+                        ];
+                        let boss_cleared = cleared_wave > 0 && cleared_wave.is_multiple_of(3);
+                        self.spawn_horde_supply_pickup(
+                            drop_pt,
+                            cleared_wave as usize,
+                            boss_cleared,
+                        );
+                        self.pending_banner = Some(if boss_cleared {
+                            format!("BOSS WAVE {cleared_wave} CLEARED! POWERUP DROP!")
+                        } else {
+                            format!("WAVE {cleared_wave} CLEARED! NEXT WAVE INCOMING...")
+                        });
+                        self.push_caption(format!("[Wave {cleared_wave} cleared]"), 2.2);
+                        let chime = match self.map_family {
+                            GameFamily::Q1 => "misc/talk.wav",
+                            GameFamily::Q2 => "misc/talk1.wav",
+                            GameFamily::Q3 => "sound/feedback/prepare.wav",
+                        };
+                        self.pending_sounds.push(GameplaySoundEvent::local(
+                            SoundBank::Map,
+                            chime,
+                            0,
+                            0.9,
+                        ));
+                    }
                     self.horde_wave_cooldown -= dt;
                     if self.horde_wave_cooldown <= 0.0 {
                         let next_wave = self.horde_wave + 1;
                         self.horde_wave = next_wave;
-                        self.horde_wave_cooldown = 2.0;
-                        self.spawn_horde_wave(next_wave);
+                        self.horde_wave_cooldown = 0.0;
+                        self.horde_wave_cleared_announced = false;
+                        self.grant_horde_wave_loadout(next_wave);
+                        self.spawn_horde_wave(next_wave, player.origin, Some(collider));
                     }
                 }
             }
         }
     }
 
-    fn spawn_horde_wave(&mut self, wave: u32) {
-        let count = (2 + wave as usize).min(12);
+    fn spawn_horde_telefog(&mut self, origin: [f32; 3]) {
+        self.spawn_particle_burst(
+            [origin[0], origin[1], origin[2] + 18.0],
+            14,
+            120.0,
+            [0.42, 0.88, 1.0, 0.95],
+            3.2,
+            0.45,
+            ParticleKind::Spark,
+        );
+        self.lights.push(TransientLight {
+            origin: [origin[0], origin[1], origin[2] + 24.0],
+            color: [0.45, 0.85, 1.0],
+            radius: 180.0,
+            remaining: 0.25,
+            duration: 0.25,
+        });
+    }
+
+    fn play_horde_teleport_sound(&mut self, origin: [f32; 3]) {
+        let snd = match self.map_family {
+            GameFamily::Q1 => "misc/r_tele1.wav",
+            GameFamily::Q2 => "misc/tele1.wav",
+            GameFamily::Q3 => "sound/world/telein.wav",
+        };
+        self.pending_sounds.push(GameplaySoundEvent::world(
+            SoundBank::Map,
+            snd,
+            origin,
+            0,
+            None,
+            0.85,
+        ));
+    }
+
+    /// Progressively unlock core combat weapons & ammo in Horde mode so regular singleplayer maps
+    /// (which may start with only Axe/Blaster or hide heavy weapons far into the map) stay fair & fun!
+    fn grant_horde_wave_loadout(&mut self, wave: u32) {
+        let specs = weapon_specs_for_product(&self.weapon_product, self.weapon_family);
+        let unlock_slot = |owned: &mut u32, ammo: &mut [i32; 16], slot: usize, min_ammo: i32| {
+            if slot < specs.len() && slot < 32 {
+                *owned |= 1u32 << slot;
+                if let Some(pool) = specs[slot].ammo_pool {
+                    let idx = pool.index();
+                    if ammo[idx] < min_ammo {
+                        ammo[idx] = min_ammo;
+                    }
+                }
+            }
+        };
+        match self.weapon_family {
+            GameFamily::Q1 => {
+                // Wave 1: Shotgun + shells; Wave 2: SSG + Nailgun; Wave 3 (Boss): RL + GL; Wave 5+: LG
+                unlock_slot(&mut self.owned_weapons, &mut self.ammo, 1, 40);
+                if wave >= 2 {
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 2, 50);
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 3, 60);
+                }
+                if wave >= 3 {
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 5, 15);
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 6, 20);
+                }
+                if wave >= 5 {
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 7, 45);
+                }
+            }
+            GameFamily::Q2 => {
+                // Wave 1: Shotgun + Machinegun; Wave 2: SSG + Chaingun; Wave 3 (Boss): RL + Hyper; Wave 5+: Railgun
+                unlock_slot(&mut self.owned_weapons, &mut self.ammo, 1, 30);
+                unlock_slot(&mut self.owned_weapons, &mut self.ammo, 3, 75);
+                if wave >= 2 {
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 2, 40);
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 4, 100);
+                }
+                if wave >= 3 {
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 6, 18);
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 7, 80);
+                }
+                if wave >= 5 {
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 8, 15);
+                }
+            }
+            GameFamily::Q3 => {
+                // Wave 1: MG + Shotgun; Wave 2: Plasma + GL; Wave 3 (Boss): RL + LG; Wave 5+: Railgun
+                unlock_slot(&mut self.owned_weapons, &mut self.ammo, 1, 100);
+                unlock_slot(&mut self.owned_weapons, &mut self.ammo, 2, 20);
+                if wave >= 2 {
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 3, 15);
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 7, 60);
+                }
+                if wave >= 3 {
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 4, 20);
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 5, 100);
+                }
+                if wave >= 5 {
+                    unlock_slot(&mut self.owned_weapons, &mut self.ammo, 6, 15);
+                }
+            }
+        }
+    }
+
+    fn spawn_horde_supply_pickup(&mut self, origin: [f32; 3], seed: usize, powerup: bool) {
+        let classname = if powerup {
+            let quad = !self.next_rand_u32().is_multiple_of(4);
+            match self.map_family {
+                GameFamily::Q1 => {
+                    if quad {
+                        "item_artifact_super_damage"
+                    } else {
+                        "item_artifact_invulnerability"
+                    }
+                }
+                GameFamily::Q2 => {
+                    if quad {
+                        "item_quad"
+                    } else {
+                        "item_invulnerability"
+                    }
+                }
+                GameFamily::Q3 => {
+                    if quad {
+                        "item_quad"
+                    } else {
+                        "item_enviro"
+                    }
+                }
+            }
+        } else {
+            match self.map_family {
+                GameFamily::Q1 => match seed % 4 {
+                    0 => "item_health",
+                    1 => "item_armor2",
+                    2 => "item_shells",
+                    _ => "item_rockets",
+                },
+                GameFamily::Q2 => match seed % 4 {
+                    0 => "item_health_large",
+                    1 => "item_armor_combat",
+                    2 => "ammo_shells",
+                    _ => "ammo_rockets",
+                },
+                GameFamily::Q3 => match seed % 4 {
+                    0 => "item_health_large",
+                    1 => "item_armor_combat",
+                    2 => "ammo_shells",
+                    _ => "ammo_rockets",
+                },
+            }
+        };
+        if let Some(mut pickup) = classify_pickup(
+            classname,
+            origin,
+            0,
+            self.map_family,
+            self.weapon_family,
+            &self.weapon_product,
+            true,
+            self.pickups.len(),
+        ) {
+            pickup.one_shot = powerup || !self.is_authored_horde_map;
+            pickup.respawn_delay = if pickup.one_shot { 99999.0 } else { 20.0 };
+            self.pickups.push(pickup);
+            self.spawn_horde_telefog(origin);
+        }
+    }
+
+    fn maybe_spawn_horde_kill_drop(&mut self, drop_pos: [f32; 3]) {
+        let roll = ((self.next_rand_u32() & 0xffff) as f32) / 65536.0;
+        if roll < self.horde_powerup_chance {
+            self.horde_powerup_chance = 0.06;
+            self.spawn_horde_supply_pickup(drop_pos, self.kills as usize, true);
+        } else {
+            self.horde_powerup_chance = (self.horde_powerup_chance + 0.03).min(0.40);
+            if self.next_rand_u32().is_multiple_of(5) {
+                self.spawn_horde_supply_pickup(drop_pos, self.kills as usize, false);
+            }
+        }
+    }
+
+    fn pick_horde_spawn_points(
+        &self,
+        anchor: [f32; 3],
+        collider: Option<&WorldCollider>,
+    ) -> Vec<[f32; 3]> {
+        let mut raw: Vec<[f32; 3]> = Vec::new();
+        let mut push_unique = |pt: [f32; 3]| {
+            let duplicate = raw.iter().any(|e| {
+                let dx = e[0] - pt[0];
+                let dy = e[1] - pt[1];
+                let dz = e[2] - pt[2];
+                dx * dx + dy * dy + dz * dz < 48.0 * 48.0
+            });
+            if !duplicate {
+                raw.push(pt);
+            }
+        };
+        for &pt in &self.horde_authored_spawns {
+            push_unique(pt);
+        }
+        if self.horde_authored_spawns.is_empty() {
+            for &(sp, _) in &self.dm_spawns {
+                push_unique(sp);
+            }
+            for &pt in &self.horde_spawn_points {
+                push_unique(pt);
+            }
+            for p in &self.pickups {
+                push_unique([p.origin[0], p.origin[1], p.origin[2] + 8.0]);
+            }
+        }
+
+        // Filter out points inside solid brushes when a collider is available.
+        let valid: Vec<[f32; 3]> = raw
+            .into_iter()
+            .filter(|&pt| {
+                if let Some(col) = collider {
+                    let test_pt = [pt[0], pt[1], pt[2] + 8.0];
+                    let tr = col.trace_box(
+                        test_pt,
+                        [test_pt[0], test_pt[1], test_pt[2] - 2.0],
+                        [-16.0, -16.0, -24.0],
+                        [16.0, 16.0, 32.0],
+                    );
+                    !tr.allsolid && !tr.startsolid
+                } else {
+                    true
+                }
+            })
+            .collect();
+
+        if !valid.is_empty() {
+            // Prefer points in the active combat arena ring around `anchor` (especially critical on
+            // large singleplayer maps so wave enemies warp into nearby rooms instead of 3000u away!).
+            let dist_sq = |pt: [f32; 3]| -> f32 {
+                let dx = pt[0] - anchor[0];
+                let dy = pt[1] - anchor[1];
+                let dz = pt[2] - anchor[2];
+                dx * dx + dy * dy + dz * dz
+            };
+            let mut tier1: Vec<[f32; 3]> = valid
+                .iter()
+                .copied()
+                .filter(|&pt| {
+                    let d2 = dist_sq(pt);
+                    let dz = (pt[2] - anchor[2]).abs();
+                    (180.0 * 180.0..=950.0 * 950.0).contains(&d2) && dz <= 192.0
+                })
+                .collect();
+            if tier1.len() >= 2 {
+                tier1.sort_by(|a, b| dist_sq(*a).total_cmp(&dist_sq(*b)));
+                return tier1;
+            }
+            let mut tier2: Vec<[f32; 3]> = valid
+                .iter()
+                .copied()
+                .filter(|&pt| {
+                    let d2 = dist_sq(pt);
+                    (150.0 * 150.0..=1650.0 * 1650.0).contains(&d2)
+                })
+                .collect();
+            if !tier2.is_empty() {
+                tier2.sort_by(|a, b| dist_sq(*a).total_cmp(&dist_sq(*b)));
+                return tier2;
+            }
+            let mut tier3: Vec<[f32; 3]> = valid
+                .iter()
+                .copied()
+                .filter(|&pt| dist_sq(pt) >= 96.0 * 96.0)
+                .collect();
+            if !tier3.is_empty() {
+                tier3.sort_by(|a, b| dist_sq(*a).total_cmp(&dist_sq(*b)));
+                return tier3;
+            }
+            return valid;
+        }
+
+        // Last-resort synthetic arena ring for empty test maps with zero entities.
+        let mut fallback = Vec::with_capacity(4);
+        for k in 0..4 {
+            let ang = (k as f32) * std::f32::consts::FRAC_PI_2;
+            fallback.push([
+                anchor[0] + ang.cos() * 240.0,
+                anchor[1] + ang.sin() * 240.0,
+                anchor[2],
+            ]);
+        }
+        fallback
+    }
+
+    fn spawn_single_horde_enemy(&mut self, class: &str, base: [f32; 3], index: usize) -> bool {
+        let jitter_x = ((index as f32) * 1.7).cos() * 28.0;
+        let jitter_y = ((index as f32) * 1.7).sin() * 28.0;
+        let origin = [base[0] + jitter_x, base[1] + jitter_y, base[2] + 4.0];
+        if let Some(mut enemy) = classify_enemy(
+            class,
+            origin,
+            0.0,
+            self.enemy_family,
+            self.map_family,
+            0,
+            None,
+        ) {
+            enemy.actor_slot = 10 + self.enemies.len();
+            // Horde enemies must NOT be infinite-respawn DM bots so clearing a wave advances cleanly!
+            enemy.is_bot = false;
+            enemy.alerted = true;
+            enemy.ambush = false;
+            enemy.anim_state = EnemyAnimState::Run;
+            let rules = self.title_preset.rules;
+            Self::apply_enemy_edition_rules(
+                &mut enemy,
+                self.enemy_family,
+                rules.rerelease_features,
+                self.is_n64_map,
+                self.skill,
+                &rules,
+            );
+            self.enemies.push(enemy);
+            self.spawn_horde_telefog(origin);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn spawn_horde_wave(&mut self, wave: u32, anchor: [f32; 3], collider: Option<&WorldCollider>) {
+        let is_boss_wave = wave > 0 && wave.is_multiple_of(3);
+        let skill_bonus = (self.skill.clamp(0, 3) as usize) / 2;
+        let total_count = if wave == 1 {
+            4 + skill_bonus
+        } else {
+            (4 + wave as usize + skill_bonus).min(14)
+        };
         let ep_low = self.enemy_product.to_ascii_lowercase();
-        let roster: &[&str] = match self.enemy_family {
+        let (roster, boss_roster): (&[&str], &[&str]) = match self.enemy_family {
             GameFamily::Q1 => {
                 if ep_low.contains("hipnotic") {
-                    match wave {
+                    let r: &[&str] = match wave {
                         1 => &["monster_army", "monster_gremlin"],
                         2 => &["monster_gremlin", "monster_knight", "monster_enforcer"],
                         3 | 4 => &["monster_scourge", "monster_ogre", "monster_demon1"],
-                        _ => &["monster_scourge", "monster_hell_knight", "monster_shambler"],
-                    }
+                        _ => &["monster_scourge", "monster_hell_knight", "monster_wizard"],
+                    };
+                    (r, &["monster_shambler", "monster_scourge"])
                 } else if ep_low.contains("rogue") {
-                    match wave {
+                    let r: &[&str] = match wave {
                         1 => &["monster_army", "monster_dog"],
                         2 => &["monster_mummy", "monster_knight", "monster_enforcer"],
                         3 | 4 => &["monster_mummy", "monster_wrath", "monster_ogre"],
-                        _ => &["monster_wrath", "monster_hell_knight", "monster_shambler"],
-                    }
+                        _ => &["monster_wrath", "monster_hell_knight", "monster_demon1"],
+                    };
+                    (r, &["monster_shambler", "monster_wrath"])
                 } else if ep_low.contains("mg3") {
-                    match wave {
+                    let r: &[&str] = match wave {
                         1 => &["monster_army", "monster_demodog"],
                         2 => &[
                             "monster_demodog",
@@ -25234,115 +25792,121 @@ impl LevelGameplay {
                         _ => &[
                             "monster_ranged_knight",
                             "monster_hell_knight",
-                            "monster_super_shambler",
+                            "monster_wizard",
                         ],
-                    }
+                    };
+                    (r, &["monster_super_shambler", "monster_shalrath"])
                 } else {
-                    match wave {
+                    let r: &[&str] = match wave {
                         1 => &["monster_army", "monster_dog"],
                         2 => &["monster_army", "monster_knight", "monster_enforcer"],
                         3 | 4 => &["monster_enforcer", "monster_ogre", "monster_demon1"],
-                        _ => &["monster_hell_knight", "monster_ogre", "monster_shambler"],
-                    }
+                        _ => &["monster_hell_knight", "monster_ogre", "monster_wizard"],
+                    };
+                    (r, &["monster_shambler", "monster_shalrath"])
                 }
             }
             GameFamily::Q2 => {
                 if ep_low.contains("xatrix") {
-                    match wave {
+                    let r: &[&str] = match wave {
                         1 => &["monster_soldier_light", "monster_soldier_ripper"],
                         2 => &["monster_soldier_ripper", "monster_gekk", "monster_infantry"],
                         3 | 4 => &["monster_gekk", "monster_gunner", "monster_chick"],
-                        _ => &["monster_gladb", "monster_tank"],
-                    }
+                        _ => &["monster_gekk", "monster_gunner", "monster_berserk"],
+                    };
+                    (r, &["monster_gladb", "monster_tank"])
                 } else if ep_low.contains("rogue") {
-                    match wave {
+                    let r: &[&str] = match wave {
                         1 => &["monster_soldier_light", "monster_stalker"],
                         2 => &["monster_stalker", "monster_soldier_ss", "monster_infantry"],
                         3 | 4 => &["monster_stalker", "monster_daedalus", "monster_gunner"],
-                        _ => &["monster_daedalus", "monster_gladiator", "monster_tank"],
-                    }
+                        _ => &["monster_daedalus", "monster_gladiator", "monster_chick"],
+                    };
+                    (r, &["monster_tank", "monster_daedalus"])
                 } else if ep_low.contains("mg2") {
-                    match wave {
+                    let r: &[&str] = match wave {
                         1 => &["monster_soldier_light", "monster_soldier"],
                         2 => &["monster_soldier_ss", "monster_infantry", "monster_guncmdr"],
                         3 | 4 => &["monster_guncmdr", "monster_berserk", "monster_chick"],
-                        _ => &["monster_guncmdr", "monster_arachnid", "monster_tank"],
-                    }
+                        _ => &["monster_guncmdr", "monster_gladiator", "monster_gunner"],
+                    };
+                    (r, &["monster_arachnid", "monster_tank"])
                 } else {
-                    match wave {
+                    let r: &[&str] = match wave {
                         1 => &["monster_soldier_light", "monster_soldier"],
-                        2 => &["monster_soldier_ss", "monster_infantry"],
+                        2 => &["monster_soldier_ss", "monster_infantry", "monster_berserk"],
                         3 | 4 => &["monster_gunner", "monster_berserk", "monster_chick"],
-                        _ => &["monster_gladiator", "monster_tank"],
-                    }
+                        _ => &["monster_gladiator", "monster_gunner", "monster_chick"],
+                    };
+                    (r, &["monster_tank", "monster_gladiator"])
                 }
             }
-            GameFamily::Q3 => match wave {
-                1 => &["bot_sarge", "bot_grunt", "bot_visor"],
-                2 => &["bot_visor", "bot_major", "bot_anarki", "bot_slash"],
-                _ => &["bot_major", "bot_anarki", "bot_uriel", "bot_xaero"],
-            },
+            GameFamily::Q3 => {
+                let r: &[&str] = match wave {
+                    1 => &["bot_sarge", "bot_grunt", "bot_visor"],
+                    2 => &["bot_visor", "bot_major", "bot_anarki", "bot_slash"],
+                    _ => &["bot_major", "bot_anarki", "bot_slash", "bot_visor"],
+                };
+                (r, &["bot_xaero", "bot_uriel"])
+            }
         };
-        let mut points = self.horde_spawn_points.clone();
-        if points.is_empty() && !self.dm_spawns.is_empty() {
-            for &(sp, _) in &self.dm_spawns {
-                let dx = sp[0] - self.spawn_origin[0];
-                let dy = sp[1] - self.spawn_origin[1];
-                if dx * dx + dy * dy >= 64.0 * 64.0 {
-                    points.push(sp);
-                }
-            }
-            if points.is_empty() {
-                points.extend(self.dm_spawns.iter().map(|&(sp, _)| sp));
-            }
+
+        let mut plan: Vec<&'static str> = Vec::with_capacity(total_count);
+        let boss_count = if is_boss_wave {
+            ((wave / 3) as usize).clamp(1, 2)
+        } else {
+            0
+        };
+        for b in 0..boss_count {
+            plan.push(boss_roster[b % boss_roster.len()]);
         }
-        if points.is_empty() {
-            for k in 0..4 {
-                let ang = (k as f32) * std::f32::consts::FRAC_PI_2;
-                points.push([
-                    self.spawn_origin[0] + ang.cos() * 240.0,
-                    self.spawn_origin[1] + ang.sin() * 240.0,
-                    self.spawn_origin[2],
-                ]);
-            }
+        for i in 0..total_count.saturating_sub(boss_count) {
+            plan.push(roster[i % roster.len()]);
         }
+
+        // Wave 1 spawns immediately so combat kicks off cleanly; higher waves spawn an initial
+        // squad immediately and warp remaining reinforcements in staggered squads!
+        let immediate_count = if wave == 1 {
+            plan.len()
+        } else {
+            plan.len().min(5)
+        };
+        let points = self.pick_horde_spawn_points(anchor, collider);
         let mut spawned = 0i32;
-        for i in 0..count {
-            let class = roster[i % roster.len()];
+        for (i, &class) in plan.iter().take(immediate_count).enumerate() {
             let base = points[i % points.len()];
-            let jitter_x = ((i as f32) * 1.7).cos() * 28.0;
-            let jitter_y = ((i as f32) * 1.7).sin() * 28.0;
-            let origin = [base[0] + jitter_x, base[1] + jitter_y, base[2] + 4.0];
-            if let Some(mut enemy) = classify_enemy(
-                class,
-                origin,
-                0.0,
-                self.enemy_family,
-                self.map_family,
-                0,
-                None,
-            ) {
-                enemy.actor_slot = 10 + self.enemies.len();
-                // Horde enemies must NOT be infinite-respawn DM bots so clearing a wave advances cleanly!
-                enemy.is_bot = false;
-                enemy.alerted = true;
-                enemy.anim_state = EnemyAnimState::Run;
-                let rules = self.title_preset.rules;
-                Self::apply_enemy_edition_rules(
-                    &mut enemy,
-                    self.enemy_family,
-                    rules.rerelease_features,
-                    self.is_n64_map,
-                    self.skill,
-                    &rules,
-                );
-                self.enemies.push(enemy);
+            if self.spawn_single_horde_enemy(class, base, i) {
                 spawned += 1;
             }
         }
+        self.horde_pending_spawns.clear();
+        for &class in plan.iter().skip(immediate_count).rev() {
+            self.horde_pending_spawns.push(class);
+        }
+        self.horde_spawn_timer = 1.85;
         self.total_enemies += spawned;
-        self.pending_banner = Some(format!("HORDE WAVE {wave}! ({spawned} ENEMIES)"));
-        self.push_caption(format!("[Horde Wave {wave} incoming]"), 3.0);
+        self.play_horde_teleport_sound(anchor);
+        let wave_total = spawned as usize + self.horde_pending_spawns.len();
+        self.pending_banner = Some(if is_boss_wave {
+            format!("BOSS WAVE {wave}! ({wave_total} HOSTILES)")
+        } else {
+            format!("HORDE WAVE {wave} — FIGHT! ({wave_total} HOSTILES)")
+        });
+        self.push_caption(
+            if is_boss_wave {
+                format!("[Horde Boss Wave {wave} incoming]")
+            } else {
+                format!("[Horde Wave {wave} incoming]")
+            },
+            3.0,
+        );
+        let cue = match self.map_family {
+            GameFamily::Q1 => "misc/talk.wav",
+            GameFamily::Q2 => "misc/talk1.wav",
+            GameFamily::Q3 => "sound/feedback/fight.wav",
+        };
+        self.pending_sounds
+            .push(GameplaySoundEvent::local(SoundBank::Map, cue, 0, 0.95));
     }
 
     /// Apply damage to the local player with authentic armor-tier absorption and Invulnerability check,

@@ -2709,3 +2709,91 @@ fn q3_bots_replace_monsters_cleanly_on_q1_and_q2_singleplayer_maps() {
         .iter()
         .all(|e| e.model.starts_with("models/players/") && e.model.ends_with("/lower.md3")));
 }
+
+#[test]
+fn regular_singleplayer_map_converts_into_full_horde_arena_mode() {
+    let sp_campaign_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "monster_shambler"
+            "origin" "420 0 24"
+        }
+        {
+            "classname" "monster_ogre"
+            "origin" "-380 40 24"
+        }
+        {
+            "classname" "item_health"
+            "origin" "160 120 24"
+        }
+        {
+            "classname" "trigger_changelevel"
+            "model" "*1"
+            "map" "e1m2"
+        }"#,
+        &[([-64.0, -64.0, -32.0], [64.0, 64.0, 96.0])],
+    );
+    let collider = WorldCollider::empty();
+    let mut gp = make_session(
+        &sp_campaign_world,
+        GameFamily::Q1,
+        "q1-classic-id1",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut player = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+
+    // Before Horde: regular SP map has static shambler + ogre.
+    assert!(gp
+        .render_entities()
+        .iter()
+        .any(|e| e.classname == "monster_shambler"));
+
+    // Activate Horde mode on this regular singleplayer map!
+    gp.set_match_rules("horde");
+    assert_eq!(gp.horde_wave(), 1);
+    // Static campaign shambler must be cleared and replaced by Wave 1 Horde fodder (grunts/dogs)!
+    let wave1_renders = gp.render_entities();
+    assert!(
+        !wave1_renders.iter().any(|e| e.classname == "monster_shambler"),
+        "Horde Wave 1 on regular SP map must clear static campaign monsters instead of keeping them"
+    );
+    assert!(
+        gp.horde_enemies_remaining() >= 4,
+        "Wave 1 must spawn >= 4 Horde fodder enemies"
+    );
+    // Stepping over `trigger_changelevel` in Horde mode must NOT exit the level!
+    gp.step(0.05, 0.05, &mut player, &collider);
+    assert!(
+        gp.pending_level_change.is_none(),
+        "trigger_changelevel must be disabled in Horde mode"
+    );
+
+    // Clear Wave 1 -> verify wave-clear countdown & supply drop -> Wave 2 -> Wave 3 BOSS WAVE!
+    assert!(gp.kill_ai() >= 4);
+    gp.step(0.10, 0.15, &mut player, &collider);
+    assert!(
+        gp.horde_countdown() > 0.0,
+        "Clearing Wave 1 must start inter-wave breather countdown"
+    );
+    for i in 1..=50 {
+        gp.step(0.05, 0.15 + i as f64 * 0.05, &mut player, &collider);
+    }
+    assert_eq!(gp.horde_wave(), 2, "Must advance cleanly to Horde Wave 2");
+    assert!(gp.horde_enemies_remaining() >= 5);
+
+    assert!(gp.kill_ai() >= 1);
+    for i in 1..=55 {
+        gp.step(0.05, 3.0 + i as f64 * 0.05, &mut player, &collider);
+    }
+    assert_eq!(gp.horde_wave(), 3, "Must advance cleanly to Boss Wave 3");
+    let boss_renders = gp.render_entities();
+    assert!(
+        boss_renders
+            .iter()
+            .any(|e| e.classname == "monster_shambler" || e.classname == "monster_shalrath"),
+        "Boss Wave 3 must spawn a boss enemy (Shambler/Shalrath)"
+    );
+}

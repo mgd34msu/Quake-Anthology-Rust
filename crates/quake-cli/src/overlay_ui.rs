@@ -1143,6 +1143,8 @@ pub struct ExtendedHudState {
     pub blue_score: i32,
     pub carrying_flag: Option<u8>,
     pub horde_wave: u32,
+    pub horde_enemies_remaining: u32,
+    pub horde_countdown: f32,
     pub match_mode: String,
     pub match_rules: String,
     pub owned_weapons_mask: u32,
@@ -1279,6 +1281,8 @@ impl Default for ExtendedHudState {
             blue_score: 0,
             carrying_flag: None,
             horde_wave: 0,
+            horde_enemies_remaining: 0,
+            horde_countdown: 0.0,
             match_mode: "singleplayer".to_string(),
             match_rules: "standard".to_string(),
             owned_weapons_mask: 0x03,
@@ -2295,6 +2299,14 @@ impl OverlayUiState {
         // 4. Closed Captions / Subtitles pill
         if self.ext_hud.captions_enabled && !self.ext_hud.captions.is_empty() {
             self.draw_captions(ui, body_font, w, above_y, scale.min(2.0));
+        }
+
+        // 4b. Persistent Horde Mode Wave & Remaining Hostiles HUD badge (top-right corner).
+        if !hide_bottom_hud_for_intermission
+            && (self.ext_hud.match_rules.eq_ignore_ascii_case("horde")
+                || self.ext_hud.horde_wave > 0)
+        {
+            self.draw_horde_hud(ui, body_font, title_font, w, scale.min(2.0), hud);
         }
 
         // 5. Radial Weapon Wheel
@@ -4775,6 +4787,69 @@ impl OverlayUiState {
             );
         }
         py - 6.0 * scale
+    }
+
+    fn draw_horde_hud(
+        &self,
+        ui: &mut OverlayBuilder,
+        body_font: Option<&ProportionalFont>,
+        title_font: Option<&ProportionalFont>,
+        w: f32,
+        scale: f32,
+        hud: &HudStats<'_>,
+    ) {
+        let wave = self.ext_hud.horde_wave.max(1);
+        let is_boss = wave.is_multiple_of(3);
+        let cb = self.ext_hud.colorblind_mode.as_str();
+        let accent = if is_boss {
+            apply_colorblind_tint([0.96, 0.24, 0.18, 0.96], cb)
+        } else {
+            apply_colorblind_tint([0.98, 0.68, 0.22, 0.96], cb)
+        };
+        let header = if is_boss {
+            format!("BOSS WAVE {wave}")
+        } else {
+            format!("HORDE · WAVE {wave}")
+        };
+        let detail = if self.ext_hud.horde_countdown > 0.05 {
+            format!("NEXT WAVE: {:.1}s", self.ext_hud.horde_countdown)
+        } else {
+            format!("HOSTILES: {}", self.ext_hud.horde_enemies_remaining)
+        };
+        let title_px = (12.5 * scale).clamp(11.0, 22.0);
+        let body_px = (10.5 * scale).clamp(9.5, 18.0);
+        let hw = OverlayBuilder::measure_text(title_font.or(body_font), title_px, &header);
+        let dw = OverlayBuilder::measure_text(body_font.or(title_font), body_px, &detail);
+        let pad_x = 12.0 * scale;
+        let pad_y = 7.0 * scale;
+        let box_w = hw.max(dw).max(120.0 * scale) + pad_x * 2.0;
+        let box_h = title_px + body_px + pad_y * 2.5;
+        let x0 = (w - box_w - 14.0 * scale).max(8.0);
+        let y0 = 14.0 * scale;
+        ui.fill_rect(x0, y0, box_w, box_h, [0.03, 0.04, 0.06, 0.82]);
+        ui.fill_rect(x0, y0, box_w, (2.5 * scale).max(2.0), accent);
+        Self::draw_hud_text_helper(
+            ui,
+            body_font,
+            title_font,
+            hud,
+            x0 + pad_x,
+            y0 + pad_y,
+            title_px,
+            accent,
+            &header,
+        );
+        Self::draw_hud_text_helper(
+            ui,
+            body_font,
+            title_font,
+            hud,
+            x0 + pad_x,
+            y0 + pad_y + title_px + 3.0 * scale,
+            body_px,
+            [0.95, 0.96, 0.98, 0.95],
+            &detail,
+        );
     }
 
     fn draw_captions(
