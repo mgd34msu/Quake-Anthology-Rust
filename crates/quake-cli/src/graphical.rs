@@ -8283,6 +8283,14 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         if input_state.attack_pressed {
                             lvl.q2_weapon_state.latched_attack = true;
                             input_state.attack_pressed = false;
+                            // Eliminate 0..100ms idle-phase dead click lag: when already Ready,
+                            // trigger the first 10 Hz firing frame immediately while keeping exact
+                            // 10 Hz (0.1s/frame) cadence for all firing/recovery/idle frames!
+                            if lvl.q2_weapon_state.phase
+                                == quake_content::q2_weapon_frames::WeaponPhase::Ready
+                            {
+                                lvl.q2_weapon_tick_accum = lvl.q2_weapon_tick_accum.max(0.1);
+                            }
                         }
                         let specs = weapon_specs_for_product(&lvl.weapons_product, GameFamily::Q2);
                         let mut wslot = lvl.player.active_weapon_slot % specs.len();
@@ -8328,6 +8336,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                                     WeaponPhase::Activating | WeaponPhase::Dropping => {
                                         lvl.q2_weapon_state.phase = WeaponPhase::Ready;
                                         lvl.q2_weapon_state.frame = 16;
+                                        lvl.q2_weapon_prev_frame = 16;
                                     }
                                     WeaponPhase::Ready => {
                                         if input_state.attack || lvl.q2_weapon_state.latched_attack
@@ -8335,6 +8344,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                                             lvl.q2_weapon_state.latched_attack = false;
                                             if ammo_now > 0 {
                                                 lvl.q2_weapon_state.frame = 1;
+                                                lvl.q2_weapon_prev_frame = 1;
                                                 lvl.q2_weapon_state.phase = WeaponPhase::Firing;
                                                 lvl.q2_weapon_state.last_firing_time = 0.0;
                                             } else {
@@ -8467,6 +8477,12 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                                 == quake_content::q2_weapon_frames::WeaponPhase::Firing
                                 && def.fires.contains(&lvl.q2_weapon_state.frame)
                             {
+                                // When transitioning `Ready -> Firing`, anchor `prev_frame` at `FRAME_FIRE_FIRST`
+                                // instead of an unrelated idle frame so the actual fire/muzzle-kick pose renders
+                                // cleanly and smoothly recoils into `FRAME_FIRE_FIRST + 1` without warping!
+                                if was_ready {
+                                    lvl.q2_weapon_prev_frame = def.activate_last + 1;
+                                }
                                 // Exact per-weapon `p_weapon.c` `fire(ent)` callback!
                                 let mut did_fire = false;
                                 match def.name {
@@ -8545,6 +8561,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                                         }
                                         if lvl.q2_weapon_state.frame == 14 && !input_state.attack {
                                             lvl.q2_weapon_state.frame = 32;
+                                            lvl.q2_weapon_prev_frame = 32;
                                             lvl.q2_weapon_state.phase =
                                                 quake_content::q2_weapon_frames::WeaponPhase::Ready;
                                         } else {
@@ -8647,6 +8664,13 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                                     lvl.q2_weapon_state.phase =
                                         quake_content::q2_weapon_frames::WeaponPhase::Ready;
                                 }
+                            } else if was_ready
+                                && lvl.q2_weapon_state.phase
+                                    == quake_content::q2_weapon_frames::WeaponPhase::Dropping
+                                && (lvl.q2_weapon_state.frame - lvl.q2_weapon_prev_frame).abs() > 2
+                            {
+                                // Snap on `Ready -> Dropping` jump so holstering never morphs across idle frames.
+                                lvl.q2_weapon_prev_frame = lvl.q2_weapon_state.frame;
                             }
                         }
                     }
@@ -9417,6 +9441,9 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 if let Some(base_dir) = effective_enemy_model.strip_suffix("/lower.md3") {
                     lvl.enemy_model_cache
                         .ensure_q3_anim_cfg(&lvl.enemy_reader, base_dir);
+                    // Also preload `sarge`'s `animation.cfg` so the fallback model always animates cleanly.
+                    lvl.enemy_model_cache
+                        .ensure_q3_anim_cfg(&lvl.enemy_reader, "models/players/sarge");
                     let upper_path = format!("{base_dir}/upper.md3");
                     let head_path = format!("{base_dir}/head.md3");
                     let gun_path = snap
@@ -9855,7 +9882,8 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 // Driven by authentic parsed `animation.cfg`, `q3_pose::calculate_player_pose` (hierarchical
                 // legs/torso/head swing angles + pain twitch), plus `tag_barrel`/`tag_flash` attachments!
                 if let Some(base_dir) = resolved_snap_model.strip_suffix("/lower.md3") {
-                    if snap.anim_state != Some(EnemyAnimState::Death) {
+                    let is_dead = snap.anim_state == Some(EnemyAnimState::Death);
+                    if !is_dead {
                         q3_bot_shadow_origins.push(snap.origin);
                         if lvl.visibility_world.point_in_liquid(Vec3 {
                             x: snap.origin[0],
@@ -9868,27 +9896,115 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     // Authentic Q3 `bg_public.h` `animNumber_t` indices!
                     const Q3_BOTH_DEATH1: usize = 0;
                     const Q3_TORSO_ATTACK: usize = 7;
+                    const Q3_TORSO_ATTACK2: usize = 8;
                     const Q3_TORSO_STAND: usize = 11;
+                    const Q3_TORSO_STAND2: usize = 12;
                     const Q3_LEGS_WALK: usize = 14;
                     const Q3_LEGS_RUN: usize = 15;
+                    const Q3_LEGS_BACK: usize = 16;
+                    const Q3_LEGS_JUMP: usize = 18;
+                    const Q3_LEGS_JUMPB: usize = 20;
                     const Q3_LEGS_IDLE: usize = 22;
-                    let legs_clip = match snap.anim_state {
-                        Some(EnemyAnimState::Death) => Q3_BOTH_DEATH1,
-                        Some(EnemyAnimState::Run) => Q3_LEGS_RUN,
-                        Some(EnemyAnimState::Walk) => Q3_LEGS_WALK,
-                        _ => Q3_LEGS_IDLE,
+
+                    let gun_path = snap
+                        .weapon_model
+                        .as_deref()
+                        .unwrap_or("models/weapons2/machinegun/machinegun.md3");
+                    let is_gauntlet = gun_path.contains("gauntlet");
+                    let horiz_speed = (snap.velocity[0] * snap.velocity[0]
+                        + snap.velocity[1] * snap.velocity[1])
+                        .sqrt();
+                    let yaw_rad = snap.angles[1].to_radians();
+                    let (fwd_dot, right_dot) = if horiz_speed > 1.0 {
+                        let vx = snap.velocity[0] / horiz_speed;
+                        let vy = snap.velocity[1] / horiz_speed;
+                        let fx = yaw_rad.cos();
+                        let fy = yaw_rad.sin();
+                        let rx = fy;
+                        let ry = -fx;
+                        (vx * fx + vy * fy, vx * rx + vy * ry)
+                    } else {
+                        (0.0, 0.0)
                     };
-                    let torso_clip = match snap.anim_state {
-                        Some(EnemyAnimState::Death) => Q3_BOTH_DEATH1,
-                        Some(EnemyAnimState::Attack) => Q3_TORSO_ATTACK,
-                        _ => Q3_TORSO_STAND,
+                    // Authentic Q3 `PM_SetMovementDir` 8-way sector (`0`=fwd, `1`=fwd-R, `2`=R, `3`=back-R, `4`=back, `5`=back-L, `6`=L, `7`=fwd-L).
+                    let move_dir: i32 = if is_dead || horiz_speed <= 18.0 {
+                        0
+                    } else if fwd_dot > 0.35 {
+                        if right_dot > 0.35 {
+                            1
+                        } else if right_dot < -0.35 {
+                            7
+                        } else {
+                            0
+                        }
+                    } else if fwd_dot < -0.35 {
+                        if right_dot > 0.35 {
+                            3
+                        } else if right_dot < -0.35 {
+                            5
+                        } else {
+                            4
+                        }
+                    } else if right_dot >= 0.0 {
+                        2
+                    } else {
+                        6
                     };
-                    let pose_state = lvl
-                        .bot_poses
-                        .entry(snap_idx)
-                        .or_insert_with(quake_content::q3_pose::create_player_pose_state);
+
+                    // Decouple lower-body locomotion from upper-body attack so bots run/strafe/jump while firing!
+                    let legs_clip = if is_dead {
+                        Q3_BOTH_DEATH1
+                    } else if !snap.grounded && snap.velocity[2].abs() > 24.0 {
+                        if fwd_dot < -0.35 {
+                            Q3_LEGS_JUMPB
+                        } else {
+                            Q3_LEGS_JUMP
+                        }
+                    } else if horiz_speed > 20.0 {
+                        if fwd_dot < -0.35 {
+                            Q3_LEGS_BACK
+                        } else if horiz_speed > 110.0 {
+                            Q3_LEGS_RUN
+                        } else {
+                            Q3_LEGS_WALK
+                        }
+                    } else {
+                        match snap.anim_state {
+                            Some(EnemyAnimState::Run) => Q3_LEGS_RUN,
+                            Some(EnemyAnimState::Walk) => Q3_LEGS_WALK,
+                            _ => Q3_LEGS_IDLE,
+                        }
+                    };
+                    let torso_clip = if is_dead {
+                        Q3_BOTH_DEATH1
+                    } else if snap.attack_anim_time.is_some()
+                        || snap.anim_state == Some(EnemyAnimState::Attack)
+                    {
+                        if is_gauntlet {
+                            Q3_TORSO_ATTACK2
+                        } else {
+                            Q3_TORSO_ATTACK
+                        }
+                    } else if is_gauntlet {
+                        Q3_TORSO_STAND2
+                    } else {
+                        Q3_TORSO_STAND
+                    };
+                    let pose_key = if snap.stable_id != 0 {
+                        snap.stable_id
+                    } else {
+                        snap_idx
+                    };
+                    let pose_state = lvl.bot_poses.entry(pose_key).or_insert_with(|| {
+                        let mut ps = quake_content::q3_pose::create_player_pose_state();
+                        let init_yaw = quake_content::q3_pose::angle_mod(f64::from(snap.angles[1]));
+                        ps.legs.yaw_angle = init_yaw;
+                        ps.torso.yaw_angle = init_yaw;
+                        ps
+                    });
                     let time_ms = (sim_time * 1000.0) as i32;
-                    if snap.anim_state == Some(EnemyAnimState::Pain)
+                    if !is_dead
+                        && snap.anim_state == Some(EnemyAnimState::Pain)
                         && time_ms - pose_state.pain_time > 250
                     {
                         pose_state.pain_time = time_ms;
@@ -9902,9 +10018,21 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     let bot_pose = quake_content::q3_pose::calculate_player_pose(
                         pose_state,
                         quake_content::q3_pose::PoseInput {
-                            e_flags: 0,
-                            velocity: [0.0; 3],
-                            movement_direction: 0,
+                            e_flags: if is_dead {
+                                quake_content::q3_pose::DEAD_ENTITY_FLAG
+                            } else {
+                                0
+                            },
+                            velocity: if is_dead {
+                                [0.0; 3]
+                            } else {
+                                [
+                                    f64::from(snap.velocity[0]),
+                                    f64::from(snap.velocity[1]),
+                                    f64::from(snap.velocity[2]),
+                                ]
+                            },
+                            movement_direction: move_dir,
                             legs_anim: legs_clip as i32,
                             torso_anim: torso_clip as i32,
                             lerp_angles: [
@@ -9924,25 +10052,35 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         axis: bot_pose.legs,
                         scale: base_transform.scale,
                     };
+                    let legs_sample_time = if is_dead {
+                        snap.anim_time
+                    } else {
+                        snap.legs_anim_time
+                    };
+                    let torso_sample_time = if is_dead {
+                        snap.anim_time
+                    } else {
+                        snap.attack_anim_time.unwrap_or(0.0)
+                    };
                     let (lower_frame, lower_prev, lower_lerp) = match decoded {
                         DecodedModel::Q3Md3(md3) => {
                             let count = md3.frames.len().max(1);
                             lvl.enemy_model_cache
-                                .sample_q3_clip(base_dir, legs_clip, snap.anim_time, count)
+                                .sample_q3_clip(base_dir, legs_clip, legs_sample_time, count)
                                 .unwrap_or_else(|| {
                                     let idx = match snap.anim_state {
                                         Some(EnemyAnimState::Death) => {
-                                            ((snap.anim_time * 12.0) as usize).min(29)
+                                            ((snap.anim_time * 20.0) as usize).min(29)
                                         }
-                                        Some(EnemyAnimState::Run | EnemyAnimState::Walk) => {
-                                            if count > 100 {
-                                                (100 + ((snap.anim_time * 12.0) as usize % 10))
+                                        _ if horiz_speed > 20.0 => {
+                                            if count > 120 {
+                                                (110 + ((legs_sample_time * 20.0) as usize % 11))
                                                     .min(count - 1)
                                             } else {
-                                                ((snap.anim_time * 10.0) as usize) % count
+                                                ((legs_sample_time * 15.0) as usize) % count
                                             }
                                         }
-                                        _ => 160.min(count - 1),
+                                        _ => 166.min(count - 1),
                                     };
                                     let f = idx.min(count - 1) as i64;
                                     (f, f, 0.0)
@@ -9976,10 +10114,6 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     });
                     let upper_path = format!("{base_dir}/upper.md3");
                     let head_path = format!("{base_dir}/head.md3");
-                    let gun_path = snap
-                        .weapon_model
-                        .as_deref()
-                        .unwrap_or("models/weapons2/machinegun/machinegun.md3");
                     if let (DecodedModel::Q3Md3(lower_md3), Some(upper_dec)) =
                         (decoded, lvl.enemy_model_cache.get(&upper_path))
                     {
@@ -10017,7 +10151,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             DecodedModel::Q3Md3(u_md3) => {
                                 let ucount = u_md3.frames.len().max(1);
                                 lvl.enemy_model_cache
-                                    .sample_q3_clip(base_dir, torso_clip, snap.anim_time, ucount)
+                                    .sample_q3_clip(base_dir, torso_clip, torso_sample_time, ucount)
                                     .unwrap_or_else(|| {
                                         let f = 151.min(ucount - 1) as i64;
                                         (f, f, 0.0)
@@ -11074,7 +11208,13 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         };
                         let cur = i64::from(lvl.q2_weapon_state.frame.max(0)).min(max_idx);
                         let prev = i64::from(lvl.q2_weapon_prev_frame.max(0)).min(max_idx);
-                        let bl = (1.0 - (lvl.q2_weapon_tick_accum / 0.1)).clamp(0.0, 1.0);
+                        let phase_accum =
+                            lvl.q2_weapon_tick_accum + if fixed_step { 0.0 } else { physics_accum };
+                        let bl = if cur == prev {
+                            0.0
+                        } else {
+                            (1.0 - (phase_accum / 0.1)).clamp(0.0, 1.0)
+                        };
                         (cur, prev, bl)
                     } else {
                         lvl.weapon_model_cache.viewmodel_pose(
@@ -16321,7 +16461,7 @@ mod model_anim_tests {
             };
             let spawn = LevelGameplay::find_player_spawn_for_target(entities_text, None)
                 .unwrap_or(([0.0, 0.0, 32.0], 0.0));
-            let collider = WorldCollider::from_decoded(&world);
+            let mut collider = WorldCollider::from_decoded(&world);
             let mut player = PlayerController::new(fam, spawn.0, spawn.1);
             let mut gp = LevelGameplay::from_decoded_mixed_full(
                 &world,
@@ -16338,6 +16478,7 @@ mod model_anim_tests {
                 spawn,
             );
             gp.apply_map_context(product, map_path);
+            collider.set_dynamic_aabbs(gp.solid_mover_aabbs());
             gp.set_match_rules_with_collider("horde", Some(&collider));
 
             // Verify Wave 1, Wave 2 (including staggered reinforcements), AND Boss Wave 3 (`±32u` bosses!)
@@ -16352,8 +16493,15 @@ mod model_anim_tests {
                     gp.horde_enemies_remaining() >= 3,
                     "{product} {map_path} Wave {expected_wave}: expected >= 3 hostiles"
                 );
-                // Let staggered squads arrive for 2.5s and check every single spawned hostile!
+                let spawn_issues = gp.horde_spawn_integrity_check(&collider);
+                assert!(
+                    spawn_issues.is_empty(),
+                    "{product} {map_path} Wave {expected_wave} initial spawn had stuck/embedded monsters: {spawn_issues:?}"
+                );
+                // Let staggered squads arrive for 2.5s (syncing dynamic mover AABBs just like the live loop!)
+                // and check every single spawned hostile!
                 for step_i in 1..=25 {
+                    collider.set_dynamic_aabbs(gp.solid_mover_aabbs());
                     gp.step(
                         0.1,
                         (expected_wave as f64) * 10.0 + step_i as f64 * 0.1,
@@ -16361,6 +16509,7 @@ mod model_anim_tests {
                         &collider,
                     );
                 }
+                collider.set_dynamic_aabbs(gp.solid_mover_aabbs());
                 let issues = gp.horde_spawn_integrity_check(&collider);
                 assert!(
                     issues.is_empty(),
@@ -16369,6 +16518,7 @@ mod model_anim_tests {
                 if expected_wave < 3 {
                     let _ = gp.kill_ai();
                     for step_i in 1..=55 {
+                        collider.set_dynamic_aabbs(gp.solid_mover_aabbs());
                         gp.step(
                             0.05,
                             (expected_wave as f64) * 10.0 + 3.0 + step_i as f64 * 0.05,
@@ -16379,5 +16529,117 @@ mod model_anim_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn q3_horde_spawns_spread_across_arena_and_bots_animate_cleanly_on_real_assets() {
+        let qfiles = std::path::Path::new("/home/buzzkill/Projects/qfiles");
+        if !qfiles.is_dir() {
+            return;
+        }
+        let Ok(reader) =
+            CatalogSceneAssetReader::new("/home/buzzkill/Projects/qfiles", None, "q3-baseq3")
+        else {
+            return;
+        };
+        // 1. Verify every Q3 Horde bot `animation.cfg` parses cleanly and samples valid frames!
+        let mut cache = ModelCache::default();
+        for bot in [
+            "sarge", "grunt", "visor", "anarki", "slash", "major", "uriel", "xaero",
+        ] {
+            let base = format!("models/players/{bot}");
+            cache.ensure_q3_anim_cfg(&reader, &base);
+            assert!(
+                cache
+                    .q3_anim_cfgs
+                    .get(&base)
+                    .and_then(|o| o.as_ref())
+                    .is_some(),
+                "Q3 bot {base}/animation.cfg failed to load or parse!"
+            );
+            for clip in [0usize, 7, 11, 14, 15, 16, 18, 22] {
+                let sample = cache.sample_q3_clip(&base, clip, 0.25, 191);
+                assert!(
+                    sample.is_some(),
+                    "Q3 bot {base} failed to sample clip {clip}"
+                );
+            }
+        }
+
+        // 2. Verify Q3 Horde Wave 1 on real `maps/q3dm1.bsp` spreads bots across distinct arena
+        //    spawns (not stacked in the same corner!) and does not insta-gib the player in 1.5s!
+        let Ok(Some(asset)) = reader.read("maps/q3dm1.bsp") else {
+            return;
+        };
+        let parsed = quake_formats::q3_bsp::parse_q3_bsp(&asset.bytes, "maps/q3dm1.bsp")
+            .expect("parse q3dm1");
+        let world = DecodedWorld::Q3(quake_formats::q3_bsp::adapt_q3_bsp_full(&parsed));
+        let entities_text = match &world {
+            DecodedWorld::Q3(g) => g.entities.as_str(),
+            _ => unreachable!(),
+        };
+        let spawn = LevelGameplay::find_player_spawn_for_target(entities_text, None)
+            .unwrap_or(([0.0, 0.0, 32.0], 0.0));
+        let collider = WorldCollider::from_decoded(&world);
+        let mut player = PlayerController::new(GameFamily::Q3, spawn.0, spawn.1);
+        let mut gp = LevelGameplay::from_decoded_mixed_full(
+            &world,
+            GameFamily::Q3,
+            GameFamily::Q3,
+            "q3-baseq3",
+            &HashMap::new(),
+            GameFamily::Q3,
+            "q3-baseq3",
+            GameFamily::Q3,
+            &[],
+            "singleplayer",
+            1,
+            spawn,
+        );
+        gp.apply_map_context("q3-baseq3", "maps/q3dm1.bsp");
+        gp.set_match_rules_with_collider("horde", Some(&collider));
+
+        let snaps = gp.enemy_render_entities();
+        let bots: Vec<&crate::gameplay::RenderEntitySnapshot> = snaps
+            .iter()
+            .filter(|s| s.model.ends_with("/lower.md3"))
+            .collect();
+        assert!(bots.len() >= 4, "expected >= 4 Q3 Horde bots in Wave 1");
+        let mut min_pair = f32::INFINITY;
+        for i in 0..bots.len() {
+            assert_ne!(bots[i].stable_id, 0, "bot snapshot must carry stable_id");
+            for j in (i + 1)..bots.len() {
+                let dx = bots[i].origin[0] - bots[j].origin[0];
+                let dy = bots[i].origin[1] - bots[j].origin[1];
+                min_pair = min_pair.min((dx * dx + dy * dy).sqrt());
+            }
+        }
+        assert!(
+            min_pair >= 180.0,
+            "Q3 Horde Wave 1 bots spawned too close together! min_pair={min_pair:.1}"
+        );
+        // Step 1.5s of live combat: player must survive initial wave engagement (no instant-death aimbots!).
+        for step_i in 1..=30 {
+            gp.step(0.05, step_i as f64 * 0.05, &mut player, &collider);
+        }
+        assert!(
+            gp.health > 0 && !gp.player_died,
+            "player was insta-killed in 1.5s of Q3 Horde Wave 1! health={}",
+            gp.health
+        );
+        // Moving bots must report non-zero horizontal velocity and advancing `legs_anim_time`.
+        let post_snaps = gp.enemy_render_entities();
+        let moving_bots = post_snaps
+            .iter()
+            .filter(|s| {
+                s.model.ends_with("/lower.md3")
+                    && s.legs_anim_time >= 1.0
+                    && (s.velocity[0].hypot(s.velocity[1]) > 20.0)
+            })
+            .count();
+        assert!(
+            moving_bots >= 1,
+            "expected Q3 bots to report real locomotion velocity & continuous legs_anim_time"
+        );
     }
 }

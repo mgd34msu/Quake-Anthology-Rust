@@ -2024,10 +2024,24 @@ fn step_slide_compare_xy(
         touches,
     );
 
-    let down_target = vec3(state.origin.x, state.origin.y, state.origin.z - actual_step);
-    let down_tr = trace_actor(world, state, profile, state.origin, down_target);
+    let original_down = vec3(state.origin.x, state.origin.y, state.origin.z - actual_step);
+    let mut probe_down = original_down;
+    // Authentic `p_move.cpp:483-503` stair-clip / crate double-jump fix: when jumping upward
+    // (`start_v.z > 0`), `original_down.z` can stay above `start_o.z`, causing a naive downward
+    // trace to miss the step/crate top (`plane_normal.z == 0 < 0.7`) and falsely reject the step-up!
+    if start_o.z < probe_down.z {
+        probe_down.z = start_o.z - 1.0;
+    }
+    let down_tr = trace_actor(world, state, profile, state.origin, probe_down);
     if !down_tr.all_solid {
-        state.origin = down_tr.endpos;
+        let real_tr = if (probe_down.z - original_down.z).abs() > 1e-4 {
+            trace_actor(world, state, profile, state.origin, original_down)
+        } else {
+            down_tr
+        };
+        if !real_tr.all_solid {
+            state.origin = real_tr.endpos;
+        }
     }
     let up_o = state.origin;
 
@@ -2349,6 +2363,96 @@ mod slope_ramp_tests {
                 horiz_speed >= 220.0,
                 "{label} dropped below walk speed on ramp! horiz_speed={horiz_speed}, vel={:?}",
                 st.velocity
+            );
+        }
+    }
+
+    #[test]
+    fn q2_crate_double_jump_reaches_megahealth_ledge_height() {
+        let aabb_brush = |mn: Vec3, mx: Vec3| -> PlanarBrush {
+            let side = |normal: Vec3, distance: f32| BrushSide {
+                plane: crate::contracts::Plane { normal, distance },
+                surface_flags: SurfaceFlags::NONE,
+            };
+            PlanarBrush::from_sides(
+                vec![
+                    side(vec3(1.0, 0.0, 0.0), mx.x),
+                    side(vec3(-1.0, 0.0, 0.0), -mn.x),
+                    side(vec3(0.0, 1.0, 0.0), mx.y),
+                    side(vec3(0.0, -1.0, 0.0), -mn.y),
+                    side(vec3(0.0, 0.0, 1.0), mx.z),
+                    side(vec3(0.0, 0.0, -1.0), -mn.z),
+                ],
+                crate::contracts::Bounds { min: mn, max: mx },
+                ContentMask::SOLID,
+            )
+        };
+        // Floor `z = -32..0` + q2dm1-style raised crate `x = 96..224, z = 0..40`.
+        let mut world = UnifiedWorld::new();
+        world.add_brush(aabb_brush(
+            vec3(-512.0, -512.0, -32.0),
+            vec3(512.0, 512.0, 0.0),
+        ));
+        world.add_brush(aabb_brush(vec3(96.0, -96.0, 0.0), vec3(224.0, 96.0, 40.0)));
+
+        for (label, profile, msec) in [
+            ("q2_classic_90hz", MoveProfile::q2_classic(), 11u32),
+            ("q2_rerelease_40hz", MoveProfile::q2_rerelease(), 25u32),
+        ] {
+            let mut st = CharacterState::new(EntityId(1), vec3(-12.0, 0.0, 24.125), &profile);
+            let mut max_vz = 0.0f32;
+            let mut max_z = st.origin.z;
+            let mut jumps = 0u32;
+
+            // 1. Accelerate forward to run speed, jump before the crate, release jump in mid-air,
+            //    and press jump again as we step onto the crate top while `0 < vz <= 180`.
+            for tick in 0..160u32 {
+                let t_ms = tick * msec;
+                let want_jump = if jumps == 0 {
+                    st.origin.x >= 32.0
+                } else if jumps == 1 {
+                    // Release jump briefly after takeoff, then re-press right before touching the crate top!
+                    !st.jump_held && st.origin.x >= 68.0 && st.velocity.z <= 190.0
+                } else {
+                    false
+                };
+                // Ensure jump is released cleanly on the ticks right after jump 1.
+                let jump = if jumps == 1 && st.jump_held {
+                    false
+                } else {
+                    want_jump
+                };
+                let input = CharacterInput {
+                    forward_move: 300.0,
+                    right_move: 0.0,
+                    up_move: 0.0,
+                    view_angles: vec3(0.0, 0.0, 0.0),
+                    jump,
+                    crouch: false,
+                    msec,
+                };
+                let res = step_character(&world, &mut st, &input, &profile);
+                if res.jumped {
+                    jumps += 1;
+                }
+                max_vz = max_vz.max(st.velocity.z);
+                max_z = max_z.max(st.origin.z);
+                if t_ms > 1500 {
+                    break;
+                }
+            }
+            assert_eq!(
+                jumps, 2,
+                "{label} did not execute both jumps of the Q2 crate double-jump! origin={:?}, max_z={max_z}, max_vz={max_vz}",
+                st.origin
+            );
+            assert!(
+                max_vz >= 370.0,
+                "{label} second jump did not stack upward velocity (Q2 double-jump)! max_vz={max_vz}, max_z={max_z}"
+            );
+            assert!(
+                max_z >= 145.0,
+                "{label} double-jump apex too low to reach q2dm1 100 Megahealth ledge! max_z={max_z}, max_vz={max_vz}"
             );
         }
     }

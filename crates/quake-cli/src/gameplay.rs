@@ -3408,6 +3408,16 @@ pub struct RenderEntitySnapshot {
     pub team: u8,
     /// Optional equipped world-weapon model path (e.g. Q3 bot `tag_weapon` attachment).
     pub weapon_model: Option<String>,
+    /// Stable per-actor identifier (e.g. `actor_slot`) so pose swing state never swaps across entities.
+    pub stable_id: usize,
+    /// Estimated world-space velocity for legs animation selection and directional lean.
+    pub velocity: [f32; 3],
+    /// Independent continuous locomotion timer for lower-body animation (never reset by attacks).
+    pub legs_anim_time: f32,
+    /// Independent elapsed attack timer for upper-body firing animation (`Some(t)` while firing).
+    pub attack_anim_time: Option<f32>,
+    /// Grounded flag for airborne/jump animation selection.
+    pub grounded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3868,6 +3878,7 @@ struct WorldEnemy {
     attack_style: EnemyAttackStyle,
     attack_cooldown: f32,
     attack_anim_timer: f32,
+    attack_anim_elapsed: f32,
     attack_counter: u32,
     ai_think_timer: f32,
     attack_windup_timer: f32,
@@ -3898,6 +3909,8 @@ struct WorldEnemy {
     spawnflags: i32,
     anim_state: EnemyAnimState,
     anim_timer: f32,
+    legs_anim_timer: f32,
+    last_move_vel: [f32; 3],
     alerted: bool,
     strafe_dir: f32,
     move_yaw: f32,
@@ -6993,6 +7006,7 @@ impl LevelGameplay {
                     attack_style: EnemyAttackStyle::Q3Bot,
                     attack_cooldown: 0.8 + spawned as f32 * 0.25,
                     attack_anim_timer: 0.0,
+                    attack_anim_elapsed: 0.0,
                     attack_counter: 0,
                     ai_think_timer: (spawned as f32 * 0.03) % 0.1,
                     attack_windup_timer: 0.0,
@@ -7023,6 +7037,8 @@ impl LevelGameplay {
                     spawnflags: 0,
                     anim_state: EnemyAnimState::Run,
                     anim_timer: 0.0,
+                    legs_anim_timer: 0.0,
+                    last_move_vel: [0.0; 3],
                     alerted: true,
                     strafe_dir: if spawned.is_multiple_of(2) { 1.0 } else { -1.0 },
                     move_yaw: sp_yaw,
@@ -7138,6 +7154,7 @@ impl LevelGameplay {
                             attack_style: EnemyAttackStyle::Q3Bot,
                             attack_cooldown: 0.8 + spawned as f32 * 0.25,
                             attack_anim_timer: 0.0,
+                            attack_anim_elapsed: 0.0,
                             attack_counter: 0,
                             ai_think_timer: (spawned as f32 * 0.03) % 0.1,
                             attack_windup_timer: 0.0,
@@ -7168,6 +7185,8 @@ impl LevelGameplay {
                             spawnflags: 0,
                             anim_state: EnemyAnimState::Run,
                             anim_timer: 0.0,
+                            legs_anim_timer: 0.0,
+                            last_move_vel: [0.0; 3],
                             alerted: true,
                             strafe_dir: if spawned.is_multiple_of(2) { 1.0 } else { -1.0 },
                             move_yaw: sp_yaw,
@@ -8799,6 +8818,12 @@ impl LevelGameplay {
                         anim_time: enemy.anim_timer,
                         team: enemy.bot_team,
                         weapon_model: None,
+                        stable_id: enemy.actor_slot,
+                        velocity: shared.velocity,
+                        legs_anim_time: enemy.legs_anim_timer,
+                        attack_anim_time: (enemy.attack_anim_timer > 0.0)
+                            .then_some(enemy.attack_anim_elapsed),
+                        grounded: enemy.grounded,
                     });
                 } else if shared.id > 4 {
                     guest_renders.push(RenderEntitySnapshot {
@@ -8813,6 +8838,11 @@ impl LevelGameplay {
                         anim_time: 0.0,
                         team: 0,
                         weapon_model: None,
+                        stable_id: shared.id as usize,
+                        velocity: shared.velocity,
+                        legs_anim_time: 0.0,
+                        attack_anim_time: None,
+                        grounded: true,
                     });
                 }
             }
@@ -10306,6 +10336,11 @@ impl LevelGameplay {
                 anim_time: 0.0,
                 team: 0,
                 weapon_model: None,
+                stable_id: 0,
+                velocity: [0.0; 3],
+                legs_anim_time: 0.0,
+                attack_anim_time: None,
+                grounded: true,
             });
         }
         // Emit Q3 attached `model2` props on movers (e.g. rotating holograms `fembotbig.md3` & `xray.md3` in `q3dm0`!).
@@ -10338,6 +10373,11 @@ impl LevelGameplay {
                 anim_time: 0.0,
                 team: 0,
                 weapon_model: None,
+                stable_id: 0,
+                velocity: [0.0; 3],
+                legs_anim_time: 0.0,
+                attack_anim_time: None,
+                grounded: true,
             });
         }
         // Render CTF/LMCTF flags when not carried by the local player or a bot (animated Q2 `173..188`!).
@@ -10379,6 +10419,11 @@ impl LevelGameplay {
                     anim_time: 0.0,
                     team: 1,
                     weapon_model: None,
+                    stable_id: 0,
+                    velocity: [0.0; 3],
+                    legs_anim_time: 0.0,
+                    attack_anim_time: None,
+                    grounded: true,
                 });
             }
             if !blue_carried {
@@ -10398,6 +10443,11 @@ impl LevelGameplay {
                     anim_time: 0.0,
                     team: 2,
                     weapon_model: None,
+                    stable_id: 0,
+                    velocity: [0.0; 3],
+                    legs_anim_time: 0.0,
+                    attack_anim_time: None,
+                    grounded: true,
                 });
             }
         }
@@ -10425,6 +10475,11 @@ impl LevelGameplay {
                 anim_time: 0.0,
                 team: 0,
                 weapon_model: None,
+                stable_id: 0,
+                velocity: [0.0; 3],
+                legs_anim_time: 0.0,
+                attack_anim_time: None,
+                grounded: true,
             });
         }
         // Render static map props (Q1 torches/flames `progs/flame.mdl`/`flame2.mdl`, Q2 CTF banners, Rogue Time Machine).
@@ -10461,6 +10516,11 @@ impl LevelGameplay {
                 anim_time: 0.0,
                 team: 0,
                 weapon_model: None,
+                stable_id: 0,
+                velocity: [0.0; 3],
+                legs_anim_time: 0.0,
+                attack_anim_time: None,
+                grounded: true,
             });
         }
         // Render Q1 `misc_teleporttrain` spinning sphere (`progs/teleport.mdl`, `plats.qc`).
@@ -10481,6 +10541,11 @@ impl LevelGameplay {
                 anim_time: 0.0,
                 team: 0,
                 weapon_model: None,
+                stable_id: 0,
+                velocity: [0.0; 3],
+                legs_anim_time: 0.0,
+                attack_anim_time: None,
+                grounded: true,
             });
         }
         // Render map-native `.bsp` explosive boxes AND any unmapped native monsters/props
@@ -10513,6 +10578,11 @@ impl LevelGameplay {
                 anim_time: e.anim_timer,
                 team: 0,
                 weapon_model: None,
+                stable_id: e.actor_slot,
+                velocity: e.last_move_vel,
+                legs_anim_time: e.legs_anim_timer,
+                attack_anim_time: (e.attack_anim_timer > 0.0).then_some(e.attack_anim_elapsed),
+                grounded: e.grounded,
             });
         }
         for g in &self.gibs {
@@ -10531,6 +10601,11 @@ impl LevelGameplay {
                 anim_time: 0.0,
                 team: 0,
                 weapon_model: None,
+                stable_id: 0,
+                velocity: [0.0; 3],
+                legs_anim_time: 0.0,
+                attack_anim_time: None,
+                grounded: true,
             });
         }
         out
@@ -10633,6 +10708,11 @@ impl LevelGameplay {
                 anim_time: e.anim_timer,
                 team,
                 weapon_model,
+                stable_id: e.actor_slot,
+                velocity: e.last_move_vel,
+                legs_anim_time: e.legs_anim_timer,
+                attack_anim_time: (e.attack_anim_timer > 0.0).then_some(e.attack_anim_elapsed),
+                grounded: e.grounded,
             });
             // Authentic Hipnotic Armagon dual-entity upper torso (`progs/armabody.mdl`, `hipnotic/armagon.qc`)!
             if e.classname == "monster_armagon" {
@@ -10648,6 +10728,11 @@ impl LevelGameplay {
                     anim_time: e.anim_timer,
                     team: 0,
                     weapon_model: None,
+                    stable_id: e.actor_slot,
+                    velocity: e.last_move_vel,
+                    legs_anim_time: e.legs_anim_timer,
+                    attack_anim_time: (e.attack_anim_timer > 0.0).then_some(e.attack_anim_elapsed),
+                    grounded: e.grounded,
                 });
             }
         }
@@ -10669,6 +10754,11 @@ impl LevelGameplay {
                 anim_time: 0.0,
                 team: 0,
                 weapon_model: None,
+                stable_id: 0,
+                velocity: proj.velocity,
+                legs_anim_time: 0.0,
+                attack_anim_time: None,
+                grounded: false,
             });
         }
         for g in &self.gibs {
@@ -10692,6 +10782,11 @@ impl LevelGameplay {
                 anim_time: 0.0,
                 team: 0,
                 weapon_model: None,
+                stable_id: 0,
+                velocity: [0.0; 3],
+                legs_anim_time: 0.0,
+                attack_anim_time: None,
+                grounded: false,
             });
         }
         out
@@ -10722,6 +10817,11 @@ impl LevelGameplay {
                 anim_time: 0.0,
                 team: 0,
                 weapon_model: None,
+                stable_id: 0,
+                velocity: proj.velocity,
+                legs_anim_time: 0.0,
+                attack_anim_time: None,
+                grounded: false,
             })
             .collect()
     }
@@ -20596,6 +20696,9 @@ impl LevelGameplay {
             // monsters like `e1m2` `monster_wizard` fall all the way to the ground!), & Q2 `BossExplode`!
             if !enemy.alive {
                 enemy.anim_timer += dt;
+                enemy.last_move_vel = [0.0; 3];
+                enemy.attack_anim_timer = 0.0;
+                enemy.attack_anim_elapsed = 0.0;
                 if enemy.corpse_solid_timer > 0.0 {
                     enemy.corpse_solid_timer = (enemy.corpse_solid_timer - dt).max(0.0);
                 }
@@ -21045,6 +21148,11 @@ impl LevelGameplay {
                 enemy.attack_cooldown = (enemy.attack_cooldown - dt).max(0.0);
             }
             enemy.attack_anim_timer = (enemy.attack_anim_timer - dt).max(0.0);
+            if enemy.attack_anim_timer > 0.0 {
+                enemy.attack_anim_elapsed += dt;
+            } else {
+                enemy.attack_anim_elapsed = 0.0;
+            }
             enemy.nav_repath_timer = (enemy.nav_repath_timer - dt).max(0.0);
             enemy.ai_think_timer -= dt;
             let ai_think_tick = if enemy.ai_think_timer <= 0.0 {
@@ -21063,6 +21171,7 @@ impl LevelGameplay {
             }
             enemy.idle_sound_timer -= dt;
             enemy.anim_timer += dt;
+            enemy.legs_anim_timer += dt;
 
             // Validate active infighting target; clear if dead.
             if let Some(tidx) = enemy.infight_target {
@@ -21986,9 +22095,17 @@ impl LevelGameplay {
                         };
                         enemy.attack_windup_pending = true;
                         enemy.attack_windup_timer = windup;
-                        enemy.attack_anim_timer = windup + 0.45;
-                        enemy.anim_state = EnemyAnimState::Attack;
-                        enemy.anim_timer = 0.0;
+                        if is_q3_bot_style {
+                            // Q3 bots decouple lower-body locomotion from upper-body `TORSO_ATTACK` (`0.40s` clip)
+                            // so firing never resets `legs_anim_timer` or freezes running legs!
+                            enemy.attack_anim_timer = windup + 0.40;
+                            enemy.attack_anim_elapsed = 0.0;
+                        } else {
+                            enemy.attack_anim_timer = windup + 0.45;
+                            enemy.attack_anim_elapsed = 0.0;
+                            enemy.anim_state = EnemyAnimState::Attack;
+                            enemy.anim_timer = 0.0;
+                        }
                         // Authentic Q2 pre-locked `self->pos1` railgun aim (`gladiator`, `makron`, `arachnid`)!
                         if matches!(
                             enemy.classname.as_str(),
@@ -22033,7 +22150,13 @@ impl LevelGameplay {
                 let still_in_range = dist <= attack_range + 48.0;
                 if can_attack_target && still_in_range && los.fraction >= 0.995 {
                     let sounds = monster_sounds(enemy_family, &enemy.classname);
-                    enemy.attack_anim_timer = enemy.attack_anim_timer.max(0.40);
+                    if is_q3_bot_style {
+                        // Start fresh `TORSO_ATTACK` (6 frames @ 15fps = 0.40s) right on discharge!
+                        enemy.attack_anim_timer = 0.40;
+                        enemy.attack_anim_elapsed = 0.0;
+                    } else {
+                        enemy.attack_anim_timer = enemy.attack_anim_timer.max(0.40);
+                    }
                     enemy.attack_counter = enemy.attack_counter.wrapping_add(1);
 
                     // Authentic Q1 Grunt (`soldier.qc:187`): aim slightly behind moving player (`- vel * 0.2`),
@@ -24275,7 +24398,38 @@ impl LevelGameplay {
                                 enemy.bot_ammo[p.index()] =
                                     (enemy.bot_ammo[p.index()] - sp.ammo_cost).max(0);
                             }
-                            enemy.attack_cooldown = (sp.cooldown * 1.15 * cd_scale).max(0.12);
+                            let is_horde_pack = self.match_rules == MatchRuleKind::Horde;
+                            let horde_cd_mult = if is_horde_pack {
+                                match self.skill {
+                                    0 => 2.15,
+                                    1 => 1.75,
+                                    2 => 1.45,
+                                    _ => 1.25,
+                                }
+                            } else {
+                                1.15
+                            };
+                            enemy.attack_cooldown = (sp.cooldown * horde_cd_mult * cd_scale)
+                                .max(if is_horde_pack { 0.22 } else { 0.12 });
+                            // Authentic Q3 `BotAimAtEnemy` (`ai_dmq3.c`) skill-scaled aim inaccuracy + moving-target
+                            // tracking lag so strafing/dodging works and bots never have 100% aimbot precision!
+                            let base_aim_err = match self.skill {
+                                0 => 0.155,
+                                1 => 0.115,
+                                2 => 0.080,
+                                _ => 0.048,
+                            };
+                            let target_vel = if target_enemy_idx.is_none() {
+                                player.velocity
+                            } else {
+                                [0.0; 3]
+                            };
+                            let target_speed_xy = (target_vel[0] * target_vel[0]
+                                + target_vel[1] * target_vel[1])
+                                .sqrt();
+                            let motion_lag = (target_speed_xy / 320.0).clamp(0.0, 1.25) * 0.045;
+                            let aim_err = (base_aim_err + motion_lag)
+                                * if is_horde_pack { 1.25 } else { 1.0 };
                             let bot_fire_sound = match enemy_family {
                                 GameFamily::Q3 => sp.fire_sound,
                                 GameFamily::Q2 => {
@@ -24338,17 +24492,43 @@ impl LevelGameplay {
                                     && (dist < proj.splash_radius * 0.85
                                         || wall_clearance < proj.splash_radius * 0.85)
                                 {
-                                    record_direct_hit(
-                                        if self.mode == "tdm" || self.mode == "ctf" {
-                                            5
-                                        } else {
-                                            7
-                                        },
-                                    );
+                                    // Point-blank fallback fires a jittered machinegun round instead of guaranteed hit!
+                                    let sx = rand_signed() * (0.035 + aim_err);
+                                    let sy = rand_signed() * (0.035 + aim_err);
+                                    let raw = [
+                                        dir[0] + right[0] * sx + up[0] * sy,
+                                        dir[1] + right[1] * sx + up[1] * sy,
+                                        dir[2] + right[2] * sx + up[2] * sy,
+                                    ];
+                                    let rl = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2])
+                                        .sqrt()
+                                        .max(1e-6);
+                                    let pdir = [raw[0] / rl, raw[1] / rl, raw[2] / rl];
+                                    let far = [
+                                        eye_start[0] + pdir[0] * 1024.0,
+                                        eye_start[1] + pdir[1] * 1024.0,
+                                        eye_start[2] + pdir[2] * 1024.0,
+                                    ];
+                                    let wall_d =
+                                        1024.0 * collider.trace_ray(eye_start, far).fraction;
+                                    if let Some(pd) =
+                                        ray_aabb_distance(eye_start, pdir, target_mn, target_mx)
+                                    {
+                                        if pd <= wall_d {
+                                            record_direct_hit(
+                                                if self.mode == "tdm" || self.mode == "ctf" {
+                                                    5
+                                                } else {
+                                                    7
+                                                },
+                                            );
+                                        }
+                                    }
                                 } else {
-                                    // Authentic Q3 `BotAimAtEnemy`: linear projectile lead + ground-splash feet aiming (`> 100u`)!
+                                    // Authentic Q3 `BotAimAtEnemy`: linear projectile lead + skill-scaled aim jitter!
                                     let lead_t = if self.skill >= 1 && proj.speed > 0.0 {
-                                        (dist / proj.speed).min(0.85)
+                                        (dist / proj.speed).min(0.70)
+                                            * if self.skill >= 2 { 0.85 } else { 0.55 }
                                     } else {
                                         0.0
                                     };
@@ -24360,11 +24540,6 @@ impl LevelGameplay {
                                     } else {
                                         0.0
                                     };
-                                    let target_vel = if target_enemy_idx.is_none() {
-                                        player.velocity
-                                    } else {
-                                        [0.0; 3]
-                                    };
                                     let laim = [
                                         target_eye[0] + target_vel[0] * lead_t - muzzle[0],
                                         target_eye[1] + target_vel[1] * lead_t - muzzle[1],
@@ -24375,7 +24550,19 @@ impl LevelGameplay {
                                         (laim[0] * laim[0] + laim[1] * laim[1] + laim[2] * laim[2])
                                             .sqrt()
                                             .max(1e-6);
-                                    let ldir = [laim[0] / ll, laim[1] / ll, laim[2] / ll];
+                                    let pj = aim_err * 0.70;
+                                    let px = rand_signed() * pj;
+                                    let py = rand_signed() * pj * 0.65;
+                                    let jdir = [
+                                        laim[0] / ll + right[0] * px + up[0] * py,
+                                        laim[1] / ll + right[1] * px + up[1] * py,
+                                        laim[2] / ll + right[2] * px + up[2] * py,
+                                    ];
+                                    let jl =
+                                        (jdir[0] * jdir[0] + jdir[1] * jdir[1] + jdir[2] * jdir[2])
+                                            .sqrt()
+                                            .max(1e-6);
+                                    let ldir = [jdir[0] / jl, jdir[1] / jl, jdir[2] / jl];
                                     let vel = if proj.bounces {
                                         let bz = ldir[2] + 0.2;
                                         let bl = (ldir[0] * ldir[0] + ldir[1] * ldir[1] + bz * bz)
@@ -24424,10 +24611,46 @@ impl LevelGameplay {
                                     record_direct_hit(50);
                                 }
                             } else if sp.name == "RAILGUN" || sp.name == "LIGHTNING GUN" {
-                                record_direct_hit(sp.damage);
+                                // Skill-scaled raycast instead of 100% guaranteed aimbot!
+                                let beam_range = if sp.name == "LIGHTNING GUN" {
+                                    768.0
+                                } else {
+                                    4096.0
+                                };
+                                let sx = rand_signed() * aim_err;
+                                let sy = rand_signed() * aim_err * 0.75;
+                                let raw = [
+                                    dir[0] + right[0] * sx + up[0] * sy,
+                                    dir[1] + right[1] * sx + up[1] * sy,
+                                    dir[2] + right[2] * sx + up[2] * sy,
+                                ];
+                                let rl = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2])
+                                    .sqrt()
+                                    .max(1e-6);
+                                let bdir = [raw[0] / rl, raw[1] / rl, raw[2] / rl];
+                                let far = [
+                                    eye_start[0] + bdir[0] * beam_range,
+                                    eye_start[1] + bdir[1] * beam_range,
+                                    eye_start[2] + bdir[2] * beam_range,
+                                ];
+                                let w_tr = collider.trace_ray(eye_start, far);
+                                let wall_d = beam_range * w_tr.fraction;
+                                let mut beam_end = w_tr.endpos;
+                                if let Some(pd) =
+                                    ray_aabb_distance(eye_start, bdir, target_mn, target_mx)
+                                {
+                                    if pd <= wall_d {
+                                        record_direct_hit(sp.damage);
+                                        beam_end = [
+                                            eye_start[0] + bdir[0] * pd,
+                                            eye_start[1] + bdir[1] * pd,
+                                            eye_start[2] + bdir[2] * pd,
+                                        ];
+                                    }
+                                }
                                 new_beams.push(BeamEffect {
                                     start: muzzle,
-                                    end: target_eye,
+                                    end: beam_end,
                                     color: if sp.name == "RAILGUN" {
                                         [0.25, 0.85, 1.0]
                                     } else {
@@ -24439,12 +24662,16 @@ impl LevelGameplay {
                                 });
                             } else {
                                 let pellets = if sp.name == "SHOTGUN" { 11 } else { 1 };
-                                let spr = if sp.name == "SHOTGUN" { 0.085 } else { 0.03 };
+                                let weapon_spr = if sp.name == "SHOTGUN" { 0.085 } else { 0.03 };
+                                let spr = weapon_spr + aim_err;
                                 let mg_dmg = if self.mode == "tdm" || self.mode == "ctf" {
                                     5
                                 } else {
                                     7
                                 };
+                                // Base per-shot aim offset (so shotgun/MG bots can miss wide rather than centering every cone perfectly).
+                                let aim_ox = rand_signed() * aim_err;
+                                let aim_oy = rand_signed() * aim_err * 0.75;
                                 new_lights.push(TransientLight {
                                     origin: muzzle,
                                     color: [1.0, 0.82, 0.38],
@@ -24453,8 +24680,8 @@ impl LevelGameplay {
                                     duration: 0.05,
                                 });
                                 for p_i in 0..pellets {
-                                    let sx = rand_signed() * spr;
-                                    let sy = rand_signed() * spr;
+                                    let sx = aim_ox + rand_signed() * weapon_spr.min(spr);
+                                    let sy = aim_oy + rand_signed() * weapon_spr.min(spr);
                                     let raw = [
                                         dir[0] + right[0] * sx + up[0] * sy,
                                         dir[1] + right[1] * sx + up[1] * sy,
@@ -24708,6 +24935,23 @@ impl LevelGameplay {
                         }
                     }
                 }
+            }
+
+            // Estimate smoothed world velocity from actual frame displacement for Q3 lower-body pose & lean.
+            if dt > 1e-5 {
+                let inv_dt = 1.0 / dt;
+                let inst_vx = (enemy.origin[0] - enemy.prev_origin[0]) * inv_dt;
+                let inst_vy = (enemy.origin[1] - enemy.prev_origin[1]) * inv_dt;
+                let inst_vz = if enemy.grounded {
+                    (enemy.origin[2] - enemy.prev_origin[2]) * inv_dt
+                } else {
+                    enemy.velocity[2]
+                };
+                enemy.last_move_vel = [
+                    enemy.last_move_vel[0] * 0.45 + inst_vx * 0.55,
+                    enemy.last_move_vel[1] * 0.45 + inst_vy * 0.55,
+                    inst_vz,
+                ];
             }
 
             // Update animation state based on active timers/movement.
@@ -25653,38 +25897,40 @@ impl LevelGameplay {
         anchor: [f32; 3],
         collider: Option<&WorldCollider>,
     ) -> Vec<[f32; 3]> {
-        let mut raw: Vec<[f32; 3]> = Vec::new();
-        let mut push_unique = |pt: [f32; 3]| {
-            let duplicate = raw.iter().any(|e| {
+        // Track priority (`0` = authored Horde / DM / harvested monster spawns; `1` = pickup fallbacks)
+        // so genuine arena spawn pads always outrank clustered pickup rows!
+        let mut raw: Vec<([f32; 3], u8)> = Vec::new();
+        let mut push_unique = |pt: [f32; 3], prio: u8| {
+            let duplicate = raw.iter().any(|(e, _)| {
                 let dx = e[0] - pt[0];
                 let dy = e[1] - pt[1];
                 let dz = e[2] - pt[2];
-                dx * dx + dy * dy + dz * dz < 48.0 * 48.0
+                dx * dx + dy * dy + dz * dz < 64.0 * 64.0
             });
             if !duplicate {
-                raw.push(pt);
+                raw.push((pt, prio));
             }
         };
         // Authored Horde spawn nodes sit on the floor (`horde.qc:439` adds `+24z` on spawn!).
         for &pt in &self.horde_authored_spawns {
-            push_unique([pt[0], pt[1], pt[2] + 24.0]);
+            push_unique([pt[0], pt[1], pt[2] + 24.0], 0);
         }
-        // Always include DM spawns, harvested monster origins, and floor-lifted pickup spots as
-        // fallback candidates so wide Boss monsters (`±32u`) can always find open floor space!
+        // Real DM spawns & harvested monster positions are naturally spread around the arena.
         for &(sp, _) in &self.dm_spawns {
-            push_unique(sp);
+            push_unique(sp, 0);
         }
         for &pt in &self.horde_spawn_points {
-            push_unique(pt);
+            push_unique(pt, 0);
         }
+        // Floor-lifted pickup spots as fallback candidates so wide Bosses (`±32u`) always find room.
         for p in &self.pickups {
-            push_unique([p.origin[0], p.origin[1], p.origin[2] + 24.0]);
+            push_unique([p.origin[0], p.origin[1], p.origin[2] + 24.0], 1);
         }
 
         // Quick pre-filter: discard points in lava/slime/sky when a collider is present.
-        let valid: Vec<[f32; 3]> = raw
+        let valid: Vec<([f32; 3], u8)> = raw
             .into_iter()
-            .filter(|&pt| {
+            .filter(|&(pt, _)| {
                 if let Some(col) = collider {
                     if col.point_is_sky(pt) {
                         return false;
@@ -25698,36 +25944,75 @@ impl LevelGameplay {
             .collect();
 
         if !valid.is_empty() {
-            // Order ALL candidates by proximity tier around `anchor`:
-            // Tier 1 (`180..950u`, same floor band) -> Tier 2 (`150..1650u`) -> Tier 3 (`>= 96u`) -> rest.
-            // Keeping all tiers in the list lets `resolve_valid_monster_spawn` try nearby spots first
-            // while still falling back to wider rooms for `±32u` Bosses (Shambler/Ogre/Tank)!
             let dist_sq = |pt: [f32; 3]| -> f32 {
                 let dx = pt[0] - anchor[0];
                 let dy = pt[1] - anchor[1];
                 let dz = pt[2] - anchor[2];
                 dx * dx + dy * dy + dz * dz
             };
-            let tier_of = |pt: [f32; 3]| -> u8 {
+            let tier_of = |pt: [f32; 3], prio: u8| -> u8 {
                 let d2 = dist_sq(pt);
                 let dz = (pt[2] - anchor[2]).abs();
-                if (180.0 * 180.0..=950.0 * 950.0).contains(&d2) && dz <= 192.0 {
+                let base = if (240.0 * 240.0..=1250.0 * 1250.0).contains(&d2) && dz <= 256.0 {
                     0
-                } else if (150.0 * 150.0..=1650.0 * 1650.0).contains(&d2) {
+                } else if (180.0 * 180.0..=1800.0 * 1800.0).contains(&d2) {
                     1
-                } else if d2 >= 96.0 * 96.0 {
+                } else if d2 >= 120.0 * 120.0 {
                     2
                 } else {
                     3
-                }
+                };
+                base + prio * 2
             };
-            let mut ordered = valid;
-            ordered.sort_by(|a, b| {
-                tier_of(*a)
-                    .cmp(&tier_of(*b))
+            // Sort by tier first, then order within tiers using greedy farthest-point spatial
+            // spread so consecutive indices in the returned list are distributed around the ENTIRE
+            // arena instead of clumping 5 enemies in the exact same room!
+            let mut pool = valid;
+            pool.sort_by(|(a, pa), (b, pb)| {
+                tier_of(*a, *pa)
+                    .cmp(&tier_of(*b, *pb))
                     .then_with(|| dist_sq(*a).total_cmp(&dist_sq(*b)))
             });
-            return ordered;
+            let mut spread: Vec<[f32; 3]> = Vec::with_capacity(pool.len());
+            let mut remaining: Vec<([f32; 3], u8)> = pool;
+            // Seed with a rotated first point from the best tier so consecutive waves vary too.
+            let best_tier = tier_of(remaining[0].0, remaining[0].1);
+            let best_tier_len = remaining
+                .iter()
+                .take_while(|&&(p, pr)| tier_of(p, pr) == best_tier)
+                .count()
+                .max(1);
+            let seed_idx = (self.horde_wave as usize) % best_tier_len;
+            spread.push(remaining.remove(seed_idx).0);
+            while !remaining.is_empty() {
+                let cur_tier = tier_of(remaining[0].0, remaining[0].1);
+                let tier_end = remaining
+                    .iter()
+                    .take_while(|&&(p, pr)| tier_of(p, pr) == cur_tier)
+                    .count()
+                    .max(1);
+                // Pick the point inside `0..tier_end` with MAXIMUM minimum squared distance to
+                // already-selected points in `spread`!
+                let mut best_i = 0usize;
+                let mut best_min_d2 = -1.0f32;
+                for (i, &(cand, _)) in remaining[..tier_end].iter().enumerate() {
+                    let min_d2 = spread
+                        .iter()
+                        .map(|s| {
+                            let dx = cand[0] - s[0];
+                            let dy = cand[1] - s[1];
+                            let dz = cand[2] - s[2];
+                            dx * dx + dy * dy + dz * dz
+                        })
+                        .fold(f32::INFINITY, f32::min);
+                    if min_d2 > best_min_d2 {
+                        best_min_d2 = min_d2;
+                        best_i = i;
+                    }
+                }
+                spread.push(remaining.remove(best_i).0);
+            }
+            return spread;
         }
 
         // Last-resort synthetic arena ring for empty test maps with zero entities.
@@ -25986,25 +26271,49 @@ impl LevelGameplay {
             let mut can_move = false;
             for dir_idx in 0..8usize {
                 let ang = (dir_idx as f32) * std::f32::consts::FRAC_PI_4;
-                let dst = [
-                    e.origin[0] + ang.cos() * 20.0,
-                    e.origin[1] + ang.sin() * 20.0,
-                    e.origin[2],
-                ];
+                let dx = ang.cos() * 12.0;
+                let dy = ang.sin() * 12.0;
+                let dst = [e.origin[0] + dx, e.origin[1] + dy, e.origin[2]];
                 let tr = collider.trace_box(e.origin, dst, e.mins, e.maxs);
                 if !tr.allsolid
                     && !tr.startsolid
                     && tr.fraction >= 0.75
-                    && (e.flying || enemy_check_bottom(collider, tr.endpos, e.mins, e.maxs))
+                    && (e.flying
+                        || !e.grounded
+                        || enemy_check_bottom(collider, tr.endpos, e.mins, e.maxs))
                 {
                     can_move = true;
                     break;
                 }
+                // Also allow stepping up stairs/slopes (`+18u`), matching real monster locomotion!
+                if !e.flying {
+                    let up = [e.origin[0], e.origin[1], e.origin[2] + 18.0];
+                    let up_tr = collider.trace_box(e.origin, up, e.mins, e.maxs);
+                    if !up_tr.allsolid && !up_tr.startsolid {
+                        let fwd = [up_tr.endpos[0] + dx, up_tr.endpos[1] + dy, up_tr.endpos[2]];
+                        let f_tr = collider.trace_box(up_tr.endpos, fwd, e.mins, e.maxs);
+                        if !f_tr.allsolid && !f_tr.startsolid && f_tr.fraction >= 0.75 {
+                            let dn = [f_tr.endpos[0], f_tr.endpos[1], f_tr.endpos[2] - 20.0];
+                            let d_tr = collider.trace_box(f_tr.endpos, dn, e.mins, e.maxs);
+                            if !d_tr.allsolid
+                                && enemy_check_bottom(
+                                    collider,
+                                    [d_tr.endpos[0], d_tr.endpos[1], d_tr.endpos[2] + 0.125],
+                                    e.mins,
+                                    e.maxs,
+                                )
+                            {
+                                can_move = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             if !can_move {
                 issues.push(format!(
-                    "enemy[{idx}] {} at {:?} has zero clear horizontal escape directions",
-                    e.classname, e.origin
+                    "enemy[{idx}] {} at {:?} (grounded={} vel={:?}) has zero clear horizontal escape directions",
+                    e.classname, e.origin, e.grounded, e.velocity
                 ));
             }
         }
@@ -26038,19 +26347,59 @@ impl LevelGameplay {
         let resolved_origin = if let Some(col) = collider {
             let solid_movers = self.solid_mover_aabbs();
             let mut found = None;
-            for attempt in 0..points.len() {
-                let cand = points[(start_idx + attempt) % points.len()];
-                if let Some(pos) = self.resolve_valid_monster_spawn(
-                    cand,
-                    enemy.mins,
-                    enemy.maxs,
-                    enemy.flying,
-                    player_origin,
-                    &solid_movers,
-                    col,
-                    None,
-                ) {
-                    found = Some(pos);
+            // Multi-pass spatial separation so wave squads spread across distinct corners/rooms
+            // of the arena instead of clumping at the same spawn point!
+            for (min_enemy_sep, min_player_sep) in
+                [(200.0f32, 220.0f32), (110.0, 140.0), (0.0, 0.0)]
+            {
+                let min_e_sq = min_enemy_sep * min_enemy_sep;
+                let min_p_sq = min_player_sep * min_player_sep;
+                for attempt in 0..points.len() {
+                    let cand = points[(start_idx + attempt) % points.len()];
+                    if min_p_sq > 0.0 {
+                        let pdx = cand[0] - player_origin[0];
+                        let pdy = cand[1] - player_origin[1];
+                        if pdx * pdx + pdy * pdy < min_p_sq {
+                            continue;
+                        }
+                    }
+                    if min_e_sq > 0.0
+                        && self.enemies.iter().any(|other| {
+                            other.alive
+                                && !other.dormant
+                                && (cand[0] - other.origin[0]).powi(2)
+                                    + (cand[1] - other.origin[1]).powi(2)
+                                    < min_e_sq
+                        })
+                    {
+                        continue;
+                    }
+                    if let Some(pos) = self.resolve_valid_monster_spawn(
+                        cand,
+                        enemy.mins,
+                        enemy.maxs,
+                        enemy.flying,
+                        player_origin,
+                        &solid_movers,
+                        col,
+                        None,
+                    ) {
+                        if min_e_sq > 0.0
+                            && self.enemies.iter().any(|other| {
+                                other.alive
+                                    && !other.dormant
+                                    && (pos[0] - other.origin[0]).powi(2)
+                                        + (pos[1] - other.origin[1]).powi(2)
+                                        < min_e_sq
+                            })
+                        {
+                            continue;
+                        }
+                        found = Some(pos);
+                        break;
+                    }
+                }
+                if found.is_some() {
                     break;
                 }
             }
@@ -26070,6 +26419,7 @@ impl LevelGameplay {
         };
 
         enemy.origin = resolved_origin;
+        enemy.prev_origin = resolved_origin;
         enemy.grounded = !enemy.flying;
         enemy.actor_slot = 10 + self.enemies.len();
         // Horde enemies must NOT be infinite-respawn DM bots so clearing a wave advances cleanly!
@@ -26077,6 +26427,8 @@ impl LevelGameplay {
         enemy.alerted = true;
         enemy.ambush = false;
         enemy.anim_state = EnemyAnimState::Run;
+        // Staggered spawn reaction grace so a freshly teleported Horde squad doesn't open fire in unison on frame 0!
+        enemy.attack_cooldown = 0.85 + 0.30 * ((start_idx % 4) as f32);
         let rules = self.title_preset.rules;
         Self::apply_enemy_edition_rules(
             &mut enemy,
@@ -29599,6 +29951,7 @@ fn classify_enemy(
             attack_style: style,
             attack_cooldown: 0.9,
             attack_anim_timer: 0.0,
+            attack_anim_elapsed: 0.0,
             attack_counter: 0,
             ai_think_timer: (origin[0].abs() * 0.001 + origin[1].abs() * 0.0007) % 0.1,
             attack_windup_timer: 0.0,
@@ -29629,6 +29982,8 @@ fn classify_enemy(
             spawnflags,
             anim_state: EnemyAnimState::Stand,
             anim_timer: 0.0,
+            legs_anim_timer: 0.0,
+            last_move_vel: [0.0; 3],
             alerted: false,
             strafe_dir: 1.0,
             move_yaw: yaw,

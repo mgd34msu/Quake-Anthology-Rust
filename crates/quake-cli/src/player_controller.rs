@@ -220,15 +220,15 @@ impl MoveVariant {
         }
     }
 
-    /// Authentic simulation tick dt per variant:
+    /// Authentic player movement (`Pmove`) simulation tick dt per variant:
     /// - `NetQuake` / `QuakeWorld`: `72 Hz` (`1/72 s`)
-    /// - `Q2Classic`: `10 Hz` (`0.1 s`)
+    /// - `Q2Classic`: `90 Hz` (`1/90 s`, matching `qsrc/quake-2/client/cl_main.c:1439` `cl_maxfps "90"` client `Pmove`, while `Weapon_Generic` runs independently at `10 Hz`)
     /// - `Q2Rerelease` / `Q2N64`: `40 Hz` (`0.025 s`)
     /// - `Q3Arena`: `125 Hz` (`0.008 s`)
     pub fn tick_dt(self) -> f32 {
         match self {
             Self::NetQuake | Self::QuakeWorld => 1.0 / 72.0,
-            Self::Q2Classic => 1.0 / 10.0,
+            Self::Q2Classic => 1.0 / 90.0,
             Self::Q2Rerelease | Self::Q2N64 => 1.0 / 40.0,
             Self::Q3Arena => 1.0 / 125.0,
         }
@@ -1551,15 +1551,15 @@ impl PlayerController {
         }
     }
 
-    /// Authentic fixed simulation timestep for this controller's active [`MoveVariant`]:
-    /// Q1/QW = 72 Hz, Q2 Classic = 10 Hz (`0.1s`), Q2 Rerelease / N64 = 40 Hz (`0.025s`), Q3 = 125 Hz.
+    /// Authentic fixed player movement timestep for this controller's active [`MoveVariant`]:
+    /// Q1/QW = 72 Hz, Q2 Classic = 90 Hz (`cl_maxfps 90`), Q2 Rerelease / N64 = 40 Hz (`0.025s`), Q3 = 125 Hz.
     pub fn active_tick_dt(&self) -> f32 {
         Self::authentic_tick_dt(self.move_variant)
     }
 
-    /// Authentic fixed simulation timestep per [`MoveVariant`]:
+    /// Authentic fixed player movement timestep per [`MoveVariant`]:
     /// - `NetQuake` / `QuakeWorld`: `72 Hz` (`1/72 s`)
-    /// - `Q2Classic`: `10 Hz` (`0.1 s`)
+    /// - `Q2Classic`: `90 Hz` (`1/90 s`, `cl_maxfps 90`)
     /// - `Q2Rerelease` / `Q2N64`: `40 Hz` (`0.025 s`)
     /// - `Q3Arena`: `125 Hz` (`0.008 s`)
     pub fn authentic_tick_dt(variant: MoveVariant) -> f32 {
@@ -3653,7 +3653,7 @@ mod tests {
         let q2_cl = PlayerController::with_variant(MoveVariant::Q2Classic, [0.0, 0.0, 24.0], 0.0);
         let q2_rr = PlayerController::with_variant(MoveVariant::Q2Rerelease, [0.0, 0.0, 24.0], 0.0);
         let mut q2_64 = PlayerController::with_variant(MoveVariant::Q2N64, [0.0, 0.0, 24.0], 0.0);
-        assert!((q2_cl.active_tick_dt() - 0.1).abs() < 1e-6);
+        assert!((q2_cl.active_tick_dt() - (1.0 / 90.0)).abs() < 1e-6);
         assert!((q2_rr.active_tick_dt() - 0.025).abs() < 1e-6);
         assert!((q2_64.active_tick_dt() - 0.025).abs() < 1e-6);
         assert!((q2_cl.spec.weapon_switch_duration - 0.60).abs() < 1e-6);
