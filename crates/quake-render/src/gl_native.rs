@@ -1094,6 +1094,31 @@ impl GlDevice for NativeGlDevice {
         };
     }
 
+    fn tex_sub_image2d_rect_data(
+        &mut self,
+        _texture: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+        pixels_u8: Option<&[u8]>,
+        pixels_f32: Option<&[f32]>,
+    ) {
+        let ptr = if let Some(bytes) = pixels_u8 {
+            bytes.as_ptr() as *const c_void
+        } else if let Some(floats) = pixels_f32 {
+            floats.as_ptr() as *const c_void
+        } else {
+            return;
+        };
+        unsafe {
+            (self.gl_tex_sub_image2d)(0xde1, level, x, y, width, height, format, data_type, ptr)
+        };
+    }
+
     fn copy_tex_image2d(
         &mut self,
         _texture: u32,

@@ -967,6 +967,19 @@ impl WireEncoder {
                         ("height", WireValue::Number(level.height as f64)),
                         ("pixels", WireValue::U8(level.pixels.clone())),
                     ]),
+                    ImageContentLevel::PixelsSubRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                        pixels,
+                    } => WireValue::record(vec![
+                        ("x", WireValue::Number(*x as f64)),
+                        ("y", WireValue::Number(*y as f64)),
+                        ("width", WireValue::Number(*width as f64)),
+                        ("height", WireValue::Number(*height as f64)),
+                        ("pixels", WireValue::U8(pixels.clone())),
+                    ]),
                     ImageContentLevel::Depth(level) => WireValue::record(vec![
                         ("width", WireValue::Number(level.width as f64)),
                         ("height", WireValue::Number(level.height as f64)),
@@ -2030,9 +2043,34 @@ impl WireDecoder {
             WireValue::Text(kind) if kind == "update-image" => {
                 let image = self.image(field(p, "image")?)?;
                 let level = wire_integer(field(p, "level")?)? as usize;
-                let content = match self.level(field(p, "content")?)? {
-                    DecodedLevel::Pixels(pixels) => ImageContentLevel::Pixels(pixels),
-                    DecodedLevel::Depth(depth) => ImageContentLevel::Depth(depth),
+                let content_val = field(p, "content")?;
+                let content = if let Ok(rec) = wire_record(content_val) {
+                    if let (Ok(xv), Ok(yv)) = (field(rec, "x"), field(rec, "y")) {
+                        let x = wire_integer(xv)? as usize;
+                        let y = wire_integer(yv)? as usize;
+                        let width = wire_integer(field(rec, "width")?)? as usize;
+                        let height = wire_integer(field(rec, "height")?)? as usize;
+                        let WireValue::U8(pixels) = field(rec, "pixels")? else {
+                            return Err(err("Invalid sub-rect pixel payload"));
+                        };
+                        ImageContentLevel::PixelsSubRect {
+                            x,
+                            y,
+                            width,
+                            height,
+                            pixels: pixels.clone(),
+                        }
+                    } else {
+                        match self.level(content_val)? {
+                            DecodedLevel::Pixels(pixels) => ImageContentLevel::Pixels(pixels),
+                            DecodedLevel::Depth(depth) => ImageContentLevel::Depth(depth),
+                        }
+                    }
+                } else {
+                    match self.level(content_val)? {
+                        DecodedLevel::Pixels(pixels) => ImageContentLevel::Pixels(pixels),
+                        DecodedLevel::Depth(depth) => ImageContentLevel::Depth(depth),
+                    }
                 };
                 Ok(ImageResourceOperation::UpdateImage {
                     image,

@@ -489,7 +489,7 @@ pub struct PreparedWorldView {
     pub stencil_clear: bool,
 }
 
-const LEGACY_LIGHTMAP_ATLAS_SIZE: usize = 512;
+const LEGACY_LIGHTMAP_ATLAS_SIZE: usize = 1024;
 
 /// Shared 512x512 lightmap atlas page for Q1 & Q2 faces (GLQuake / Quake II
 /// shelf-packed atlas). Reduces tens of thousands of per-face lightmap
@@ -503,10 +503,42 @@ struct LightmapAtlasPage {
     cursor_x: usize,
     cursor_y: usize,
     row_height: usize,
-    dirty: bool,
+    image_dirty_rect: Option<(usize, usize, usize, usize)>,
+    direct_dirty_rect: Option<(usize, usize, usize, usize)>,
 }
 
 impl LightmapAtlasPage {
+    fn mark_dirty_rect(
+        rect: &mut Option<(usize, usize, usize, usize)>,
+        rx: usize,
+        ry: usize,
+        w: usize,
+        h: usize,
+    ) {
+        let x0 = rx.saturating_sub(1);
+        let y0 = ry.saturating_sub(1);
+        let x1 = (rx + w + 1).min(LEGACY_LIGHTMAP_ATLAS_SIZE);
+        let y1 = (ry + h + 1).min(LEGACY_LIGHTMAP_ATLAS_SIZE);
+        *rect = Some(match *rect {
+            Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
+            None => (x0, y0, x1, y1),
+        });
+    }
+
+    fn extract_sub_rect(src: &[u8], x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let stride = LEGACY_LIGHTMAP_ATLAS_SIZE * 4;
+        let row_bytes = w * 4;
+        let mut out = vec![0u8; row_bytes * h];
+        for row in 0..h {
+            let src_off = (y0 + row) * stride + x0 * 4;
+            let dst_off = row * row_bytes;
+            out[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+        }
+        out
+    }
+
     fn new(loader: &crate::textures::SceneTextureLoader, page_index: usize) -> Self {
         let size = LEGACY_LIGHTMAP_ATLAS_SIZE;
         let allocate = |suffix: &str| {
@@ -548,7 +580,8 @@ impl LightmapAtlasPage {
             cursor_x: 0,
             cursor_y: 0,
             row_height: 0,
-            dirty: false,
+            image_dirty_rect: None,
+            direct_dirty_rect: None,
         }
     }
 
@@ -837,35 +870,47 @@ impl WorldScene {
         let mut count = 0usize;
         {
             let mut pages = self.lightmap_atlas.borrow_mut();
-            let size = LEGACY_LIGHTMAP_ATLAS_SIZE;
             for page in pages.iter_mut() {
-                if !page.dirty {
-                    continue;
+                if let Some((x0, y0, x1, y1)) = page.image_dirty_rect.take() {
+                    if let Some(image) = images.image_at(page.image.ordinal as u64) {
+                        let pixels =
+                            LightmapAtlasPage::extract_sub_rect(&page.image_pixels, x0, y0, x1, y1);
+                        images.update(
+                            &image,
+                            0,
+                            crate::resources::ImageContentLevel::PixelsSubRect {
+                                x: x0,
+                                y: y0,
+                                width: x1 - x0,
+                                height: y1 - y0,
+                                pixels,
+                            },
+                        )?;
+                        count += 1;
+                    }
                 }
-                page.dirty = false;
-                if let Some(image) = images.image_at(page.image.ordinal as u64) {
-                    images.update(
-                        &image,
-                        0,
-                        crate::resources::ImageContentLevel::Pixels(ImageLevel {
-                            width: size,
-                            height: size,
-                            pixels: page.image_pixels.clone(),
-                        }),
-                    )?;
-                    count += 1;
-                }
-                if let Some(image) = images.image_at(page.direct.ordinal as u64) {
-                    images.update(
-                        &image,
-                        0,
-                        crate::resources::ImageContentLevel::Pixels(ImageLevel {
-                            width: size,
-                            height: size,
-                            pixels: page.direct_pixels.clone(),
-                        }),
-                    )?;
-                    count += 1;
+                if let Some((x0, y0, x1, y1)) = page.direct_dirty_rect.take() {
+                    if let Some(image) = images.image_at(page.direct.ordinal as u64) {
+                        let pixels = LightmapAtlasPage::extract_sub_rect(
+                            &page.direct_pixels,
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                        );
+                        images.update(
+                            &image,
+                            0,
+                            crate::resources::ImageContentLevel::PixelsSubRect {
+                                x: x0,
+                                y: y0,
+                                width: x1 - x0,
+                                height: y1 - y0,
+                                pixels,
+                            },
+                        )?;
+                        count += 1;
+                    }
                 }
             }
         }
@@ -1488,18 +1533,10 @@ impl WorldScene {
             WorldSurfaceKind::Q3 { shader, .. } => shader.is_none(),
         });
         if any_shaderless {
-            let rank: HashMap<usize, usize> = surfaces
-                .iter()
-                .enumerate()
-                .map(|(position, surface)| (surface.index, position))
-                .collect();
-            let batch_key = |surface: &WorldSurface| -> (u32, u32, u32) {
+            let batch_key = |surface: &WorldSurface| -> (u32, u32) {
                 match &surface.kind {
                     WorldSurfaceKind::Legacy {
-                        material,
-                        fullbright,
-                        lightmap,
-                        ..
+                        material, lightmap, ..
                     } => {
                         let tex = match material {
                             LegacyMaterial::Q1(q1) => q1.texture.ordinal,
@@ -1508,31 +1545,38 @@ impl WorldScene {
                             }
                         };
                         let lm = lightmap.as_ref().map_or(0, |lm| lm.direct.ordinal);
-                        let fb = fullbright.map_or(0, |img| img.ordinal);
-                        (lm, tex, fb)
+                        (lm, tex)
                     }
-                    WorldSurfaceKind::Q3 { compiled, .. } => (compiled.finished.sort as u32, 0, 0),
+                    WorldSurfaceKind::Q3 { compiled, .. } => (compiled.finished.sort as u32, 0),
                 }
             };
-            surfaces.sort_by(|a, b| {
-                let rank_a = Self::surface_order_rank(a, self);
-                let rank_b = Self::surface_order_rank(b, self);
-                let mut order = rank_a
-                    .partial_cmp(&rank_b)
-                    .unwrap_or(std::cmp::Ordering::Equal);
+            let mut keyed: Vec<(f64, (u32, u32), usize, &WorldSurface)> = surfaces
+                .into_iter()
+                .enumerate()
+                .map(|(position, surface)| {
+                    let order_rank = Self::surface_order_rank(surface, self);
+                    let bk = if input.single_pass_lightmaps && order_rank < 9.0 {
+                        batch_key(surface)
+                    } else {
+                        (0, 0)
+                    };
+                    (order_rank, bk, position, surface)
+                })
+                .collect();
+            keyed.sort_by(|a, b| {
+                let mut order = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
                 if order == std::cmp::Ordering::Equal {
-                    if rank_a == 9.0 {
-                        let index_a = rank.get(&a.index).copied().unwrap_or(0);
-                        let index_b = rank.get(&b.index).copied().unwrap_or(0);
-                        order = index_b.cmp(&index_a);
-                    } else if input.single_pass_lightmaps && rank_a < 9.0 {
-                        // Group opaque Q1/Q2 walls by (lightmap_atlas_page, diffuse_tex, fullbright)
-                        // so `merge_draw_operations` collapses hundreds of faces into ~20-40 draw calls.
-                        order = batch_key(a).cmp(&batch_key(b));
+                    if a.0 == 9.0 {
+                        order = b.2.cmp(&a.2);
+                    } else if input.single_pass_lightmaps && a.0 < 9.0 {
+                        // Group opaque Q1/Q2 walls by (lightmap_atlas_page, diffuse_tex) so
+                        // `merge_draw_operations` collapses thousands of faces into ~30-80 draw calls.
+                        order = a.1.cmp(&b.1);
                     }
                 }
                 order
             });
+            surfaces = keyed.into_iter().map(|(_, _, _, s)| s).collect();
         }
         let cached_frustum = if !input.no_cull && !self.q3_world {
             Some(camera_frustum(&input.camera))
@@ -1540,6 +1584,8 @@ impl WorldScene {
             None
         };
         let mut operations = Vec::with_capacity(surfaces.len());
+        let mut deferred_fullbrights: Vec<(u32, DrawBatch)> = Vec::new();
+        let mut deferred_q1_sky_overlays: Vec<(u32, DrawBatch)> = Vec::new();
         let mut q2_sky_acc = Q2SkyAccumulator::new();
         let mut sky_visible = false;
         for surface in surfaces {
@@ -1590,7 +1636,92 @@ impl WorldScene {
             let incoming = self.world_incoming_mask(input, surface.index)?;
             let mask = self.frontend_q3_mask(surface, incoming as f64, &input.q3_lights)?;
             let order = self.outgoing_order(surface, input, SourceEntityOrder::World, mask);
-            operations.extend(self.surface_operations(surface, input, None, None, mask, order)?);
+            let mut surf_ops = self.surface_operations(surface, input, None, None, mask, order)?;
+            // In single-pass lightmap mode, opaque Q1 walls with a fullbright glow mask emit
+            // `[opaque_wall, additive_fullbright_equal_depth]`. Deferring the additive Equal-depth
+            // fullbright pass until after opaque walls keeps both wall runs AND fullbright runs
+            // contiguous so `merge_draw_operations` collapses thousands of draw calls into dozens!
+            if input.single_pass_lightmaps && surf_ops.len() == 1 {
+                if let Some(SceneOperation::Group(group)) = surf_ops.first_mut() {
+                    if group.operations.len() == 1 {
+                        match group.order {
+                            SceneGroupOrder::Sequence {
+                                phase: SequencePhase::Opaque,
+                            } => {
+                                if let Some(RenderOperation::Draw { batches }) =
+                                    group.operations.first_mut()
+                                {
+                                    if batches.len() == 2
+                                        && batches[0].state.depth_write
+                                        && !batches[1].state.depth_write
+                                        && batches[1].state.depth_test
+                                            == crate::submissions::DepthTest::Equal
+                                        && batches[1].state.blend_source == BlendFactor::One
+                                        && batches[1].state.blend_destination == BlendFactor::One
+                                    {
+                                        let fb_batch = batches.pop().expect("fullbright batch");
+                                        let fb_ord = match fb_batch.texture.as_ref() {
+                                            crate::submissions::TextureBinding::BindImage {
+                                                image,
+                                            } => image.ordinal,
+                                            _ => 0,
+                                        };
+                                        deferred_fullbrights.push((fb_ord, fb_batch));
+                                    }
+                                }
+                            }
+                            SceneGroupOrder::Sequence {
+                                phase: SequencePhase::Sky,
+                            } => {
+                                // Q1 dual-layer sky emits `[solid, overlay]` per face; deferring the
+                                // overlay layer collapses hundreds of interleaved sky faces into 2 batches!
+                                if let Some(RenderOperation::Draw { batches }) =
+                                    group.operations.first_mut()
+                                {
+                                    if batches.len() == 2
+                                        && batches[0].state.blend_source == BlendFactor::One
+                                        && batches[0].state.blend_destination == BlendFactor::Zero
+                                        && batches[1].state.blend_source == BlendFactor::SrcAlpha
+                                        && batches[1].state.blend_destination
+                                            == BlendFactor::OneMinusSrcAlpha
+                                    {
+                                        let sky_ov = batches.pop().expect("sky overlay batch");
+                                        let ov_ord = match sky_ov.texture.as_ref() {
+                                            crate::submissions::TextureBinding::BindImage {
+                                                image,
+                                            } => image.ordinal,
+                                            _ => 0,
+                                        };
+                                        deferred_q1_sky_overlays.push((ov_ord, sky_ov));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            operations.extend(surf_ops);
+        }
+        if !deferred_q1_sky_overlays.is_empty() {
+            deferred_q1_sky_overlays.sort_by_key(|(ord, _)| *ord);
+            let sky_batches: Vec<DrawBatch> = deferred_q1_sky_overlays
+                .into_iter()
+                .map(|(_, b)| b)
+                .collect();
+            operations.push(SceneOperation::Group(sequence_draw_group(
+                SequencePhase::Sky,
+                sky_batches,
+            )));
+        }
+        if !deferred_fullbrights.is_empty() {
+            deferred_fullbrights.sort_by_key(|(ord, _)| *ord);
+            let fb_batches: Vec<DrawBatch> =
+                deferred_fullbrights.into_iter().map(|(_, b)| b).collect();
+            operations.push(SceneOperation::Group(sequence_draw_group(
+                SequencePhase::Opaque,
+                fb_batches,
+            )));
         }
         if !q2_sky_acc.is_empty() {
             let sky = match (&input.source_sky, &input.q2_sky) {
@@ -2087,9 +2218,19 @@ impl WorldScene {
             } else {
                 &input.surface_lights
             };
-        // Zero-allocation fast path when no dynamic lights are active and the
+        // Zero-allocation fast path when no dynamic light reaches this face and the
         // cached static lightmap already matches the current light styles.
-        if source_lights.is_empty() {
+        let any_world_light_reaches =
+            if source_lights.is_empty() || lightmap.face.lighting.is_none() {
+                false
+            } else if model.is_none() {
+                source_lights
+                    .iter()
+                    .any(|light| dynamic_light_reaches_face(&lightmap.face, light))
+            } else {
+                true
+            };
+        if !any_world_light_reaches {
             let cache = self.static_light_styles.borrow();
             if let Some(cached) = cache.get(&surface.index) {
                 let mut idx = 0usize;
@@ -2240,14 +2381,23 @@ impl WorldScene {
         if let Some(slot) = lightmap.atlas_slot {
             let mut pages = self.lightmap_atlas.borrow_mut();
             if let Some(page) = pages.get_mut(slot.page) {
-                LightmapAtlasPage::blit_tile(
-                    &mut page.image_pixels,
-                    slot.x,
-                    slot.y,
-                    slot.width,
-                    slot.height,
-                    &built.image.pixels,
-                );
+                if !input.single_pass_lightmaps {
+                    LightmapAtlasPage::blit_tile(
+                        &mut page.image_pixels,
+                        slot.x,
+                        slot.y,
+                        slot.width,
+                        slot.height,
+                        &built.image.pixels,
+                    );
+                    LightmapAtlasPage::mark_dirty_rect(
+                        &mut page.image_dirty_rect,
+                        slot.x,
+                        slot.y,
+                        slot.width,
+                        slot.height,
+                    );
+                }
                 LightmapAtlasPage::blit_tile(
                     &mut page.direct_pixels,
                     slot.x,
@@ -2256,7 +2406,13 @@ impl WorldScene {
                     slot.height,
                     &direct.pixels,
                 );
-                page.dirty = true;
+                LightmapAtlasPage::mark_dirty_rect(
+                    &mut page.direct_dirty_rect,
+                    slot.x,
+                    slot.y,
+                    slot.width,
+                    slot.height,
+                );
                 return Ok(());
             }
         }
@@ -3401,15 +3557,17 @@ impl WorldScene {
         } else {
             sorted
         };
-        let fogged = fog_scene_operations(
-            &finished,
-            if input.no_world_model {
-                None
-            } else {
-                input.q1_fog
-            },
-        );
-        let operations = merge_draw_operations(&fogged);
+        let active_q1_fog = if input.no_world_model {
+            None
+        } else {
+            input.q1_fog.filter(|f| f.density > 0.0)
+        };
+        let operations = if active_q1_fog.is_some() {
+            let fogged = fog_scene_operations(&finished, active_q1_fog);
+            merge_draw_operations(&fogged)
+        } else {
+            merge_draw_operations(&finished)
+        };
         Ok(PreparedWorldView {
             scene_operations,
             operations,

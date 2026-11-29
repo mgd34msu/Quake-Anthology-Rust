@@ -317,6 +317,41 @@ impl CpuImages {
                     stored.pixels.clone_from(&incoming.pixels);
                     return Ok(());
                 }
+                if let ImageContentLevel::PixelsSubRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    pixels,
+                } = content
+                {
+                    let _ = self.require(image)?;
+                    let object = self.textures.get_mut(&image.ordinal).unwrap();
+                    let Some(target) = object.levels.get_mut(*level) else {
+                        return Err(range_error("CPU update level is outside its image"));
+                    };
+                    let tw = target.width as usize;
+                    let th = target.height as usize;
+                    if *width == 0
+                        || *height == 0
+                        || *x + *width > tw
+                        || *y + *height > th
+                        || pixels.len() != (*width) * (*height) * 4
+                    {
+                        return Err(range_error(
+                            "CPU sub-rect update exceeds the existing image level",
+                        ));
+                    }
+                    let row_bytes = (*width) * 4;
+                    for row in 0..*height {
+                        let dst_off = ((*y + row) * tw + *x) * 4;
+                        let src_off = row * row_bytes;
+                        target.pixels[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&pixels[src_off..src_off + row_bytes]);
+                    }
+                    *object.cached_bound.borrow_mut() = None;
+                    return Ok(());
+                }
                 let ImageContentLevel::Pixels(incoming) = content else {
                     return Err(range_error("Invalid CPU image update content"));
                 };

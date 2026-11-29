@@ -127,6 +127,14 @@ impl RenderImageJournal {
                         crate::resources::ImageContentLevel::Depth(level) => {
                             (level.width, level.height)
                         }
+                        crate::resources::ImageContentLevel::PixelsSubRect { .. } => {
+                            let ImageResourceOperation::CreateImage { content, .. } =
+                                &record.creation
+                            else {
+                                unreachable!()
+                            };
+                            content.first_level_size()
+                        }
                     },
                     _ => {
                         let ImageResourceOperation::CreateImage { content, .. } = &record.creation

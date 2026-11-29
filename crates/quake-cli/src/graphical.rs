@@ -36,8 +36,8 @@ use quake_render::models_light_sampler::{
 };
 use quake_render::models_pose::EntityFlags;
 use quake_render::models_prepare::{
-    AliasReplacement, DecodedModel, EntityPose, Md5Decoded, Md5SkinSelection, Md5SkinTiming,
-    ModelSourceOptions, SceneAttachment, SceneEntity,
+    AliasReplacement, DecodedModel, EntityPose, Md5DecodedBorrowed, Md5SkinSelection,
+    Md5SkinTiming, ModelSourceOptions, SceneAttachment, SceneEntity,
 };
 use quake_render::models_renderer::{ModelRenderProvider, RendererWorld, SceneModelRenderer};
 use quake_render::resources::{
@@ -2124,10 +2124,10 @@ impl ModelCache {
         self.md5.insert(model_path.to_string(), loaded);
     }
 
-    /// Build a frame-scoped lookup map of `Md5Decoded<'_>` views borrowing directly from this cache
-    /// (zero `Box::leak`, zero `unsafe`) so `DecodedModel::Q2Md2`/`Q1Mdl` can carry `Some(AliasReplacement)`.
-    fn build_md5_views<'a>(&'a self) -> HashMap<String, (String, Md5Decoded<'a>)> {
-        let mut out = HashMap::new();
+    /// Build a frame-scoped lookup map of zero-clone `Md5DecodedBorrowed<'_>` views borrowing
+    /// directly from this cache (zero per-frame skeleton frame cloning, zero `unsafe`).
+    fn build_md5_views<'a>(&'a self) -> HashMap<String, (String, Md5DecodedBorrowed<'a>)> {
+        let mut out = HashMap::with_capacity(self.md5.len());
         for (path, entry) in &self.md5 {
             if let Some(cached) = entry.as_ref() {
                 let _ = cached.scale;
@@ -2135,13 +2135,13 @@ impl ModelCache {
                     path.clone(),
                     (
                         cached.resource.clone(),
-                        Md5Decoded {
-                            joints: &cached.joints,
-                            frame_rate: cached.frame_rate,
-                            frames: cached.frames.clone(),
-                            meshes: &cached.meshes,
-                            skin_selection: cached.skin_selection.clone(),
-                        },
+                        Md5DecodedBorrowed::borrowed(
+                            &cached.joints,
+                            cached.frame_rate,
+                            &cached.frames,
+                            &cached.meshes,
+                            cached.skin_selection.clone(),
+                        ),
                     ),
                 );
             }
@@ -2156,14 +2156,14 @@ impl ModelCache {
     fn get_with_md5<'a>(
         &'a self,
         path: &str,
-        md5_views: Option<&'a HashMap<String, (String, Md5Decoded<'a>)>>,
+        md5_views: Option<&'a HashMap<String, (String, Md5DecodedBorrowed<'a>)>>,
     ) -> Option<DecodedModel<'a>> {
         let lower = path.to_ascii_lowercase();
         let make_replacement = || -> Option<Box<AliasReplacement<'a>>> {
             let (res, view) = md5_views?.get(path)?;
             Some(Box::new(AliasReplacement {
                 resource: res.clone(),
-                model: DecodedModel::Md5(view),
+                model: DecodedModel::Md5Borrowed(view),
             }))
         };
         if lower.ends_with(".mdl") {

@@ -69,6 +69,31 @@ pub trait GlTextureDevice {
         pixels_u8: Option<&[u8]>,
         pixels_f32: Option<&[f32]>,
     ) -> Result<(), String>;
+    /// `glTexSubImage2D` for a sub-rectangle `(x, y, width, height)` of one RGBA8 level.
+    #[allow(clippy::too_many_arguments)]
+    fn update_sub_rect(
+        &mut self,
+        name: u32,
+        level: usize,
+        _x: usize,
+        _y: usize,
+        width: usize,
+        height: usize,
+        format: u32,
+        data_type: u32,
+        pixels_u8: &[u8],
+    ) -> Result<(), String> {
+        self.update_level(
+            name,
+            level,
+            width,
+            height,
+            format,
+            data_type,
+            Some(pixels_u8),
+            None,
+        )
+    }
     /// `glTexParameteri(TEXTURE_MIN/MAG_FILTER)` for the bound texture.
     fn set_filter(&mut self, filter: TextureFilter);
     /// `glTexParameteri(TEXTURE_BASE_LEVEL)` (serialized levels).
@@ -493,9 +518,43 @@ impl GlTextures {
                         "OpenGL update dimensions differ from the registered mip level",
                     ));
                 };
+                if let ImageContentLevel::PixelsSubRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    pixels,
+                } = content
+                {
+                    if !matches!(record.content, RenderImage::Rgba8 { .. })
+                        || *width == 0
+                        || *height == 0
+                        || *x + *width > descriptor.0
+                        || *y + *height > descriptor.1
+                        || pixels.len() != (*width) * (*height) * 4
+                    {
+                        return Err(range_error(
+                            "OpenGL sub-rect update exceeds the registered mip level",
+                        ));
+                    }
+                    device.bind_texture(record.name);
+                    device.update_sub_rect(
+                        record.name,
+                        *level,
+                        *x,
+                        *y,
+                        *width,
+                        *height,
+                        0x1908,
+                        0x1401,
+                        pixels,
+                    )?;
+                    return Ok(());
+                }
                 let (width, height) = match content {
                     ImageContentLevel::Pixels(level) => (level.width, level.height),
                     ImageContentLevel::Depth(level) => (level.width, level.height),
+                    ImageContentLevel::PixelsSubRect { .. } => unreachable!(),
                 };
                 if width != descriptor.0 || height != descriptor.1 {
                     return Err(range_error(
@@ -516,6 +575,7 @@ impl GlTextures {
                     match content {
                         ImageContentLevel::Pixels(level) => level.pixels.len(),
                         ImageContentLevel::Depth(level) => level.pixels.len(),
+                        ImageContentLevel::PixelsSubRect { .. } => unreachable!(),
                     },
                     channels,
                 )?;

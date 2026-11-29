@@ -725,23 +725,21 @@ fn flush_pending(
             source: &mut source,
         })?;
     }
-    // Merge generic (compiled) and source entries by (priority, ordinal).
-    let mut compiled: Vec<PendingEntry> = Vec::new();
-    let source_index = 0;
-    let generic_index = 0;
-    let mut source_remaining: Vec<SourceWork> = source;
-    while source_index < source_remaining.len() || generic_index < generic.len() {
-        let native_priority = source_remaining
-            .get(source_index)
-            .map(|entry| entry.priority);
-        let other_priority = generic
-            .get(generic_index)
+    // Merge generic (compiled) and source entries by (priority, ordinal) in O(N) via VecDeque.
+    let mut compiled: std::collections::VecDeque<PendingEntry> =
+        std::collections::VecDeque::with_capacity(source.len() + generic.len());
+    let mut source_remaining: std::collections::VecDeque<SourceWork> = source.into();
+    let mut generic_remaining: std::collections::VecDeque<PendingEntry> = generic.into();
+    while !source_remaining.is_empty() || !generic_remaining.is_empty() {
+        let native_priority = source_remaining.front().map(|entry| entry.priority);
+        let other_priority = generic_remaining
+            .front()
             .map(|entry| priority(&entry.group.order));
         let take_native = match (
             native_priority,
             other_priority,
-            source_remaining.get(source_index),
-            generic.get(generic_index),
+            source_remaining.front(),
+            generic_remaining.front(),
         ) {
             (Some(native), Some(other), Some(entry), Some(generic_entry)) => {
                 compare_order(native, entry.ordinal, other, generic_entry.ordinal)
@@ -751,8 +749,8 @@ fn flush_pending(
             _ => false,
         };
         if take_native {
-            let entry = source_remaining.remove(source_index);
-            compiled.push(PendingEntry {
+            let entry = source_remaining.pop_front().expect("source entry");
+            compiled.push_back(PendingEntry {
                 group: SceneGroup {
                     order: SceneGroupOrder::Compiled {
                         material: CompiledMaterial {
@@ -764,24 +762,21 @@ fn flush_pending(
                 ordinal: entry.ordinal,
             });
         } else {
-            let entry = generic.remove(generic_index);
-            compiled.push(entry);
+            let entry = generic_remaining.pop_front().expect("generic entry");
+            compiled.push_back(entry);
         }
     }
-    let material_index = 0;
-    let sequence_index = 0;
-    while material_index < compiled.len() || sequence_index < sequence.len() {
-        let material_priority = compiled
-            .get(material_index)
-            .map(|entry| priority(&entry.group.order));
-        let legacy_priority = sequence
-            .get(sequence_index)
+    let mut sequence_remaining: std::collections::VecDeque<PendingEntry> = sequence.into();
+    while !compiled.is_empty() || !sequence_remaining.is_empty() {
+        let material_priority = compiled.front().map(|entry| priority(&entry.group.order));
+        let legacy_priority = sequence_remaining
+            .front()
             .map(|entry| priority(&entry.group.order));
         let take_material = match (
             material_priority,
             legacy_priority,
-            compiled.get(material_index),
-            sequence.get(sequence_index),
+            compiled.front(),
+            sequence_remaining.front(),
         ) {
             (Some(material), Some(legacy), Some(entry), Some(sequence_entry)) => {
                 compare_order(material, entry.ordinal, legacy, sequence_entry.ordinal)
@@ -791,15 +786,11 @@ fn flush_pending(
             _ => false,
         };
         if take_material {
-            let entry = compiled.remove(material_index);
-            for operation in entry.group.operations {
-                result.push(operation);
-            }
+            let entry = compiled.pop_front().expect("compiled entry");
+            result.extend(entry.group.operations);
         } else {
-            let entry = sequence.remove(sequence_index);
-            for operation in entry.group.operations {
-                result.push(operation);
-            }
+            let entry = sequence_remaining.pop_front().expect("sequence entry");
+            result.extend(entry.group.operations);
         }
     }
     Ok(())

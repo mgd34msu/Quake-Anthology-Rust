@@ -163,6 +163,25 @@ pub trait GlDevice {
             pixels_u8.is_some() || pixels_f32.is_some(),
         );
     }
+    /// Data-carrying 2D texture sub-rectangle upload (`glTexSubImage2D` at `(x, y)`).
+    #[allow(clippy::too_many_arguments)]
+    fn tex_sub_image2d_rect_data(
+        &mut self,
+        texture: u32,
+        level: i32,
+        _x: i32,
+        _y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+        pixels_u8: Option<&[u8]>,
+        pixels_f32: Option<&[f32]>,
+    ) {
+        self.tex_sub_image2d_data(
+            texture, level, width, height, format, data_type, pixels_u8, pixels_f32,
+        );
+    }
     /// Tight 1-byte pack/unpack pixel store setup (`withPixelStore` in TS).
     fn set_tight_pixel_store(&mut self, pack: bool) {
         if pack {
@@ -1363,6 +1382,34 @@ impl<D: GlDevice + ?Sized> crate::gl_textures::GlTextureDevice for GlDeviceTextu
             data_type,
             pixels_u8,
             pixels_f32,
+        );
+        Ok(())
+    }
+
+    fn update_sub_rect(
+        &mut self,
+        name: u32,
+        level: usize,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        format: u32,
+        data_type: u32,
+        pixels_u8: &[u8],
+    ) -> Result<(), String> {
+        self.0.set_tight_pixel_store(false);
+        self.0.tex_sub_image2d_rect_data(
+            name,
+            level as i32,
+            x as i32,
+            y as i32,
+            width as i32,
+            height as i32,
+            format,
+            data_type,
+            Some(pixels_u8),
+            None,
         );
         Ok(())
     }

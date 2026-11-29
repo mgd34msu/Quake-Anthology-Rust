@@ -185,6 +185,15 @@ pub enum ImageResourceOperation {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImageContentLevel {
     Pixels(ImageLevel),
+    /// Partial RGBA8 sub-rectangle update (`glTexSubImage2D(x, y, width, height)`), used for
+    /// lightmap atlas dirty-rect uploads without re-cloning/re-uploading the entire atlas page.
+    PixelsSubRect {
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        pixels: Vec<u8>,
+    },
     Depth(DepthImageLevel),
 }
 
