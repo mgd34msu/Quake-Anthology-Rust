@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "quake-app"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "quake-bots",
  "quake-content",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "quake-audio"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "libc",
  "quake-contracts",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "quake-bots"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "base64",
  "quake-contracts",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "quake-cli"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "libc",
  "quake-app",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "quake-content"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "flate2",
  "quake-contracts",
@@ -187,11 +187,11 @@ dependencies = [
 
 [[package]]
 name = "quake-contracts"
-version = "1.2.8-dev"
+version = "1.0.0"
 
 [[package]]
 name = "quake-core"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "quake-contracts",
  "quake-foundation",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "quake-engine"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "quake-bots",
  "quake-content",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "quake-formats"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "quake-contracts",
  "quake-core",
@@ -226,11 +226,11 @@ dependencies = [
 
 [[package]]
 name = "quake-foundation"
-version = "1.2.8-dev"
+version = "1.0.0"
 
 [[package]]
 name = "quake-guest"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "flate2",
  "libc",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "quake-movement"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "quake-contracts",
  "quake-core",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "quake-network"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "flate2",
  "quake-contracts",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "quake-persistence"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "base64",
  "flate2",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "quake-platform"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "libc",
  "quake-foundation",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "quake-render"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "quake-contracts",
  "quake-core",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "quake-world"
-version = "1.2.8-dev"
+version = "1.0.0"
 dependencies = [
  "quake-contracts",
  "quake-core",

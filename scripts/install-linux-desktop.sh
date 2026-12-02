@@ -3,7 +3,13 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN_PATH="${1:-$REPO_ROOT/target/release/quake-anthology}"
+if [[ -n "${1:-}" ]]; then
+    BIN_PATH="$1"
+elif [[ -x "$REPO_ROOT/quake-anthology" ]]; then
+    BIN_PATH="$REPO_ROOT/quake-anthology"
+else
+    BIN_PATH="$REPO_ROOT/target/release/quake-anthology"
+fi
 ICON_DEST="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 APP_DEST="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 

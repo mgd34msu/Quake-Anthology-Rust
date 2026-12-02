@@ -22,10 +22,10 @@ members = [
 
 [workspace.package]
 edition = "2021"
-version = "1.2.8-dev"
+version = "1.0.0"
 license = "GPL-2.0-or-later"
-repository = "https://github.com/mgd34msu/quake-anthology-ts"
-description = "Quake Anthology Rust port — Quake, Quake II, Quake III Arena in one engine"
+repository = "https://github.com/mgd34msu/Quake-Anthology-Rust"
+description = "Quake Anthology in Rust — Quake, QuakeWorld, Quake II, and Quake III Arena in one unified engine"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
