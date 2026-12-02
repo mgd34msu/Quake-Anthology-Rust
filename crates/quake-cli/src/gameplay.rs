@@ -22106,7 +22106,13 @@ impl LevelGameplay {
                         600.0
                     }
                 }
-                EnemyAttackStyle::Q3Bot => 900.0 + (self.skill.max(0) as f32 * 800.0),
+                EnemyAttackStyle::Q3Bot => {
+                    if !enemy.is_bot || self.match_rules == MatchRuleKind::Horde {
+                        980.0
+                    } else {
+                        900.0 + (self.skill.max(0) as f32 * 800.0)
+                    }
+                }
                 _ => 980.0,
             };
             let yaw_err = ((target_yaw - enemy.yaw + 540.0).rem_euclid(360.0) - 180.0).abs();
@@ -22150,7 +22156,21 @@ impl LevelGameplay {
                         }));
                     // Authentic `CheckAttack` (`fight.qc`) & `M_CheckAttack` (`g_ai.c` vs `rerelease/g_ai.cpp`):
                     let check_chance = if is_q3_bot_style {
-                        1.0f32
+                        let is_monster_pack =
+                            !enemy.is_bot || self.match_rules == MatchRuleKind::Horde;
+                        if is_monster_pack {
+                            if dist < 180.0 {
+                                0.75
+                            } else if dist < 500.0 {
+                                0.45
+                            } else if dist < 980.0 {
+                                0.22
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            1.0f32
+                        }
                     } else if enemy_family == GameFamily::Q2 {
                         if is_rerelease {
                             // Q2 Rerelease: unscaled higher chances across all skills (no Easy melee 75% skip)!
@@ -22225,7 +22245,14 @@ impl LevelGameplay {
                     if roll01 < check_chance {
                         // Authentic per-monster attack wind-up telegraph (`qsrc` frames × 0.1s):
                         let windup = if is_q3_bot_style {
-                            (0.22 - (self.skill.clamp(0, 4) as f32) * 0.03).max(0.08)
+                            let is_monster_pack =
+                                !enemy.is_bot || self.match_rules == MatchRuleKind::Horde;
+                            if is_monster_pack {
+                                // Authentic `CHARACTERISTIC_REACTIONTIME` telegraph when Q3 bots replace campaign/Horde monsters.
+                                (0.42 - (self.skill.clamp(0, 4) as f32) * 0.05).max(0.24)
+                            } else {
+                                (0.24 - (self.skill.clamp(0, 4) as f32) * 0.03).max(0.10)
+                            }
                         } else if is_melee_attack {
                             if is_q1_dog_enemy {
                                 0.30 // `dog_atta1..4` (`dog.qc:122-125`)
@@ -24579,27 +24606,100 @@ impl LevelGameplay {
                                 enemy.bot_ammo[p.index()] =
                                     (enemy.bot_ammo[p.index()] - sp.ammo_cost).max(0);
                             }
-                            let is_horde_pack = self.match_rules == MatchRuleKind::Horde;
-                            let horde_cd_mult = if is_horde_pack {
+                            // Treat BOTH campaign monster-replacement Q3 bots (`!enemy.is_bot`) AND
+                            // Horde wave bots as monster packs so multi-bot rooms match real Quake pacing.
+                            let is_monster_pack =
+                                !enemy.is_bot || self.match_rules == MatchRuleKind::Horde;
+                            let pack_cd_mult = if is_monster_pack {
                                 match self.skill {
-                                    0 => 2.15,
-                                    1 => 1.75,
-                                    2 => 1.45,
-                                    _ => 1.25,
+                                    0 => 2.20,
+                                    1 => 1.85,
+                                    2 => 1.55,
+                                    _ => 1.30,
                                 }
                             } else {
-                                1.15
+                                match self.skill {
+                                    0 => 1.55,
+                                    1 => 1.35,
+                                    2 => 1.20,
+                                    _ => 1.10,
+                                }
                             };
-                            enemy.attack_cooldown = (sp.cooldown * horde_cd_mult * cd_scale)
-                                .max(if is_horde_pack { 0.22 } else { 0.12 });
-                            // Authentic Q3 `BotAimAtEnemy` (`ai_dmq3.c`) skill-scaled aim inaccuracy + moving-target
-                            // tracking lag so strafing/dodging works and bots never have 100% aimbot precision!
-                            let base_aim_err = match self.skill {
-                                0 => 0.155,
-                                1 => 0.115,
-                                2 => 0.080,
-                                _ => 0.048,
+                            let is_rapid_weapon = matches!(
+                                sp.name,
+                                "MACHINEGUN" | "LIGHTNING GUN" | "PLASMA GUN" | "CHAINGUN"
+                            );
+                            let min_shot_cd = if is_monster_pack {
+                                match sp.name {
+                                    "MACHINEGUN" | "CHAINGUN" | "LIGHTNING GUN" => 0.24,
+                                    "PLASMA GUN" => 0.26,
+                                    "SHOTGUN" | "ROCKET LAUNCHER" | "GRENADE LAUNCHER" => 1.60,
+                                    "RAILGUN" => 2.20,
+                                    "BFG10K" => 2.40,
+                                    _ => 0.65,
+                                }
+                            } else if is_rapid_weapon {
+                                0.14
+                            } else {
+                                0.20
                             };
+                            let mut next_cd =
+                                (sp.cooldown * pack_cd_mult * cd_scale).max(min_shot_cd);
+                            // Authentic Q3 `CHARACTERISTIC_FIRETHROTTLE` (`ai_dmq3.c:3590-3601`):
+                            // rapid-fire bots fire short bursts then pause between bursts instead of
+                            // holding an unbroken hitscan/plasma laser stream!
+                            if is_rapid_weapon {
+                                let burst_len: u32 = if is_monster_pack {
+                                    match self.skill {
+                                        0 => 2,
+                                        1 => 3,
+                                        2 => 3,
+                                        _ => 4,
+                                    }
+                                } else {
+                                    match self.skill {
+                                        0 => 3,
+                                        1 => 4,
+                                        2 => 5,
+                                        _ => 6,
+                                    }
+                                };
+                                if enemy.attack_counter.is_multiple_of(burst_len) {
+                                    let jitter = (rand_signed() * 0.5 + 0.5) * 0.35;
+                                    let burst_pause = if is_monster_pack {
+                                        match self.skill {
+                                            0 => 1.45,
+                                            1 => 1.15,
+                                            2 => 0.95,
+                                            _ => 0.75,
+                                        }
+                                    } else {
+                                        match self.skill {
+                                            0 => 0.85,
+                                            1 => 0.65,
+                                            2 => 0.50,
+                                            _ => 0.35,
+                                        }
+                                    };
+                                    next_cd = next_cd.max(burst_pause + jitter);
+                                }
+                            }
+                            enemy.attack_cooldown = next_cd;
+
+                            // Authentic Q3 `BotAimAtEnemy` (`ai_dmq3.c:3473-3537`):
+                            // world-space target jitter (`±20u * (1 - acc)`), close-range tracking penalty
+                            // (`0.6 + min(dist, 150) / 150 * 0.4`), direction scatter (`0.30 * (1 - acc)`),
+                            // and moving-target tracking lag across ALL bot weapons!
+                            let base_acc: f32 = match self.skill {
+                                0 => 0.25,
+                                1 => 0.42,
+                                2 => 0.58,
+                                _ => 0.72,
+                            };
+                            let close_scale = 0.6 + (dist.min(150.0) / 150.0) * 0.4;
+                            let eff_acc =
+                                (base_acc * close_scale * if is_monster_pack { 0.85 } else { 1.0 })
+                                    .clamp(0.10, 0.85);
                             let target_vel = if target_enemy_idx.is_none() {
                                 player.velocity
                             } else {
@@ -24608,9 +24708,10 @@ impl LevelGameplay {
                             let target_speed_xy = (target_vel[0] * target_vel[0]
                                 + target_vel[1] * target_vel[1])
                                 .sqrt();
-                            let motion_lag = (target_speed_xy / 320.0).clamp(0.0, 1.25) * 0.045;
-                            let aim_err = (base_aim_err + motion_lag)
-                                * if is_horde_pack { 1.25 } else { 1.0 };
+                            let world_jitter_rad = (20.0 * (1.0 - eff_acc)) / dist.max(80.0);
+                            let dir_scatter = 0.30 * (1.0 - eff_acc);
+                            let motion_lag = (target_speed_xy / 320.0).clamp(0.0, 1.25) * 0.085;
+                            let aim_err = dir_scatter + world_jitter_rad + motion_lag;
                             let bot_fire_sound = match enemy_family {
                                 GameFamily::Q3 => sp.fire_sound,
                                 GameFamily::Q2 => {
@@ -24697,7 +24798,10 @@ impl LevelGameplay {
                                     {
                                         if pd <= wall_d {
                                             record_direct_hit(
-                                                if self.mode == "tdm" || self.mode == "ctf" {
+                                                if is_monster_pack
+                                                    || self.mode == "tdm"
+                                                    || self.mode == "ctf"
+                                                {
                                                     5
                                                 } else {
                                                     7
@@ -24761,6 +24865,15 @@ impl LevelGameplay {
                                             ldir[2] * proj.speed,
                                         ]
                                     };
+                                    let proj_dmg = if is_monster_pack {
+                                        match sp.name {
+                                            "ROCKET LAUNCHER" | "GRENADE LAUNCHER" | "BFG10K" => 55,
+                                            "PLASMA GUN" => 14,
+                                            _ => sp.damage,
+                                        }
+                                    } else {
+                                        sp.damage
+                                    };
                                     spawned_projectiles.push(ActiveProjectile {
                                         origin: muzzle,
                                         velocity: vel,
@@ -24768,11 +24881,15 @@ impl LevelGameplay {
                                         avelocity: [0.0; 3],
                                         on_ground: false,
                                         spec: proj,
-                                        damage: sp.damage,
+                                        damage: proj_dmg,
                                         splash_damage: if sp.name == "PLASMA GUN" {
-                                            15
+                                            if is_monster_pack {
+                                                10
+                                            } else {
+                                                15
+                                            }
                                         } else {
-                                            sp.damage
+                                            proj_dmg
                                         },
                                         life: if proj.bounces { 2.5 } else { 10.0 },
                                         from_enemy: true,
@@ -24789,7 +24906,7 @@ impl LevelGameplay {
                                 }
                             } else if sp.name == "GAUNTLET" {
                                 if dist <= 48.0 {
-                                    record_direct_hit(50);
+                                    record_direct_hit(if is_monster_pack { 30 } else { 50 });
                                 }
                             } else if sp.name == "RAILGUN" || sp.name == "LIGHTNING GUN" {
                                 // Skill-scaled raycast instead of 100% guaranteed aimbot!
@@ -24821,7 +24938,16 @@ impl LevelGameplay {
                                     ray_aabb_distance(eye_start, bdir, target_mn, target_mx)
                                 {
                                     if pd <= wall_d {
-                                        record_direct_hit(sp.damage);
+                                        let beam_dmg = if is_monster_pack {
+                                            if sp.name == "RAILGUN" {
+                                                55
+                                            } else {
+                                                6
+                                            }
+                                        } else {
+                                            sp.damage
+                                        };
+                                        record_direct_hit(beam_dmg);
                                         beam_end = [
                                             eye_start[0] + bdir[0] * pd,
                                             eye_start[1] + bdir[1] * pd,
@@ -24845,11 +24971,15 @@ impl LevelGameplay {
                                 let pellets = if sp.name == "SHOTGUN" { 11 } else { 1 };
                                 let weapon_spr = if sp.name == "SHOTGUN" { 0.085 } else { 0.03 };
                                 let spr = weapon_spr + aim_err;
-                                let mg_dmg = if self.mode == "tdm" || self.mode == "ctf" {
+                                let mg_dmg = if is_monster_pack
+                                    || self.mode == "tdm"
+                                    || self.mode == "ctf"
+                                {
                                     5
                                 } else {
                                     7
                                 };
+                                let sg_pellet_dmg = if is_monster_pack { 6 } else { 10 };
                                 // Base per-shot aim offset (so shotgun/MG bots can miss wide rather than centering every cone perfectly).
                                 let aim_ox = rand_signed() * aim_err;
                                 let aim_oy = rand_signed() * aim_err * 0.75;
@@ -24885,7 +25015,7 @@ impl LevelGameplay {
                                     {
                                         if pd <= wall_d {
                                             record_direct_hit(if sp.name == "SHOTGUN" {
-                                                10
+                                                sg_pellet_dmg
                                             } else {
                                                 mg_dmg
                                             });
@@ -35517,5 +35647,73 @@ mod tests {
             (1..=3).contains(&max_live_grenades),
             "Classic Q1 Nightmare Ogre must fire at authentic ~0.9s cadence (1..=3 grenades in 2.5s), got {max_live_grenades}"
         );
+    }
+
+    #[test]
+    fn q3_bots_as_singleplayer_monsters_fire_in_bursts_and_do_not_instakill() {
+        let ents = r#"
+{
+"classname" "worldspawn"
+}
+{
+"classname" "info_player_start"
+"origin" "0 0 24"
+}
+{
+"classname" "monster_army"
+"origin" "260 -40 24"
+"angle" "180"
+}
+{
+"classname" "monster_army"
+"origin" "280 40 24"
+"angle" "180"
+}
+{
+"classname" "monster_enforcer"
+"origin" "340 0 24"
+"angle" "180"
+}
+"#;
+        let world = synthetic_world(ents);
+        let mut gp = LevelGameplay::from_decoded_mixed_full(
+            &world,
+            GameFamily::Q1,
+            GameFamily::Q3,
+            "q3-baseq3",
+            &HashMap::new(),
+            GameFamily::Q1,
+            "q1-classic-id1",
+            GameFamily::Q1,
+            &[],
+            "singleplayer",
+            1, // Normal skill
+            ([0.0, 0.0, 24.0], 0.0),
+        );
+        let collider = WorldCollider::empty();
+        let mut player = PlayerController::new(GameFamily::Q1, [0.0, 0.0, 24.0], 0.0);
+        for e in &mut gp.enemies {
+            e.alerted = true;
+            e.attack_cooldown = 0.0;
+        }
+        // Simulate 2.0 seconds of combat against 3 Q3 bots replacing Q1 monsters.
+        let mut sim_t = 0.0f64;
+        for _ in 0..125 {
+            sim_t += 0.016;
+            gp.step(0.016, sim_t, &mut player, &collider);
+        }
+        assert!(
+            gp.health > 0,
+            "3 Q3 bots replacing SP monsters on Normal must NOT insta-kill a 100 HP player in 2s (health={})",
+            gp.health
+        );
+        // Verify firethrottle burst pauses actually limit total shot volume (<< 15 shots/bot).
+        for e in &gp.enemies {
+            assert!(
+                e.attack_counter <= 6,
+                "SP monster-pack Q3 bot must fire throttled bursts (<=6 shots in 2s), got {}",
+                e.attack_counter
+            );
+        }
     }
 }

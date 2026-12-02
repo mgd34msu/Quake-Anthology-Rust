@@ -1,82 +1,136 @@
-# Quake Anthology — Rust port
+<p align="center">
+  <img src="assets/icons/linux/hicolor/256x256/apps/quake-anthology.png" alt="Quake Anthology icon" width="144" height="144" />
+</p>
 
-Rust port of [Quake Anthology (TypeScript)](https://github.com/mgd34msu/quake-anthology-ts).
-Quake, Quake II, and Quake III Arena — plus expansions, rerelease
-editions, QuakeWorld, and mods — in one engine and one executable.
+<h1 align="center">Quake Anthology (Rust)</h1>
 
-**Status: playable end-to-end with hardware OpenGL 2.1, CPU software rendering, SDL2 window/input/audio/controller FFI, and UDP networking.**
-All 16 workspace crates compile with zero warnings (`RUSTFLAGS="-D warnings" cargo check --workspace --all-targets`), clean `cargo fmt --all -- --check`, and a passing automated test suite.
+<p align="center">
+  <strong>Quake, QuakeWorld, Quake II, and Quake III Arena — plus official expansions, rereleases, community add-ons, and cross-game mix-and-match — in one unified Rust engine and executable.</strong>
+</p>
 
-## Highlights
+<p align="center">
+  Rust port &amp; evolution of <a href="https://github.com/mgd34msu/quake-anthology-ts">Quake Anthology (TypeScript)</a>.
+</p>
 
-- **Single unified engine across 5 eras & 28+ official products**:
-  - Plays **Quake (Classic & Rerelease / QuakeWorld)** + *Scourge of Armagon* (`hipnotic`), *Dissolution of Eternity* (`rogue`), *CTF*, *Dimension of the Past* (`dopa`), *Dimension of the Machine* (`mg1` BSP2), and *Horde* (`mg3`), **Quake II (Classic & Rerelease)** + *The Reckoning* (`xatrix`), *Ground Zero* (`rogue`), *CTF*, *LMCTF*, *Call of the Machine* (`mg2` BSPX `DECOUPLED_LM`), and *Quake II 64* (`n64`), and **Quake III Arena** + *Team Arena* (`missionpack`) from one unified executable.
-  - **Cross-game & cross-edition mix-and-match**: combine any product's weapons, movement physics (`q1`/`qw`/`q2`/`q3`), and map independently (e.g., Quake II weapons + Q1 movement on Q3 `q3dm1`, Q3 weapons on Q1 `e1m1`, Q1 Rerelease weapons on Q2 Call of the Machine `mgu1m1`, Q1 Hipnotic weapons on Q3 Team Arena `mpteam1`, or Q3 Team Arena weapons on Quake II 64 `outpost`).
-- **Dual rendering backends with pixel-accurate GL ↔ CPU parity**:
-  - **Hardware OpenGL 2.1** (`--renderer gl`, default) via runtime `dlopen` of `libSDL2-2.0.so.0` + `SDL_GL_GetProcAddress` (`NativeGlDevice` + `GlRenderer<NativeGlDevice>`), with GPU world-space vertex projection, single-pass Q1/Q2 multitexture lightmaps, BSPX `DECOUPLED_LM` remastered lighting, Q3 authored shaders, Bezier patch tessellation, skyboxes/clouds, and `tag_barrel` weapon attachments.
-  - **Crack-free CPU software rasterizer** (`--renderer cpu`) with zero-copy `Arc` texture sharing, incremental span stepping, and automatic fallback to an SDL2 CPU window or headless software buffer (`QUAKE_HEADLESS=1` / `--hidden`).
-- **Fast streaming content & archive layer**:
-  - Streaming file-backed `.pak`/`.pk3`/`.kpf` archive access (handles multi-GB rerelease archives with minimal RAM), single-pass catalog discovery, and O(1) sampled fingerprinting on large archives (reserving exact SHA-256 strictly for small VM/DLL verification, save sidecars, and network downloads).
-- **Interactive gameplay & UI**:
-  - Startup / Pause Launcher Menu (`--menu` / `Esc`) with built-in `[MIX]` presets and all discovered games/expansions with live hot-reload.
-  - First-person Quake movement and BSP collision (Q1 clipnodes, Q2/Q3 convex brushes, moving inline doors/plats/buttons, Q3 jumppads & teleporters), mouse look, expansion-aware weapon rosters (`1`–`9` / wheel), hitscan & projectile combat, viewmodel rendering (`.mdl` / `.md2` / `.md3`), HUD + crosshair, and drop-down console (`` ` ``) supporting `map`, `game`, `mapgame`, `weapons`, `movement`, `preset`, `give`, `kill`, `noclip`, `god`, `fly`, `fov`, `gamma`, `sensitivity`, `volume`, `status`, `help`, and `quit`.
-- **Native `dlopen` platform drivers (Linux)**:
-  - SDL2 Video/Events/OpenGL (`NativeSdlVideoHost`), SDL2 Audio (`NativeSdlAudioDevice`), SDL2 GameController (`NativeControllerHost`), Ogg Vorbis (`DlopenVorbisHost` via `libvorbisfile.so.3`), FreeType (`NativeFreeTypeHost` via `libfreetype.so.6`), and Theora (`DlopenTheoraHost` via `libtheoradec.so.2`).
-- **Networking**:
-  - Dedicated and listen UDP server/client host (`LiveUdpHost`) serving out-of-band `getstatus`, `getinfo`, `getchallenge`, and framed `QTUC` unified multiplayer state sync.
+---
 
-## Build, test, and run
+## Features
+
+- **One unified engine across 5 eras & 28+ official products + add-ons**:
+  - **Quake (Classic, Rerelease & QuakeWorld)**: *id1*, *Scourge of Armagon* (`hipnotic`), *Dissolution of Eternity* (`rogue`), *Dimension of the Past* (`dopa`), *Dimension of the Machine* (`mg1` BSP2), *CTF*, and *Horde* (`mg3`).
+  - **Quake II (Classic & Rerelease)**: *BaseQ2*, *The Reckoning* (`xatrix`), *Ground Zero* (`rogue`), *Call of the Machine* (`mg2` BSPX `DECOUPLED_LM`), *Quake II 64* (`n64`), *CTF*, and *LMCTF*.
+  - **Quake III Arena**: *BaseQ3* and *Team Arena* (`missionpack`) with bots, AAS navigation, jumppads, and arena rules.
+  - **Community Add-ons**: auto-discovers installed Quake/Quake II/Quake III add-ons (such as *Arcane Dimensions*, *QDOOM*, *Underdark Overbright*, *Beyond Belief*, *Contract Revoked*, etc.), including Classic/Rerelease edition switching and `.spr` sprite monster/pickup rendering.
+- **Game-First Launcher, Unified Modes & Mix-and-Match**:
+  - Launch straight into the interactive launcher with **zero arguments** (`./target/release/quake-anthology`).
+  - Pick any game, expansion, edition, or add-on, then choose **Campaign**, **Horde Mode** (on any map across Q1/Q2/Q3/add-ons!), **Deathmatch / Skirmish**, **CTF**, **Co-op**, or open **Customize (Mix & Match)** to combine any **map × weapons × enemies × movement physics (`q1`/`qw`/`q2`/`q3`) × player character** with a live 3D preview turntable.
+- **Dual Rendering Backends**:
+  - **Hardware OpenGL 2.1** (`--renderer gl`, default) via runtime `dlopen` of `libSDL2` + `SDL_GL_GetProcAddress`, supporting Q1/Q2/Q3 BSP/BSP2/BSPX decoupled lightmaps, Q3 authored shaders, Bezier patches, dynamic shadows, skyboxes, `.mdl`/`.md2`/`.md3`/`.md5`/`.spr` rendering, and Classic Accurate vs Modern Enhanced presets.
+  - **Crack-free CPU software rasterizer** (`--renderer cpu`) with automatic fallback and headless software rendering (`--hidden` / `QUAKE_HEADLESS=1`).
+- **Audio & Cross-Game Music**:
+  - Unified SDL2 audio output + streaming Ogg Vorbis (`libvorbisfile`) and WAV soundtracks, plus opt-in binaural HRTF 3D spatial audio and BSP-room EFX reverb.
+  - Full **Music** menu with live *Now playing* readout, **Gameplay music** modes (*Match map*, *Shuffle soundtrack* across any game/expansion, *Loop current track*, *Off*), **Soundtrack source** selector (*Match game / missionpack*, *Current pack only*, or any installed soundtrack), **Track** picker, **Pause/Resume**, **Next track**, and **Menu music** selection.
+- **Built-in LLM Console Assistant**:
+  - Supports **ChatGPT Subscription OAuth**, **OpenAI API**, and **OpenAI-compatible** endpoints in **Options → LLM options** with live model discovery and secure `0600` credential storage.
+  - Context-aware console commands (`llm_ask`, `llm_exec`, `llm_clear`, `llm_cancel`) that receive live map, player position/vitals/weapons/cheats, nearby unfound secrets, and multi-turn conversation history.
+- **Multiplayer & Demos**:
+  - Listen and dedicated UDP networking (`LiveUdpHost`) supporting NetQuake, QuakeWorld, Quake II, Quake III, and unified `QTUC` multiplayer state sync, split-screen seats (`1`–`4`), and demo recording/playback.
+- **Desktop & Platform Integration**:
+  - Bundled platform icons (Linux hicolor PNGs, macOS `.icns`, Windows `.ico` embedded via `build.rs`), live SDL2 window icon with Wayland/X11 `StartupWMClass` matching, and a Linux desktop entry installer (`scripts/install-linux-desktop.sh`).
+
+---
+
+## Quick Start
+
+### Prerequisites (Linux)
+
+- Rust toolchain (`cargo`, `rustc`)
+- Runtime shared libraries (loaded dynamically via `dlopen` — no C SDK headers required at build time):
+  - `SDL2` (`libSDL2-2.0.so.0`)
+  - `libvorbisfile` (`libvorbisfile.so.3`) for Ogg Vorbis music
+  - `curl` (optional, for HTTPS LLM sign-in & requests)
+
+### Build
 
 ```sh
 cargo build --release --bin quake-anthology
-cargo test --workspace
-cargo fmt --all -- --check
-
-# Launch interactive launcher menu (auto-discovers installed games & mix presets)
-./target/release/quake-anthology --menu
-
-# Jump straight into Quake, Quake II, Quake II Call of the Machine, or Quake III Arena
-./target/release/quake-anthology --content-root /path/to/games --game q1-classic-id1 --map e1m1
-./target/release/quake-anthology --content-root /path/to/games --game q2-rerelease-mg2
-./target/release/quake-anthology --content-root /path/to/games --game q3-baseq3 --map q3dm1
-
-# Mix & match across games and editions
-./target/release/quake-anthology --content-root /path/to/games --game q2-classic-baseq2 --map-game q3-baseq3 --map q3dm1 --movement q1
-./target/release/quake-anthology --content-root /path/to/games --game q3-baseq3 --map-game q1-classic-id1 --map e1m1 --movement q3
-./target/release/quake-anthology --content-root /path/to/games --game q1-rerelease-id1 --map-game q2-rerelease-mg2 --movement q1
-
-# List all discovered games & expansions
-./target/release/quake-anthology --content-root /path/to/games --list-content
-
-# Run a dedicated UDP server
-./target/release/quake-anthology --content-root /path/to/games --game q2-classic-baseq2 --map base1 --dedicated --listen-q2 27910
 ```
 
-## Workspace layout
+### Run
 
-| Crate | TypeScript source | Contents |
-| --- | --- | --- |
-| `quake-foundation` | `src/foundation/` | `EventRing`, `BoundedQueue`, `StringTable`, `IdIndex`, `StampSet`, `CleanupStack`, binary IO |
-| `quake-contracts` | `src/contracts/` | Math shapes, identity, time, numeric profiles, command dialect, content & scene contracts |
-| `quake-core` | `src/core/` | Vector/angle math, Q_rand + `nativeAtoi`/`Atof`, cvar registry, command tokenizing, info strings, console session |
-| `quake-formats` | `src/formats/` + `src/content/archive/` | Q1/Q2/Q3 BSP, MDL/MD2/MD3/MD4/MD5/SPR, WAL/TGA/PCX/PNG/JPEG, PAK/PK3 archives |
-| `quake-content` | `src/content/` | Game-root & Steam discovery (`id1`/`baseq2`/`baseq3`), product catalog, campaign & weapon modules |
-| `quake-world` | `src/world/` | Actor registry, bodies, scheduler, clocks, Q1/Q2/Q3 collision & spatial broadphase |
-| `quake-movement` | `src/movement/` | NetQuake, QuakeWorld, Q2 classic/rerelease, Q3A physics & movement presets |
-| `quake-persistence` | `src/persistence/` + `src/core/save-value.ts` | QTSAVE5 container, checkpoint value envelope |
-| `quake-network` | `src/network/` | Unified packet (`QTUC`), NetQuake/QW/Q2/Q3 protocols, peer table, reliability, handshake |
-| `quake-guest` | `src/guest/` | QuakeC VM, Q3 QVM interpreter, x86-64 / System V / Windows guest loaders |
-| `quake-render` | `src/render/` | Hardware OpenGL 2.1 (`NativeGlDevice` + `GlRenderer`), CPU `SoftwareRenderer`, shaders, lightmaps, models |
-| `quake-audio` | `src/audio/` | WAV/Vorbis decode (`DlopenVorbisHost`), 3D spatial `UnifiedAudio` mixer, reverb & underwater filters |
-| `quake-platform` | `src/platform/` | SDL2 video/audio/controller `dlopen` hosts, FreeType & Theora FFI, paths & input mapping |
-| `quake-app` | `src/app/` | Bootstrap plan, simulation runtime, startup validation, UI runtime, network hosts |
-| `quake-bots` | `src/bots/` | Q1/Q2/Q3 bot behavior, chat/weights/weapons library, AAS navigation |
-| `quake-cli` | `src/main.ts` | Playable executable: OpenGL/CPU display host, audio host, player controller, menu/HUD/console, UDP host |
+```sh
+# Launch directly into the interactive menu (auto-discovers installed Steam/local games)
+./target/release/quake-anthology
 
-## Game data
+# Install Linux desktop entry + application icons (~/.local/share/applications & hicolor icons)
+./scripts/install-linux-desktop.sh
 
-Not included. Point `--content-root` at your legally obtained copies (or place them in the workspace directory, its parent, `qfiles`, or a Steam library). A game is recognized by `id1`, `baseq2`, or `baseq3` (case-insensitive) under any parent folder names.
+# Jump straight into a specific game and map
+./target/release/quake-anthology --game q1-classic-id1 --map e1m1
+./target/release/quake-anthology --game q2-rerelease-mg2
+./target/release/quake-anthology --game q3-baseq3 --map q3dm1
+
+# Mix & match across games and editions
+./target/release/quake-anthology --game q2-classic-baseq2 --map-game q3-baseq3 --map q3dm1 --movement q1
+./target/release/quake-anthology --game q3-baseq3 --map-game q1-classic-id1 --map e1m1 --movement q3
+./target/release/quake-anthology --game q1-rerelease-id1 --map-game q2-rerelease-mg2 --movement q1
+
+# List all discovered games, expansions, and add-ons
+./target/release/quake-anthology --list-content
+
+# Run a dedicated UDP server
+./target/release/quake-anthology --game q2-classic-baseq2 --map base1 --dedicated --listen-q2 27910
+```
+
+### Verify & Test
+
+```sh
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+---
+
+## Controls & Console
+
+- **Movement & Combat**: `WASD` move, Mouse look, `Space` jump, `Left Click` fire, `1`–`9` / Scroll wheel switch weapons, `Esc` menu, `` ` `` toggle drop-down console (with `Tab` autocomplete).
+- **Useful Console Commands**:
+  - Game & Mix: `map <name>`, `game <product> [map]`, `mapgame <product> [map]`, `weapons <q1|q2|q3|product>`, `movement <q1|q2|q3|qw>`, `preset <name>`, `save [slot]`, `load [slot]`
+  - Cheats & Debug: `god`, `noclip`, `fly`, `notarget`, `give <all|health|armor|weapons|ammo|keys>`, `kill`, `status`, `profiler <0|1>`
+  - Audio & Visuals: `fov`, `gamma`, `sensitivity`, `volume`, `music_volume`, `music_next`, `music_pause`, `music_resume`, `music_info`, `visual_preset <classic|modern>`, `hud_style <auto|q1|q2|q3>`
+  - Built-in LLM: `llm_ask <question>`, `llm_exec <request>`, `llm_clear`, `llm_cancel`
+
+---
+
+## Workspace Layout
+
+| Crate | Purpose |
+| --- | --- |
+| `quake-foundation` | `EventRing`, `BoundedQueue`, `StringTable`, `IdIndex`, `StampSet`, `CleanupStack`, binary I/O |
+| `quake-contracts` | Math types, identity, time, numeric profiles, command dialects, content & scene contracts |
+| `quake-core` | Vector/angle math, RNG, cvar registry, console session, HUD/seat helpers, HTTPS LLM client |
+| `quake-formats` | Q1/Q2/Q3 BSP/BSP2/BSPX, MDL/MD2/MD3/MD4/MD5/SPR, WAL/TGA/PCX/PNG/JPEG, PAK/PK3/KPF archives |
+| `quake-content` | Game-root, Steam & add-on discovery (`id1`/`baseq2`/`baseq3`), product catalog, campaign & weapon modules |
+| `quake-world` | Actor registry, bodies, scheduler, clocks, Q1/Q2/Q3 collision & spatial broadphase |
+| `quake-movement` | NetQuake, QuakeWorld, Quake II Classic/Rerelease/N64, and Quake III Arena movement physics |
+| `quake-persistence` | `QTSAVE5` save container & checkpoint serialization |
+| `quake-network` | Unified `QTUC` packet protocol plus NetQuake, QuakeWorld, Q2, and Q3 networking |
+| `quake-guest` | QuakeC VM, Q3 QVM interpreter, and native guest loaders |
+| `quake-render` | Hardware OpenGL 2.1 (`GlRenderer`), CPU `SoftwareRenderer`, shaders, lightmaps, and model pipelines |
+| `quake-audio` | WAV/Vorbis decoding, 3D spatial `UnifiedAudio` mixer, HRTF/EFX reverb, and streaming music player |
+| `quake-platform` | Runtime `dlopen` drivers for SDL2 video/audio/gamepad, `libvorbisfile`, FreeType, and Theora |
+| `quake-app` | Bootstrap plans, simulation runtime, settings schemas, UI runtime, and network hosts |
+| `quake-bots` | Q1/Q2/Q3 bot AI, weights/weapons library, and AAS navigation |
+| `quake-cli` | Playable `quake-anthology` executable: GL/CPU host, gameplay simulation, menus/HUD/console, audio & LLM hosts |
+
+---
+
+## Game Data
+
+Original game assets are **not** included. Point `--content-root` at your legally obtained copies, or let Quake Anthology auto-discover them from your Steam library, workspace directory, parent directory, or `qfiles`. Games are recognized by `id1`, `baseq2`, or `baseq3` (case-insensitive).
 
 ## License
 
-GPL-2.0-or-later, matching the TypeScript tree. Original game data is separate and not relicensed.
+GPL-2.0-or-later, matching the TypeScript upstream. Original game data remains subject to its respective owners' licenses.
